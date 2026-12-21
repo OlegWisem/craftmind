@@ -198,6 +198,46 @@ try {
       }
     }
     console.log("LIFE_OK", count("iron_pickaxe"), torso(), requests.length);
+  } else if (process.argv.includes("--night-home")) {
+    // At night without a bed the bot may do home work but must not start a
+    // mine, an exploration or another expedition away from its lit base.
+    await cmd(
+      [
+        "difficulty peaceful",
+        "time set midnight",
+        "clear LabAtlas",
+        "fill 0 -59 0 4 -55 6 air",
+        "fill 0 -60 0 4 -60 6 jungle_planks",
+        "setblock 2 -59 0 jungle_door[half=lower]",
+        "setblock 2 -58 0 jungle_door[half=upper]",
+        "setblock 1 -59 2 crafting_table",
+        "setblock 1 -59 3 furnace",
+        "setblock 3 -59 3 furnace",
+        "setblock 1 -59 5 chest",
+        "setblock 3 -59 5 chest",
+        "tp LabAtlas 2.5 -59 2.5",
+        "give LabAtlas stone_pickaxe",
+        "give LabAtlas iron_pickaxe",
+        "give LabAtlas torch 16",
+        "give LabAtlas bread 8",
+      ].join("\n"),
+    );
+    const base = new Vec3(2.5, -59, 2.5);
+    let farthest = 0,
+      lowest = b.entity.position.y;
+    const watchPos = setInterval(() => {
+      farthest = Math.max(farthest, b.entity.position.distanceTo(base));
+      lowest = Math.min(lowest, b.entity.position.y);
+    }, 100);
+    try {
+      await workshop(home, ["auto", "25"]);
+    } finally {
+      clearInterval(watchPos);
+    }
+    assert.ok(b.time.timeOfDay >= 12500, "still night");
+    assert.ok(farthest <= 16, "left the base at night: " + farthest.toFixed(1));
+    assert.ok(lowest >= -60, "went down a mine at night: " + lowest.toFixed(1));
+    console.log("NIGHT_HOME_OK", farthest.toFixed(1), lowest.toFixed(1));
   } else if (process.argv.includes("--heal-hunt")) {
     // A wounded bot at its base with no food item must hunt for food instead
     // of waiting: natural regeneration needs food of at least 18.

@@ -9299,12 +9299,12 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           await home.returnHome(state);
           continue;
         }
-        if(mode==="auto" && journey.roof){
+        if(mode==="auto" && journey.roof && !nightHold){
           action=home.activity="roof-mine";
           await roofTripStep();
           continue;
         }
-        if (mode==="auto" && journey.trip) {
+        if (mode==="auto" && journey.trip && !nightHold) {
           action=home.activity="scout-"+journey.trip.goal;
           await scoutStep();
           continue;
@@ -9637,6 +9637,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }
         if (
           mode === "auto" &&
+          !nightHold &&
           replacesCabin &&
           !deep &&
           !s.threat() &&
@@ -9701,7 +9702,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             if (await tryRecover("house-access", error)) continue;
           }
         }
-        if(mode==="auto" && inConstruction(houseProject) && !deep &&
+        if(mode==="auto" && !nightHold && inConstruction(houseProject) && !deep &&
             !s.threat() && !order && !urgentGear && !equipFirst && life.inventoryKnown &&
             b.health>=16 && b.food>=14 && houseReady("house-production")){
           try {
@@ -10231,6 +10232,13 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
               console.log("FIELD_WAIT", required);
             await delay(fresh ? 300 : 1200);
             if (fresh) await delay(900);
+            continue;
+          }
+          // At night without a bed only home work may start: no new mine,
+          // exploration or expedition kit check (which would throw and ask
+          // for a recovery plan every second).
+          if (nightHold && !nightHomeActions.has(action)) {
+            await delay(1000);
             continue;
           }
           if (action !== required)
