@@ -328,11 +328,14 @@ try {
     try { await workshop(home, ["auto", "100"]); }
     finally { clearInterval(stop); }
     assert.equal(count("iron_pickaxe"), 1);
-    assert.equal(home.read(iron), "air");
-    assert.equal(home.read(new Vec3(16, -40, -3)), "air");
-    assert.equal(home.read(new Vec3(18, -40, -2)), "air");
+    // The ores must be mined. The bot may then reuse a mined cell for a
+    // field crafting table or furnace, so do not require air there.
+    const mined = (p: Vec3) => assert.doesNotMatch(home.read(p) ?? "", /_ore$/);
+    mined(iron);
+    mined(new Vec3(16, -40, -3));
+    mined(new Vec3(18, -40, -2));
     assert.equal(count("diamond"), 1);
-    assert.equal(home.read(ore), "air");
+    mined(ore);
     assert.equal(home.load().diamondOre, undefined);
     console.log("DIAMOND_RECOVERY_OK");
     await cmd("give LabAtlas diamond 12\ngive LabAtlas stick 4");
