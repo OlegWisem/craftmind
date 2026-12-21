@@ -33,6 +33,11 @@ export type Profile = {
   privateWorld?: boolean;
   maxCallsPerHour?: number;
 };
+// Without an explicit limit a chatty server could drive unlimited AI spend.
+export const DEFAULT_MAX_CALLS_PER_HOUR = 120;
+export function maxCallsPerHour(p: Pick<Profile, "maxCallsPerHour">) {
+  return p.maxCallsPerHour ?? DEFAULT_MAX_CALLS_PER_HOUR;
+}
 export function profilePath(name: string) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name))
     throw Error("Invalid profile name");
@@ -74,14 +79,29 @@ export function validateProfile(p: Profile) {
     throw Error("A goal, persona and priorities are required");
   if (
     !p.ai?.model ||
+    typeof p.ai.model !== "string" ||
     !["openai-compatible", "command", "module", "opencode"].includes(p.ai.kind)
   )
     throw Error("Configure an AI model and provider");
+  for (const [name, value] of [
+    ["privateWorld", p.privateWorld],
+    ["autoRespawn", p.autoRespawn],
+    ["server.register", p.server.register],
+    ["server.acceptResourcePack", p.server.acceptResourcePack],
+  ] as const)
+    if (value !== undefined && typeof value !== "boolean")
+      throw Error(name + " must be true or false");
   if (
     p.ai.kind === "openai-compatible" &&
     (typeof p.ai.endpoint !== "string" || !p.ai.endpoint)
   )
     throw Error("AI endpoint required");
+  if (p.ai.kind === "openai-compatible")
+    try {
+      new URL(p.ai.endpoint);
+    } catch {
+      throw Error("AI endpoint must be a valid URL");
+    }
   if (
     p.ai.kind === "command" &&
     (!p.ai.executable ||

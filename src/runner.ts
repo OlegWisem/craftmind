@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { NightPolicy, nightChatIntent } from "./night-policy.ts";
 import { publicMessage } from "./courtesy.ts";
+import { addressedTo, serverNotice } from "./chat-origin.ts";
 import { recentGrave } from "./graves.ts";
 import type { Point } from "./world.ts";
 import {
@@ -38,7 +39,7 @@ import { vanilla } from "./servers/adapter.ts";
 import { amata } from "./servers/amata.ts";
 import { denied, land, permitted } from "./land.ts";
 import { inside, pos, xyz, type Zone, type Box } from "./world.ts";
-import type { Profile } from "./profile.ts";
+import { maxCallsPerHour, type Profile } from "./profile.ts";
 
 function privateZone(bot: mf.Bot): Zone {
   const [x, y, z] = xyz(bot.entity.position);
@@ -140,7 +141,7 @@ export async function runProfile(profile: Profile) {
     configureProvider(await makeProvider(profile.ai));
     const advisor = new Advisor({
       model: profile.ai.model,
-      maxCalls: profile.maxCallsPerHour ?? Infinity,
+      maxCalls: maxCallsPerHour(profile),
     });
     const loadModule = async (path: string) =>
       (await import(pathToFileURL(resolve(path)).href)).default;
@@ -204,7 +205,7 @@ export async function runProfile(profile: Profile) {
       );
     });
     b.on("messagestr", (message, origin) => {
-      if (origin === "system" && denied(message)) {
+      if (origin === "system" && serverNotice(message, origin) && denied(message)) {
         paused = true;
         currentHome?.halt();
         controller?.abort();
@@ -355,7 +356,8 @@ export async function runProfile(profile: Profile) {
       b.on("messagestr", (message, origin) => {
         if (origin !== "chat" && !/^\[/.test(message.trim())) return;
         const q = publicMessage(message, b.username);
-        const intent = q && nightChatIntent(q.text);
+        const intent =
+          q && addressedTo(q.text, b.username) && nightChatIntent(q.text);
         if (intent === "hold") home.nightPolicy?.requested(q!.name);
         else if (intent === "allow") home.nightPolicy?.released(q!.name);
         courtesy.message(message, active, home.activity, home.away);
@@ -494,7 +496,7 @@ export async function runProfile(profile: Profile) {
         }
         if (!mission.task) {
           mission.calls = mission.calls.filter((t) => Date.now() - t < 3600000);
-          if (mission.calls.length >= (profile.maxCallsPerHour ?? Infinity)) {
+          if (mission.calls.length >= maxCallsPerHour(profile)) {
             await delay(1000);
             continue;
           }

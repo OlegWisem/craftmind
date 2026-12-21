@@ -33,3 +33,7 @@ The executable receives the prompt via stdin and the model identifier via `CRAFT
 Export an asynchronous default function accepting `{ prompt, model, signal }`. Return `{ message: string, usage?: { input_tokens, cached_input_tokens, output_tokens } }`. See [the example module](../examples/provider.mjs). A module can call any SDK or API or execute a local inference runtime. Keep private adapters under `profiles/` if they contain user-specific settings.
 
 The planner validates structured JSON before dispatching actions. A backend must follow the provided schema. A bad response is treated as an observed planning failure, and the runner retries within its error budget. The persona and mission are supplied as context. Player chat cannot introduce new gameplay commands.
+
+## Call limit
+
+A profile limits AI calls with `maxCallsPerHour`. When it is not set, CraftMind allows 120 calls per hour so that a busy chat or a restart loop cannot spend without bound. Set the field to a larger number for heavy use.

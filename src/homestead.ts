@@ -10,6 +10,7 @@ import { Vec3 } from "vec3";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { localPlan } from "./brain.ts";
+import { serverNotice } from "./chat-origin.ts";
 import type { Decision } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
@@ -567,7 +568,7 @@ export class HomesteadBot {
       throw Error("claim block absent");
     let feedback = "";
     const seen = (message: string, origin: string) => {
-      if (origin !== "chat" && this.server.claimFeedback?.(message, b.username)) feedback = message;
+      if (serverNotice(message, origin) && this.server.claimFeedback?.(message, b.username)) feedback = message;
     };
     b.on("messagestr", seen);
     try {
@@ -1363,7 +1364,7 @@ export class HomesteadBot {
     let message = "";
     const listener = (text: string, origin: string) => {
       if (
-        origin !== "chat" &&
+        serverNotice(text, origin) &&
         /теперь это твой дом|точка возрождения|точка появления|respawn point set|(?:дом|кровать).{0,35}(?:установлен|сохранен|привязан)/i.test(
           text,
         )
