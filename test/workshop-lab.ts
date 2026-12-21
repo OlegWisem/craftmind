@@ -3,6 +3,7 @@ import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { HomesteadBot } from "../src/homestead.ts";
+import { noteDepleted } from "../src/survey-store.ts";
 import { workshop as runWorkshop } from "../src/workshop.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeFileSync, statSync, readFileSync } from "node:fs";
@@ -254,12 +255,67 @@ try {
     assert.ok((third.rejected.water?.count ?? 0) > 0);
     assert.ok((third.rejected.obstructed?.count ?? 0) > 0);
     for (const c of third.candidates) assert.ok(!overlaps(c.base, box));
-    const plan = home.choose(0);
+    // 3. An acacia walled in on all sides is seen but cannot be walked to.
+    await cmd(
+      [
+        "fill 10 -60 10 14 -57 10 bricks",
+        "fill 10 -60 14 14 -57 14 bricks",
+        "fill 10 -60 11 10 -57 13 bricks",
+        "fill 14 -60 11 14 -57 13 bricks",
+        "setblock 12 -60 12 acacia_log",
+      ].join("\n"),
+    );
+    await delay(1000);
+    home.preferredWood = "acacia";
+    const active = b.pathfinder.movements,
+      stood = b.entity.position.clone(),
+      started = Date.now();
+    const walled = await home.surveyRoutes();
+    console.log("SITE_ROUTES", Date.now() - started, JSON.stringify(
+      Object.entries(walled.resources).map(([n, r]) => [n, r.count, r.reachable])));
+    assert.ok(Date.now() - started < 17000);
+    assert.equal(b.pathfinder.movements, active);
+    assert.ok(b.entity.position.distanceTo(stood) < 0.1);
+    assert.equal(walled.resources.acacia_log.count, 1);
+    assert.equal(walled.resources.acacia_log.reachable, false);
+    assert.ok(walled.palette.unreachable?.includes("acacia_log"));
+    assert.equal(walled.palette.preferredUnavailable, "acacia");
+    assert.notEqual(walled.chosen!.wood, "acacia");
+    assert.equal(walled.chosen!.reachable, true);
+    home.preferredWood = "birch";
+    const plan = await home.choose(0);
     const saved = JSON.parse(readFileSync("state/default/survey.json", "utf8"));
     assert.deepEqual(saved.chosen.base, plan.site.base);
     assert.equal(plan.site.wood, "birch");
+    assert.equal(saved.resources.birch_log.reachable, true);
+    assert.equal(saved.chosen.reachable, true);
     // An established home is never surveyed or chosen again.
-    assert.throws(() => home.choose(0), /already exists/);
+    await assert.rejects(home.choose(0), /already exists/);
+    // 4. The pond is drained: only a refresh near the centre may record it.
+    const homeFile = readFileSync("state/default/home.json", "utf8");
+    assert.ok(saved.resources.water.count > 0);
+    assert.equal(home.refreshSurvey(), false);
+    await cmd("fill 12 -61 24 18 -61 30 grass_block");
+    await delay(1000);
+    noteDepleted("dry-trip:clay", 60000);
+    assert.equal(home.refreshSurvey(), true);
+    const after = JSON.parse(readFileSync("state/default/survey.json", "utf8"));
+    assert.equal(after.resources.water.count, 0);
+    assert.ok(after.resources.water.checkedAt > saved.resources.water.checkedAt);
+    assert.ok(after.palette.missing.includes("water"));
+    assert.deepEqual(after.chosen, saved.chosen);
+    assert.deepEqual(after.candidates, saved.candidates);
+    assert.equal(after.palette.wood, saved.palette.wood);
+    assert.equal(readFileSync("state/default/home.json", "utf8"), homeFile);
+    await cmd("tp LabAtlas 120.5 -60 20.5");
+    await delay(1000);
+    assert.equal(home.refreshSurvey(true), false);
+    writeFileSync("state/default/survey.json", "{broken");
+    await cmd("tp LabAtlas 20.5 -60 20.5");
+    await b.waitForChunksToLoad();
+    await delay(1000);
+    home.load = () => JSON.parse(homeFile);
+    assert.equal(home.refreshSurvey(), true);
     console.log("SITE_SURVEY_OK", JSON.stringify(saved.palette));
   } else if (process.argv.includes("--night-home")) {
     // At night without a bed the bot may do home work but must not start a

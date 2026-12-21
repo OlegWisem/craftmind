@@ -3,6 +3,7 @@ import {
   session, materialReadiness, cargoItems, deliveredCargo, purpose, destination,
   horizontal, waypoints, observe, dusk, radius, type Resource,
 } from "./scouting.ts";
+import { depletedMarks, noteDepleted } from "./survey-store.ts";
 import { collectOre, observeLatePickups, orePath } from "./ore-pickup.ts";
 import { routeOre, RouteOre, oreForPick } from "./route-ore.ts";
 import { miningOrder, observeOrder, orderFailure } from "./mining-order.ts";
@@ -177,6 +178,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   const memory = getMemory();
   const houseProjectFile = runtimePath("house-project.json");
   const journey = session(home.life, Number(memory.getKV("scout-round") ?? 0));
+  for (const [key, { until }] of Object.entries(depletedMarks()))
+    journey.delays.set(key, Math.max(until, journey.delays.get(key) ?? 0));
   for (const [key, expiry] of journey.delays)
     if (expiry <= Date.now()) journey.delays.delete(key);
   const houseSkipped = journey.delays;
@@ -8112,6 +8115,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const houseReady = (key: string) => (houseBlocked.get(key) ?? 0) <= Date.now();
     const houseDelay = (key: string, ms = 120000) =>
       houseBlocked.set(key, Date.now() + ms);
+    const markDepleted = (key: string, ms: number) => {
+      houseDelay(key, ms);
+      noteDepleted(key, ms);
+    };
     const houseStock = combinedHouseStock;
     async function prepareSections() {
       const project = readHouse();
@@ -8355,7 +8362,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         if (hunting) journey.nextFood = Date.now() + (gained > 0 ? 30000 : 180000);
         else {
           journey.next = Date.now() + 120000;
-          if(gained<=0)houseDelay("dry-trip:"+t.goal,20*60000);
+          if(gained<=0)markDepleted("dry-trip:"+t.goal,20*60000);
         }
         record("scout-return", t.goal, gained);
         if (t.goal !== "food" && gained > 0) {
@@ -8514,7 +8521,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       const from = b.entity.position.clone();
       if (horizontal(from, t.dest) < 8) {
         // An old sighting can be depleted. Suppress the whole patch.
-        houseDelay("patch:" + patchKey(t.dest), 1800000);
+        markDepleted("patch:" + patchKey(t.dest), 1800000);
         t.dest = destination(base, journey.round - 1, 980, []);
         t.best = Infinity;
         if (horizontal(from, t.dest) < 8) {

@@ -478,12 +478,13 @@ export async function runProfile(profile: Profile) {
         if (b.health < 6) throw Error("Health too low to continue safely");
         if (profile.mode === "homestead") {
           // A new home is surveyed once; an established one is never moved.
-          if (!existsSync(runtimePath("home.json"))) home.choose(0);
+          if (!existsSync(runtimePath("home.json"))) await home.choose(0);
           let state = home.load();
           if (!state.claimed) {
             await home.claim();
             state = home.load();
           }
+          home.refreshSurvey();
           if (state.job.status === "blocked")
             throw Error("Home construction blocked; inspect home state");
           if (state.job.status !== "done" || !state.respawn) {

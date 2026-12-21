@@ -11,7 +11,15 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { localPlan } from "./brain.ts";
 import { serverNotice } from "./chat-origin.ts";
-import { surveySite, type SiteSurvey } from "./survey.ts";
+import {
+  refreshResources,
+  surveySite,
+  surveyWithRoutes,
+  type SiteSurvey,
+  type SurveyInput,
+} from "./survey.ts";
+import { pathProver } from "./site-routes.ts";
+import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-store.ts";
 import type { Decision } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
@@ -35,7 +43,6 @@ import {
 } from "./world.ts";
 
 const stateFile = runtimePath("home.json");
-const surveyFile = runtimePath("survey.json");
 const woods = ["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"];
 const { goals, Movements } = pf;
 const groundNames =
@@ -145,8 +152,16 @@ export class HomesteadBot {
 
   // Read-only look at the loaded terrain around the player.
   survey(): SiteSurvey {
+    return surveySite(this.surveyInput());
+  }
+
+  // The same, with routes to resources and sites checked by the pathfinder.
+  surveyRoutes() {
+    return surveyWithRoutes(this.surveyInput(), pathProver(this.bot));
+  }
+
+  surveyInput(center = this.bot.entity.position.floored()): SurveyInput {
     const b = this.bot,
-      center = b.entity.position.floored(),
       radius = 26,
       cap = 256;
     const memo = new Map<string, string | undefined>();
@@ -162,7 +177,7 @@ export class HomesteadBot {
       const matching = Object.values(b.registry.blocksByName)
         .filter((block) => match.test(block.name))
         .map((block) => block.id);
-      return b.findBlocks({ matching, maxDistance: 52, count: cap, useExtraInfo });
+      return b.findBlocks({ point: center, matching, maxDistance: 52, count: cap, useExtraInfo });
     };
     // Buried blocks are not promised: only those touching air count.
     const exposed = (block: { position: Vec3 }) =>
@@ -188,7 +203,7 @@ export class HomesteadBot {
       )
       .map((e) => e.position);
     const permissions = land();
-    return surveySite({
+    return {
       center,
       radius,
       read,
@@ -212,7 +227,43 @@ export class HomesteadBot {
       cap,
       preferredWood: this.preferredWood,
       now: Date.now(),
-    });
+    };
+  }
+
+  // Recount resources around an established home when the saved survey is old
+  // or a trip has since found something depleted. The home is never moved.
+  refreshSurvey(force = false) {
+    try {
+      if (!existsSync(stateFile)) return false;
+      const saved = readSurvey();
+      const center = new Vec3(...(saved?.center ?? this.load().site.base));
+      const here = this.bot.entity.position;
+      const away = Math.hypot(here.x - center.x, here.z - center.z);
+      // From far off, unloaded terrain would look like missing resources.
+      if (away > 40 || (!force && !surveyDue(saved, depletedMarks()))) return false;
+      for (const x of [-26, 0, 26])
+        for (const z of [-26, 0, 26])
+          if (this.read(center.offset(x, 0, z)) === undefined) return false;
+      const input = this.surveyInput(center);
+      // Animals are only visible from nearby.
+      if (away > 16) delete input.finds.animals;
+      const empty: SiteSurvey = {
+        version: 1,
+        at: input.now,
+        center: xyz(center),
+        radius: input.radius,
+        coverage: { sampled: 0, unknown: 0 },
+        resources: {},
+        candidates: [],
+        rejected: {},
+        palette: { sand: false, clay: false, missing: [] },
+      };
+      writeSurvey(refreshResources(saved ?? empty, input));
+      return true;
+    } catch (error) {
+      console.log("SURVEY_REFRESH_SKIP", String(error).slice(0, 100));
+      return false;
+    }
   }
 
   sites(): Site[] {
@@ -237,17 +288,15 @@ export class HomesteadBot {
     renameSync(temporary, stateFile);
   }
 
-  choose(index: number) {
+  async choose(index: number) {
     if (existsSync(stateFile)) throw Error("a home plan already exists");
-    const survey = this.survey();
+    const survey = await this.surveyRoutes();
+    if (existsSync(stateFile)) throw Error("a home plan already exists");
     const picked = survey.candidates[index];
     // Kept even when nothing fits, so the owner can see why.
     survey.chosen = picked;
     survey.palette.wood = picked?.wood;
-    writeFileSync(surveyFile + ".tmp", JSON.stringify(survey, null, 2) + "\n", {
-      mode: 0o600,
-    });
-    renameSync(surveyFile + ".tmp", surveyFile);
+    writeSurvey(survey);
     console.log(
       "SITE_SURVEY",
       JSON.stringify({
