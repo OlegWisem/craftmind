@@ -2,6 +2,12 @@
 
 CraftMind is designed to improve through real survival play. Start a personal profile and give your own coding agent a goal. When the bot encounters a reproducible problem or needs a new skill, use the shared engine to solve it.
 
+## Unattended agent contribution
+
+If you have authenticated Claude Code and want to execute the current development assignment without an interactive conversation, run `./scripts/run-contributor.sh` in your own dedicated clone. It uses Claude's print mode and authorized local development tools, loads [the mission](docs/development/mission.md), runs the agent through implementation, independent testing, and local commits, and requires an evidence report. The research and previous failure analysis are bundled with the assignment. The launcher can accept Claude CLI options (e.g. `--model`); omitted limits use the contributor's configured model and CLI defaults. Set any desired spending budget yourself. Review the resulting feature branch and report before opening a PR. Claude must already have the necessary account and local environment permissions. Use a private test server unless you explicitly authorize a shared-server trial.
+
+## Manual contribution
+
 1. Fork the repository or create a feature branch.
 2. Install dependencies with `npm ci` and create an ignored local profile.
 3. Reproduce the problem in an isolated Minecraft world when possible. Record the observed failure, relevant version, and expected result, using synthetic or anonymized data in the issue.

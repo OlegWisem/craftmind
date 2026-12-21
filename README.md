@@ -10,6 +10,16 @@ Clone the repository and give your coding agent (Codex, Claude Code, OpenCode, o
 
 [AGENTS.md](AGENTS.md) describes the setup conversation, profile creation, operation, and contribution workflow. The assistant and the in-game planning model can be completely different models.
 
+## Unattended contribution mission
+
+To let an authenticated Claude Code instance autonomously improve CraftMind, use a dedicated clone and run:
+
+```sh
+./scripts/run-contributor.sh
+```
+
+The launcher uses Claude Code in print mode with unattended tool permissions. It instructs the agent to research, implement and test the complete [development mission](docs/development/mission.md), use a safe independent local Minecraft world, and make local commits. No interactive bot setup or routine decisions are required. The assignment covers resource-aware medieval house design, planned construction and scaffolding, movement and continuous defense/chat, item and death recovery, general crafting/resource acquisition, and renewable farms. The agent starts from [historical field notes](docs/development/field-notes.md) and [research references](docs/development/research.md). It can use subagents and takes responsibility for verifying the integrated result. Additional CLI options such as `--model` or a caller-selected budget may be passed to the launcher. See the [contribution workflow](CONTRIBUTING.md).
+
 ## Quick start
 
 Prerequisites are Node.js 26 or newer, npm, a Minecraft Java server that permits your player to connect, and an AI model endpoint or command. The pinned Mineflayer installation is tested against Java 26.1. Other Minecraft versions depend on Mineflayer and the selected server adapter.
@@ -38,10 +48,10 @@ npm start -- stop rowan
 
 ## Gameplay modes
 
-| Mode | Purpose |
-| --- | --- |
-| `tasks` | Model-led sequences of collection, crafting, procedural building, exploration, and return-home tasks. Useful for testing a new player or completing a specific request. |
-| `homestead` | Establish a verified base, then plan ongoing survival, farming, lighting, resource expeditions, mining, equipment, storage, and construction. |
+| Mode        | Purpose                                                                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tasks`     | Model-led sequences of collection, crafting, procedural building, exploration, and return-home tasks. Useful for testing a new player or completing a specific request. |
+| `homestead` | Establish a verified base, then plan ongoing survival, farming, lighting, resource expeditions, mining, equipment, storage, and construction.                           |
 
 Each profile has its own goal, persona, priorities, and model configuration. Set `progression` to `basic`, `iron`, or `diamond` to choose an equipment policy. A custom blueprint and a construction project can be supplied for more complex building tasks. See [building](docs/building.md).
 

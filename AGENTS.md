@@ -2,6 +2,10 @@
 
 CraftMind is a reusable Minecraft automation engine. A user's bot configuration and game state belong to that user's local profile, and generally applicable features and bug fixes belong in this repository.
 
+## Unattended repository development
+
+When invoked for the [development mission](docs/development/mission.md) or via `scripts/run-contributor.sh`, use the assignment and defaults there. Read its linked field notes and research, implement the requested improvements, run applicable tests in an isolated local world, and commit reviewed changes on a feature branch. Do not start the personal-player setup conversation during an unattended development run. A contributor may use independent subagents and is responsible for integration and verification. Record the observed results and unresolved blockers in the development report.
+
 ## First use
 
 When the user has not selected a profile, ask what they want to accomplish first. Establish the missing details in a short conversation:
