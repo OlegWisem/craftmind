@@ -45,8 +45,11 @@ for attempt in {1..100}; do
 done
 grep -Fq 'Done (' test.log
 head -n 7 "$project/lab/fixture.txt" >&3
-sleep 2
-grep -Fq 'Test passed' test.log
+for attempt in {1..30}; do
+ grep -Fq 'Test passed' test.log && break
+ sleep 1
+done
+grep -Fq 'Test passed' test.log || { echo "Lab server did not get ready"; tail -15 test.log; exit 1; }
 cd "$project"
 if [[ "${1:-}" == "--village" ]]; then
  echo "VILLAGE_READY $d"

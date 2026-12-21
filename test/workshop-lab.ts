@@ -741,6 +741,9 @@ try {
         "tp LabAtlas 0.5 -40 0.5",
       ].join("\n"),
     );
+    // Under load the client can still show the terrain from before the fill.
+    for (let i = 0; i < 100 && !(b.entity.onGround && home.read(new Vec3(3, -40, -1)) === "iron_ore" &&
+      home.read(new Vec3(5, -40, 1)) === "iron_ore" && home.read(new Vec3(0, -41, 0)) === "stone"); i++) await delay(100);
     await workshop(home, ["auto", "45"]);
     const job = home.load().tasks?.[0];
     assert.equal(job?.target, 3);

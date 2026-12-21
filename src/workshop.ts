@@ -3310,6 +3310,21 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       }
       return false;
     };
+    const digFace = (p: Vec3) => {
+      const eye = b.entity.position.offset(0, 1.62, 0);
+      const center = p.offset(0.5, 0.5, 0.5);
+      for (const axis of ["y", "x", "z"] as const) {
+        const d = eye[axis] - center[axis];
+        if (Math.abs(d) <= 0.5) continue;
+        const face = new Vec3(0, 0, 0);
+        face[axis] = Math.sign(d);
+        const delta = center.plus(face.scaled(0.5)).minus(eye);
+        const range = delta.norm() + 0.05;
+        const hit = b.world.raycast(eye, delta.normalize(), range) as unknown as { position?: Vec3 } | null;
+        if (hit?.position?.equals(p)) return face;
+      }
+      throw Error("Block not in view");
+    };
     const torchIds = [
       b.registry.blocksByName.torch?.id,
       b.registry.blocksByName.wall_torch?.id,
@@ -3531,7 +3546,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       const loot = (roofMine()===block.name?roofDrop(block.name):undefined) ??
         oreDrop[block.name.replace(/^deepslate_/, "").replace(/_ore$/, "")];
       const before = loot ? s.count(loot) : 0;
-      await b.dig(oreForPick(block, b.heldItem ?? undefined), true, "raycast");
+      await b.dig(oreForPick(block, b.heldItem ?? undefined), true, digFace(v));
       await delay(200);
       if (!pass(v)) throw Error("dig rejected " + v);
       if (state.diamondOre && v.equals(pos(state.diamondOre.ore))) clearDiamond();
