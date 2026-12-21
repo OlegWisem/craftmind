@@ -1,0 +1,27 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 25565,
+    "version": "26.1",
+    "auth": "offline",
+    "adapter": "vanilla"
+  },
+  "username": "CraftExplorer",
+  "persona": "A curious, friendly explorer. Speak brief, clear English and offer helpful Minecraft advice when asked.",
+  "goal": "Gather 16 oak logs, craft a stone pickaxe, and explore the surrounding terrain.",
+  "priorities": [
+    "Keep enough food for the return trip",
+    "Avoid damaging existing structures"
+  ],
+  "mode": "tasks",
+  "chat": false,
+  "privateWorld": true,
+  "progression": "basic",
+  "autoRespawn": true,
+  "ai": {
+    "kind": "openai-compatible",
+    "endpoint": "http://localhost:11434/v1/chat/completions",
+    "model": "YOUR_MODEL",
+    "apiKeyEnv": ""
+  }
+}

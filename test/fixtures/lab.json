@@ -1,0 +1,45 @@
+{
+  "host": "127.0.0.1",
+  "port": 25576,
+  "version": "26.1",
+  "username": "FixtureBot",
+  "persona": "A helpful Minecraft test player",
+  "zone": {
+    "travel": [
+      -30,
+      -61,
+      -30,
+      30,
+      -40,
+      30
+    ],
+    "build": [
+      0,
+      -60,
+      -12,
+      20,
+      -42,
+      14
+    ],
+    "mine": [
+      -22,
+      -60,
+      -18,
+      -2,
+      -50,
+      18
+    ],
+    "dimension": "overworld",
+    "home": [
+      0,
+      -60,
+      0
+    ]
+  },
+  "talk": true,
+  "reviewMinutes": 20,
+  "dailyCalls": 48,
+  "login": null,
+  "dashboardPort": 18746,
+  "model": "deepseek-v4.1-flash-fast"
+}

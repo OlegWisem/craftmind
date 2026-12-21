@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Independent offline vanilla block-state tests. No listening ports.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+d=$(mktemp -d /tmp/house-vanilla.XXXXXXXX)
+trap 'rm -rf -- "$d"' EXIT
+jar="$PWD/state/server/versions/26.1/server-26.1.jar"
+test -f "$jar"
+classpath="$jar:$(find "$PWD/state/server/libraries" -name '*.jar' -printf '%p:')"
+javac -proc:none -d "$d" -cp "$classpath" lab/house-vanilla/HouseWorld.java
+if [[ "${1:-}" == "--console" ]]; then
+  (cd "$d" && java -Xmx1400m -cp ".:$classpath" HouseWorld)
+else
+  node lab/house-vanilla/check.mjs "$d" "$classpath" "$@"
+fi

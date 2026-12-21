@@ -1,0 +1,1426 @@
+import { vanilla, type ServerAdapter } from "./servers/adapter.ts";
+import { runtimePath } from "./runtime-state.ts";
+import { nearHouse } from "./house-clearance.ts";
+import { Life } from "./life.ts";
+import { guard as defend } from "./defense.ts";
+import { land, permitted, clearArea, trunk, soil } from "./land.ts";
+import type { Bot } from "mineflayer";
+import pf from "mineflayer-pathfinder";
+import { Vec3 } from "vec3";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { localPlan } from "./brain.ts";
+import type { Decision } from "./brain.ts";
+import { tendWheat } from "./survival.ts";
+import { Skills, inventory, stop } from "./skills.ts";
+import { walkGoal } from "./walk.ts";
+import { entityTexts, isOwnGrave } from "./graves.ts";
+import type { Job } from "./store.ts";
+import type { NightPolicy } from "./night-policy.ts";
+import type { Advisor } from "./advisor.ts";
+import {
+  air,
+  buildStage,
+  materials,
+  diff,
+  house,
+  inside,
+  pos,
+  stairs,
+  xyz,
+  type Point,
+  type Zone,
+} from "./world.ts";
+
+const stateFile = runtimePath("home.json");
+const { goals, Movements } = pf;
+const groundNames =
+  /^(grass_block|dirt|stone|sand|red_sand|(\w+_)?terracotta)$/;
+const plants = new Set([
+  "short_grass",
+  "tall_grass",
+  "large_fern",
+  "fern",
+  "dead_bush",
+  "dandelion",
+  "poppy",
+]);
+const width = 5,
+  length = 7;
+
+type Site = { base: Point; marker: Point; wood: string; score: number };
+type Home = {
+  site: Site;
+  timber?: boolean;
+  rebuilt?: boolean;
+  rebuildWood?: string;
+  diamondOre?: { ore: Point; stand: Point };
+
+  claimed: boolean;
+  bed?: Point;
+  pendingBed?: { at: Point; name: string; before: number };
+  retiredBed?: Point;
+  respawn: boolean;
+  job: Job;
+  tasks?: Job[];
+  farm?: Point[];
+  farmExclusion?: import("./world.ts").Box;
+  cabinCleared?: boolean;
+  siteFill?: Point;
+  workbenchAt?: Point;
+  kilnAt?: Point;
+  storage?: Point[];
+  pendingWater?: Point;
+  mineTried?: string[];
+  mineBridges?: Point[];
+  freshMine?: { tier: "iron" | "diamond"; path: Point[]; lights?: Point[] };
+};
+
+// Both strips are west of the cabin. Reserve the marker, bed and rear access.
+export function stationSites(
+  marker: Vec3,
+  read: (p: Vec3) => string | undefined,
+) {
+  const spots: Vec3[] = [];
+  for (const dx of [0, 1, -1, -2]) {
+    for (const dz of [2, 3, 4, 5, 6, 1]) {
+      const base = marker.offset(dx, 0, dz);
+      for (const dy of [0, 1, -1]) spots.push(base.offset(0, dy, 0));
+    }
+  }
+  const available = spots.filter(
+    (p) =>
+      air(read(p)) &&
+      air(read(p.offset(0, 1, 0))) &&
+      groundNames.test(read(p.offset(0, -1, 0)) ?? ""),
+  );
+  const bench = spots.find((p) => read(p) === "crafting_table") ?? available[0];
+  const furnace =
+    spots.find((p) => read(p) === "furnace") ??
+    available.find((p) => !p.equals(bench));
+  return { bench, furnace };
+}
+
+export class HomesteadBot {
+  bot: Bot;
+  ready: () => boolean;
+  halted = false;
+  away = false;
+  activity = "";
+  life = new Life();
+  greet?: () => Promise<void>;
+  ai?: Advisor;
+  nightPolicy?: NightPolicy;
+
+  retryAfter = 0;
+  recoveryNextAt = 0;
+  recoveryHistory: Array<{
+    at: number;
+    failedAction: string;
+    failure: string;
+    action: string;
+    outcome: string;
+  }> = [];
+  farmRetry = 0;
+  skipped = new Map<string, number>();
+  server: ServerAdapter;
+  allowedZone?: Zone;
+  goal = "";
+  priorities: string[] = [];
+  progression: "basic" | "iron" | "diamond" = "basic";
+  constructor(bot: Bot, ready: () => boolean, server: ServerAdapter = vanilla, allowedZone?: Zone) {
+    this.server = server;
+    this.allowedZone = allowedZone;
+    this.bot = bot;
+    this.ready = ready;
+  }
+
+  read = (p: Vec3) => this.bot.blockAt(p, false)?.name;
+  free = (p: Vec3) => air(this.read(p)) || plants.has(this.read(p) ?? "");
+
+  sites(): Site[] {
+    const b = this.bot,
+      center = b.entity.position.floored();
+
+    const availableWood = [
+      "oak",
+      "jungle",
+      "acacia",
+      "birch",
+      "spruce",
+      "dark_oak",
+    ]
+      .map((wood) => ({
+        wood,
+        occurrences: b.findBlocks({
+          matching: b.registry.blocksByName[wood + "_log"].id,
+          maxDistance: 52,
+          count: 32,
+          useExtraInfo: (block) =>
+            [
+              "dirt",
+              "grass_block",
+              "podzol",
+              "coarse_dirt",
+              "rooted_dirt",
+            ].includes(this.read(block.position.offset(0, -1, 0)) ?? ""),
+        }),
+      }))
+      .filter((entry) => entry.occurrences.length);
+
+    if (!availableWood.length) return [];
+    const result: Site[] = [];
+    const memo = new Map<string, string | undefined>();
+    const block = (p: Vec3) => {
+      const key = p.toString();
+      if (!memo.has(key)) memo.set(key, this.read(p));
+      return memo.get(key);
+    };
+    for (let x = center.x - 26; x <= center.x + 26; x += 2)
+      for (let z = center.z - 26; z <= center.z + 26; z += 2) {
+        for (let y = center.y - 7; y <= center.y + 5; y++) {
+          const origin = new Vec3(x, y, z);
+          const pads = [origin.offset(-2, 0, 2), origin.offset(2, 0, -2)];
+          let valid = pads.every(
+            (p) =>
+              groundNames.test(block(p.offset(0, -1, 0)) ?? "") &&
+              (air(block(p)) || plants.has(block(p) ?? "")),
+          );
+          for (let dx = 0; valid && dx < width; dx++)
+            for (let dz = 0; valid && dz <= length + 1; dz++) {
+              const p = origin.offset(dx, 0, dz);
+              if (!groundNames.test(block(p.offset(0, -1, 0)) ?? "")) {
+                valid = false;
+                break;
+              }
+              for (let dy = 0; dy <= 5; dy++) {
+                const name = block(p.offset(0, dy, 0));
+                if (!air(name) && !(dy === 0 && plants.has(name ?? ""))) {
+                  valid = false;
+                  break;
+                }
+              }
+            }
+          if (!valid || (this.allowedZone && ![origin.offset(-8,-4,-8),origin.offset(8,12,8),pads[0]].every(p => inside(this.allowedZone!.build,p)))) continue;
+          const nearby = availableWood
+            .map(({ wood, occurrences }) => ({
+              wood,
+              count: occurrences.filter((p) => p.distanceTo(origin) < 24)
+                .length,
+              distance: Math.min(
+                ...occurrences.map((p) => p.distanceTo(origin)),
+              ),
+            }))
+            .sort((a, c) => c.count - a.count || a.distance - c.distance)[0];
+          if (nearby.distance > 35) continue;
+          result.push({
+            base: xyz(origin),
+            marker: xyz(pads[0]),
+            wood: nearby.wood,
+            score:
+              nearby.count * 0.9 -
+              nearby.distance -
+              origin.distanceTo(center) * 0.45,
+          });
+        }
+      }
+    return result.sort((a, b) => b.score - a.score).slice(0, 8);
+  }
+
+  load(): Home {
+    if (!existsSync(stateFile)) throw Error("choose a home site first");
+    return JSON.parse(readFileSync(stateFile, "utf8")) as Home;
+  }
+
+  save(home: Home) {
+    const temporary = stateFile + ".tmp";
+    writeFileSync(temporary, JSON.stringify(home, null, 2) + "\n", {
+      mode: 0o600,
+    });
+    renameSync(temporary, stateFile);
+  }
+
+  choose(index: number) {
+    if (existsSync(stateFile)) throw Error("a home plan already exists");
+    const site = this.sites()[index];
+    if (!site) throw Error("no flat site near wood in the loaded area");
+    const plan: Decision = {
+      action: "build",
+      item: "none",
+      count: 1,
+      wood: site.wood,
+      width,
+      length,
+      roof: "stepped",
+      site: 0,
+      radius: 28,
+      reason: "Starter cabin",
+      proposal: "",
+      message: "",
+    };
+    const home: Home = {
+      site,
+      timber: true,
+      claimed: false,
+      respawn: false,
+      job: {
+        id: 1,
+        goal: "Starter cabin",
+        status: "queued",
+        plan,
+        base: site.base,
+        failures: 0,
+      },
+    };
+    this.save(home);
+    console.log("HOME_PLAN", site);
+    return home;
+  }
+
+  skills(home: Home) {
+    const [x, y, z] = home.site.marker;
+    const zone: Zone = {
+      build: [x - 8, y - 4, z - 8, x + 8, y + 12, z + 8],
+      mine: [x - 42, y - 10, z - 42, x + 42, y + 9, z + 42],
+      // The owner allowed longer resource trips away from the base. Building
+      // and tunnelling permissions stay local (build/mine above); only
+      // surface travel and checked natural harvesting use this wider box.
+      travel: [x - 160, y - 25, z - 160, x + 160, y + 45, z + 160],
+      home: [x + 4, y, z - 4],
+      dimension: this.bot.game.dimension,
+    };
+    if (this.allowedZone) {
+      const allowed = this.allowedZone;
+      zone.travel = [...allowed.travel];
+      zone.mine[1] = allowed.mine[1];
+      for (const key of ["build", "mine"] as const) {
+        zone[key] = zone[key].map((n, i) => i < 3 ? Math.max(n, allowed[key][i]) : Math.min(n, allowed[key][i])) as typeof allowed[typeof key];
+      }
+      zone.dimension = allowed.dimension;
+    }
+    const sk = new Skills(
+      this.bot,
+      zone,
+      () => this.ready() && !this.halted,
+    );
+    sk.timberCabin = !!home.timber;
+    sk.skipped = this.skipped;
+
+    sk.go = (goal) => this.walk(sk, goal);
+    const zones = land();
+    sk.canHarvestAt = (p) =>
+      !inside(zone.build, p) &&
+      permitted(zones, p, "quarry") &&
+      clearArea(this.read, p, zones, true) &&
+      !/(log|leaves|cobblestone)$/.test(this.read(p) ?? "");
+    const collect = sk.collect.bind(sk);
+    sk.collect = async (item) => {
+      if (item.endsWith("_log")) {
+        const species = item.slice(0, -4);
+        if (
+          !["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"].includes(
+            species,
+          )
+        )
+          throw Error("unsupported tree");
+        return this.timber(sk, home, species);
+      }
+      return collect(item);
+    };
+    sk.canChange = (p) => permitted(zones, p, "home");
+    sk.relocateFor = async (item) => {
+      throw Error("no accessible " + item + " in mining zone");
+    };
+    this.bot.pathfinder.tickTimeout = 80;
+    this.bot.pathfinder.movements.allowSprinting = false;
+    this.bot.pathfinder.movements.blocksToAvoid.add(
+      this.bot.registry.blocksByName.water.id,
+    );
+    sk.wood = home.site.wood;
+    const stations = stationSites(pos(home.site.marker), this.read);
+    sk.workbench = stations.bench;
+    sk.furnaceSite = stations.furnace;
+    return sk;
+  }
+
+  naturalTrunk(p: Vec3, name: string) {
+    let top = p;
+    for (let i = 0; i < 32 && this.read(top.offset(0, 1, 0)) === name; i++)
+      top = top.offset(0, 1, 0);
+    const leaves =
+      this.bot.registry.blocksByName[name.replace("_log", "_leaves")];
+    return (
+      !!leaves &&
+      this.bot.findBlocks({
+        point: top,
+        matching: leaves.id,
+        maxDistance: 4,
+        count: 1,
+        useExtraInfo: (block) => block.getProperties().persistent === false,
+      }).length > 0
+    );
+  }
+
+  async timber(sk: Skills, h: Home, species = h.site.wood) {
+    const b = this.bot;
+    const name = species + "_log";
+    const planks = species + "_planks";
+    const origin = pos(h.site.marker);
+    const zones = land();
+    const plan = (p: Vec3) =>
+      trunk(
+        p,
+        name,
+        this.read,
+        (v) =>
+          inside(sk.z.mine, v) &&
+          !inside(sk.z.build, v) &&
+          permitted(zones, v, "forest") &&
+          clearArea(this.read, v, zones, true),
+        (v) => this.naturalTrunk(v, name),
+      );
+    const logs = b.findBlocks({
+      point: origin,
+      matching: b.registry.blocksByName[name].id,
+      maxDistance: 48,
+      count: 50,
+      useExtraInfo: (block) => {
+        const p = block.position;
+        return (
+          permitted(zones, p, "forest") &&
+          soil.test(this.read(p.offset(0, -1, 0)) ?? "") &&
+          (sk.skipped.get(p.toString()) ?? 0) <= Date.now()
+        );
+      },
+    });
+    logs.sort(
+      (a, c) =>
+        a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position),
+    );
+    console.log("TREES", logs.length);
+    let p: Vec3 | undefined;
+    for (const root of logs) {
+      const column = plan(root);
+      if (!column.length) {
+        console.log("TREE_SKIP", xyz(root), "plan");
+        continue;
+      }
+      if (await sk.reachable(new goals.GoalNear(...xyz(root), 1), true)) {
+        p = root;
+        break;
+      }
+      console.log("TREE_SKIP", xyz(root), "path");
+    }
+    if (!p) throw Error("no isolated reachable tree in reviewed forest");
+    try {
+      await sk.go(new goals.GoalNear(...xyz(p), 1));
+      sk.check();
+      const aim = (v: Vec3) => {
+        const eye = b.entity.position.offset(0, 1.62, 0),
+          center = v.offset(0.5, 0.5, 0.5);
+        const dx = eye.x - center.x,
+          dz = eye.z - center.z;
+        return Math.abs(dx) > Math.abs(dz)
+          ? center.offset(Math.sign(dx) * 0.49, 0, 0)
+          : center.offset(0, 0, Math.sign(dz) * 0.49);
+      };
+      const column = plan(p);
+      if (
+        !column.length ||
+        column.some((v) => {
+          const block = b.blockAt(v);
+          return !block || !b.canDigBlock(block);
+        })
+      )
+        throw Error("whole tree not reachable");
+      const before = sk.count(name);
+      const tool = b.pathfinder.bestHarvestTool(b.blockAt(p)!);
+      if (tool) await b.equip(tool, "hand");
+      for (const v of column) {
+        sk.check();
+        const log = b.blockAt(v);
+        if (
+          log?.name !== name ||
+          !clearArea(this.read, v, zones, true) ||
+          (!air(this.read(v.offset(0, 1, 0))) && v.y !== column[0].y) ||
+          !b.canDigBlock(log)
+        )
+          throw Error("tree changed");
+        sk.check();
+        let target = log;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const eye = b.entity.position.offset(0, 1.62, 0);
+          if (eye.distanceTo(v.offset(0.5, 0.5, 0.5)) > 4.4)
+            throw Error("trunk too far");
+          await b.lookAt(aim(v), true);
+          await delay(120);
+          sk.check();
+          const hit = b.blockAtCursor(4.5);
+          if (hit?.position.equals(v)) break;
+          if (
+            hit &&
+            (hit.name.endsWith("_leaves") || hit.name === "vine") &&
+            b.canDigBlock(hit)
+          ) {
+            await b.dig(hit, true, "raycast");
+            await delay(180);
+            sk.check();
+            target = b.blockAt(v)!;
+            continue;
+          }
+          throw Error("trunk obscured");
+        }
+        if (!b.blockAtCursor(4.5)?.position.equals(v))
+          throw Error("trunk obscured");
+        await b.dig(b.blockAt(v) ?? target, true, "raycast");
+        await delay(300);
+        if (!air(this.read(v))) throw Error("tree cut rejected " + xyz(v));
+      }
+      console.log("TREE_COMPLETE", xyz(p), column.length);
+      await delay(600);
+      for (
+        let attempt = 0;
+        attempt < 4 && sk.count(name) - before < column.length;
+        attempt++
+      ) {
+        sk.check();
+        const loose = b.nearestEntity(
+          (e) =>
+            e.name === "item" &&
+            e.position.distanceTo(p) < 4 &&
+            e.getDroppedItem()?.name === name,
+        );
+        if (!loose) {
+          await delay(300);
+          continue;
+        }
+        const dest = loose.position.floored();
+        if (
+          !inside(sk.z.travel, dest) ||
+          !soil.test(this.read(dest.offset(0, -1, 0)) ?? "")
+        )
+          break;
+        await sk.go(new goals.GoalBlock(...xyz(dest)));
+        await delay(350);
+      }
+      if (sk.count(name) === before) throw Error("wood drop missed");
+      console.log("WOOD", sk.count(name), sk.count(planks));
+    } catch (e) {
+      for (const log of logs)
+        if (log.x === p.x && log.z === p.z)
+          sk.skipped.set(log.toString(), Date.now() + 120000);
+      throw e;
+    }
+  }
+
+  async walk(sk: Skills, goal: pf.goals.Goal) {
+    sk.check();
+    await walkGoal(this.bot, goal, () => sk.check(), {
+      timeoutMs: 30000,
+      log: (...args) => console.log("WALK", ...args),
+    });
+    sk.check();
+  }
+
+  emergencyRetreat() {
+    if (this.server.retreatCommand) this.bot.chat(this.server.retreatCommand);
+    else stop(this.bot);
+  }
+
+  halt() {
+    this.halted = true;
+    stop(this.bot);
+  }
+
+  async removePlant(p: Vec3, skills: Skills) {
+    const plant = this.bot.blockAt(p);
+    if (!plant || !plants.has(plant.name)) return;
+    if (!inside(skills.z.build, p)) throw Error("plant outside the plot");
+    console.log("CLEAR", xyz(p), xyz(this.bot.entity.position));
+    if (!this.bot.canDigBlock(plant))
+      await skills.go(new goals.GoalNear(...xyz(p), 2));
+    skills.check();
+    if (skills.canChange?.(p) === false) throw Error("protected land");
+    if (this.read(p) === plant.name) await this.bot.dig(plant, true);
+  }
+
+  async claim() {
+    this.halted = false;
+    const home = this.load();
+    if (home.claimed) {
+      console.log("CLAIM_ALREADY_CONFIRMED");
+      return;
+    }
+    const b = this.bot,
+      sk = this.skills(home),
+      marker = pos(home.site.marker);
+    if (plants.has(this.read(marker) ?? "")) await this.removePlant(marker, sk);
+    if (!air(this.read(marker)))
+      throw Error("reserved claim position is occupied");
+    if (!this.server.claimBlock) {
+      if (!this.allowedZone || !inside(this.allowedZone.build, marker)) throw Error("Owner-authorized build zone required");
+      home.claimed = true;
+      this.save(home);
+      return;
+    }
+    if (!b.inventory.items().some((i) => i.name === this.server.claimBlock))
+      throw Error("claim block absent");
+    let feedback = "";
+    const seen = (message: string, origin: string) => {
+      if (origin !== "chat" && this.server.claimFeedback?.(message, b.username)) feedback = message;
+    };
+    b.on("messagestr", seen);
+    try {
+      await sk.place(marker, this.server.claimBlock);
+      await delay(1200);
+      if (!feedback) throw Error("claim acknowledgement not received");
+      home.claimed = true;
+      this.save(home);
+      console.log("CLAIM_CONFIRMED", home.site.marker);
+    } finally {
+      b.off("messagestr", seen);
+    }
+  }
+
+  field(home: Home, sk: Skills, target = 64) {
+    const marker = pos(home.site.marker), base = pos(home.site.base);
+    const excluded = (p: Vec3) => !!home.farmExclusion && nearHouse(p,home.farmExclusion);
+    const reserved = (p: Vec3) =>
+      excluded(p) || (p.x >= base.x - 1 && p.x <= base.x + 5 &&
+        p.z >= base.z - 2 && p.z <= base.z + 7) ||
+      (home.freshMine?.path ?? []).some((v) => v[1] >= base.y - 5 && v[0] === p.x && v[2] === p.z) ||
+      [marker, ...(home.bed ? [pos(home.bed)] : []),
+        ...(home.storage ?? []).map(pos)].some((v) =>
+          v.x === p.x && v.z === p.z);
+    const safe = (p: Vec3) =>
+      !reserved(p) && [p, p.offset(0, -1, 0), p.offset(0, 1, 0)].every(
+        (v) => inside(sk.z.build, v) && sk.canChange?.(v) !== false,
+      ) && ["grass_block", "dirt", "farmland"].includes(
+        this.read(p.offset(0, -1, 0)) ?? "",
+      ) && (air(this.read(p)) || plants.has(this.read(p) ?? "") ||
+        this.read(p) === "wheat") && air(this.read(p.offset(0, 1, 0)));
+    const field = new Map<string, Vec3>();
+    const candidates: { p: Vec3; wet: boolean }[] = [];
+    for (const p of (home.farm ?? []).map(pos))
+      if (safe(p) || (!excluded(p) && this.read(p) === "wheat" && inside(sk.z.build, p) && sk.canChange?.(p) !== false))
+        field.set(p.toString(), p);
+    const [x0,,z0,x1,,z1] = sk.z.build;
+    const reach=home.farmExclusion?32:7;
+    for (let x = Math.max(-reach,x0-marker.x); x <= Math.min(reach,x1-marker.x); x++)
+      for (let z = Math.max(-reach,z0-marker.z); z <= Math.min(reach,z1-marker.z); z++)
+        for (let y = -2; y <= 2; y++) {
+          const p = marker.offset(x, y, z);
+          if (!safe(p) || field.has(p.toString())) continue;
+          if (this.read(p) === "wheat") {
+            field.set(p.toString(), p);
+            continue;
+          }
+          // Hydration reaches four blocks horizontally, including diagonals,
+          // with water at farmland height or one block above it.
+          let wet = false;
+          for (let dx = -4; dx <= 4 && !wet; dx++)
+            for (let dz = -4; dz <= 4 && !wet; dz++)
+              for (const dy of [-1, 0])
+                if (this.read(p.offset(dx, dy, dz)) === "water") wet = true;
+          candidates.push({ p, wet });
+        }
+    candidates.sort((a, b) => Number(b.wet) - Number(a.wet) ||
+      a.p.distanceTo(marker) - b.p.distanceTo(marker));
+    for (const { p } of candidates) {
+      if (field.size >= target) break;
+      field.set(p.toString(), p);
+    }
+    return [...field.values()];
+  }
+
+  enqueue(goal: string, plan?: Decision) {
+    const home = this.load();
+    plan ??= localPlan(goal);
+    if (
+      !plan ||
+      !["collect", "craft", "build", "home", "explore", "survive"].includes(
+        plan.action,
+      )
+    )
+      throw Error("expected a direct mining or crafting goal");
+    const tasks = (home.tasks ??= []);
+    if (
+      tasks.filter((j) => j.status === "queued" || j.status === "running")
+        .length >= 16
+    )
+      throw Error("task queue full");
+    plan.wood = home.site.wood;
+    const job: Job = {
+      goal,
+      id: (tasks.at(-1)?.id ?? home.job.id) + 1,
+      status: "queued",
+      plan,
+      failures: 0,
+    };
+    tasks.push(job);
+    this.save(home);
+    console.log("QUEUED", job.id, goal);
+  }
+
+  async returnHome(home: Home) {
+    const b = this.bot;
+    if (!home.respawn || !this.ready() || this.halted)
+      throw Error("no verified return point");
+    const marker = pos(home.site.marker);
+    const bed = home.bed ? pos(home.bed) : undefined;
+    // Many routines call returnHome defensively after a blocked build step.
+    // If the bot already stands at its confirmed bed, another /home packet
+    // only produces a needless teleport and a visible "Ты дома" message.
+    if (
+      bed &&
+      b.entity.position.distanceTo(bed) <= 1.2 &&
+      b.entity.position.distanceTo(marker) <= 12
+    ) {
+      this.away = false;
+      return;
+    }
+    console.log("HOME_TELEPORT", xyz(b.entity.position), this.activity);
+    if (this.server.homeCommand) {
+      b.chat(this.server.homeCommand);
+      await delay(2000);
+    } else {
+      const skills = this.skills(home);
+      const [x,y,z]=home.site.base;
+      const here=b.entity.position;
+      if(here.x>=x && here.x<x+5 && here.z>=z && here.z<z+7 && here.y>=y && here.y<y+4){
+        const door=b.blockAt(new Vec3(x+2,y+1,z));
+        if(door?.name===home.site.wood+"_door" && !door.getProperties().open){
+          await skills.approach(door.position,3); skills.check(); await b.activateBlock(door); await delay(250);
+        }
+      }
+      await skills.go(new goals.GoalNear(...xyz(marker), 2));
+    }
+    if (b.entity.position.distanceTo(marker) > 12)
+      throw Error("home transfer failed");
+    this.away = false;
+  }
+
+  // A shift stays on one connection. Breaks and blocked tasks never trigger a relog.
+  async shift(minutes: number) {
+    if (!Number.isFinite(minutes) || minutes < 1 || minutes > 480)
+      throw Error("shift duration 1–480 minutes");
+    const end = Date.now() + minutes * 60000;
+    this.halted = false;
+    const initial = this.load();
+    if (!initial.claimed || !initial.respawn)
+      throw Error("verified plot and bed required");
+    let stalls = 0;
+    const zone = this.skills(initial).z.travel;
+    while (!this.halted && this.ready() && Date.now() < end - 1000) {
+      const b = this.bot;
+      if (this.retryAfter > Date.now()) {
+        await delay(1000);
+        continue;
+      }
+      if (this.away || !inside(zone, b.entity.position))
+        await this.returnHome(initial);
+      if (this.halted || !this.ready()) break;
+      try {
+        await this.run(
+          Math.min(180, Math.max(1, Math.floor((end - Date.now()) / 1000))),
+          true,
+        );
+        const h = this.load();
+        if (
+          h.job.status === "done" &&
+          !h.tasks?.some((t) => t.status === "queued" || t.status === "running")
+        )
+          break;
+        stalls = 0;
+      } catch (error) {
+        if (this.halted || !this.ready()) break;
+        if (this.load().job.status === "blocked" || ++stalls >= 3 || b.food < 9)
+          throw error;
+        this.retryAfter = Date.now() + 60000;
+        console.log("BREAK", String(error));
+      }
+    }
+  }
+
+  async run(seconds: number, continuous = false) {
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 540)
+      throw Error("home work duration must be 1–540 seconds");
+    this.halted = false;
+    const home = this.load();
+    if (!home.claimed) throw Error("claim is not confirmed");
+    const b = this.bot,
+      sk = this.skills(home),
+      plan = home.job.plan!;
+    home.job.base = home.site.base;
+    plan.radius = 32;
+    const cells = house(home.site.base, plan, home.timber);
+    const scaffold = stairs(home.site.base, plan, home.timber);
+    if ([...cells, ...scaffold].some((c) => !inside(sk.z.build, pos(c.at))))
+      throw Error("blueprint exceeds claimed plot");
+    const deadline = Date.now() + seconds * 1000;
+    let failures = 0;
+    b.on("death", this.onDeath);
+    let retreat = false;
+    const watch = defend(
+      b,
+      () => !this.halted && this.ready(),
+      () => {
+        this.away = true;
+        this.emergencyRetreat();
+      },
+      (p) => inside(sk.z.travel, p),
+      () => this.life.danger(),
+    );
+    const guard = sk.guard;
+    sk.guard = () => guard() && watch.ok();
+    const surface = () => {
+      if (!watch.ok()) retreat = true;
+    };
+    b.on("physicsTick", surface);
+    let resets = 0;
+    const corrected = () => {
+      resets++;
+    };
+    b.on("forcedMove", corrected);
+    const monitor = setInterval(() => {
+      console.log("WATCH", xyz(b.entity.position), resets, b.food, b.health);
+      resets = 0;
+    }, 15000);
+    try {
+      while (Date.now() < deadline && !this.halted && !retreat) {
+        if (!this.ready() || b.health <= 6) throw Error("survival stop");
+        if (b.currentWindow) throw Error("close open menu before work");
+        if (((b.health < 18 && b.food < 19) || b.food < 16) && (await sk.eat()))
+          continue;
+        this.activity = "build";
+        if (!sk.threat()) await this.greet?.();
+        sk.check();
+        if (b.food < 9) throw Error("food reserve depleted");
+        try {
+          sk.wood = plan.wood;
+          if (
+            continuous &&
+            Date.now() > this.farmRetry &&
+            b.entity.position.distanceTo(pos(home.site.marker)) < 12
+          ) {
+            this.farmRetry = Date.now() + 30000;
+            try {
+              const plots = this.field(home, sk);
+              if (!home.farm && plots.length) {
+                home.farm = plots.map(xyz);
+                this.save(home);
+              }
+              if (
+                plots.length &&
+                (await tendWheat(
+                  sk,
+                  plots,
+                  sk.count("bread"),
+                  (p) => this.removePlant(p, sk),
+                  (k, v) => console.log("FARM", k, v),
+                ))
+              ) {
+                this.farmRetry = Date.now() + 1000;
+                continue;
+              }
+            } catch (error) {
+              if (retreat || this.halted) break;
+              this.farmRetry = Date.now() + 120000;
+              console.log("FARM_DELAY", String(error));
+            }
+          }
+          const task = home.tasks?.find(
+            (t) => t.status === "queued" || t.status === "running",
+          );
+          if (task) {
+            task.status = "running";
+            try {
+              const before = JSON.stringify(inventory(b));
+              const done = await sk.step(task, () => this.save(home));
+              task.unchanged =
+                done || before !== JSON.stringify(inventory(b))
+                  ? 0
+                  : (task.unchanged ?? 0) + 1;
+              if (task.unchanged >= 8) throw Error("no task progress");
+              if (retreat || this.halted) break;
+              if (done) task.status = "done";
+              task.failures = 0;
+              delete task.error;
+              console.log("TASK", task.id, task.progress, task.status);
+            } catch (error) {
+              if (this.halted || retreat) break;
+              task.error = String(error);
+              if (++task.failures >= 4) task.status = "blocked";
+              console.log("TASK_ERROR", task.id, task.error);
+              await delay(1500);
+            }
+            this.save(home);
+            continue;
+          }
+          const occupied = [...cells, ...scaffold]
+            .sort(
+              (a, c) =>
+                pos(a.at).distanceTo(b.entity.position) -
+                pos(c.at).distanceTo(b.entity.position),
+            )
+            .find((c) => plants.has(this.read(pos(c.at)) ?? ""));
+          if (occupied) {
+            await this.removePlant(pos(occupied.at), sk);
+            continue;
+          }
+          if (
+            !home.respawn &&
+            cells
+              .filter((c) => c.at[1] === home.site.base[1])
+              .every((c) => this.read(pos(c.at)) === c.name)
+          ) {
+            this.save(home);
+            await this.bed();
+            return;
+          }
+          if (home.timber) {
+            const remaining = diff(cells, this.read);
+            const access = diff(scaffold, this.read);
+            if (remaining.conflict.length || access.conflict.length)
+              throw Error("site obstructed");
+            const need = materials(
+              buildStage(remaining.todo, access.todo, home.site.base[1], true),
+            );
+            const required = need[plan.wood + "_planks"] ?? 0;
+            const reserve = need[plan.wood + "_log"] ?? 0;
+            if (
+              sk.count(plan.wood + "_log") <
+              reserve +
+                Math.ceil(
+                  Math.max(0, required - sk.count(plan.wood + "_planks")) / 4,
+                )
+            ) {
+              await this.timber(sk, home);
+              failures = 0;
+              continue;
+            }
+            if (
+              b.entity.position.distanceTo(pos(home.site.marker)) > 16 &&
+              home.respawn
+            ) {
+              await this.returnHome(home);
+              if (b.entity.position.distanceTo(pos(home.site.marker)) > 16)
+                throw Error("home transfer failed");
+            }
+          }
+          let finished = await sk.step(home.job, () => this.save(home));
+          if (finished && home.timber) {
+            const door = pos(home.site.base).offset(
+              Math.floor(plan.width / 2),
+              1,
+              0,
+            );
+            const name = plan.wood + "_door";
+            if (this.read(door) !== name) {
+              if (
+                !air(this.read(door)) ||
+                !air(this.read(door.offset(0, 1, 0)))
+              )
+                throw Error("doorway obstructed");
+              if (sk.count(name)) {
+                const front = door.offset(0, -1, -1);
+                await sk.go(new goals.GoalNear(...xyz(front), 1));
+                await sk.place(door, name);
+              } else await sk.craft(name);
+              finished = false;
+            } else if (this.read(door.offset(0, 1, 0)) !== name)
+              throw Error("door incomplete");
+          }
+          home.job.progress =
+            cells.filter((c) => this.read(pos(c.at)) === c.name).length +
+            "/" +
+            cells.length +
+            " blocks";
+          home.job.failures = 0;
+          delete home.job.error;
+          console.log(
+            "STEP",
+            home.job.progress,
+            xyz(b.entity.position),
+            b.health,
+            b.food,
+            sk.count(plan.wood + "_log"),
+            sk.count(plan.wood + "_planks"),
+          );
+          home.job.status = finished ? "done" : "running";
+          this.save(home);
+          failures = 0;
+          if (finished) {
+            console.log("HOUSE_COMPLETE", cells.length);
+            return;
+          }
+        } catch (e) {
+          if (this.halted || retreat) break;
+          console.log("HOME_STEP_FAILED", String(e));
+          home.job.error = String(e);
+          home.job.failures = ++failures;
+          this.save(home);
+          if (
+            /no free (workbench|furnace) site|site obstructed|doorway obstructed/.test(
+              String(e),
+            )
+          ) {
+            home.job.status = "blocked";
+            this.save(home);
+            throw e;
+          }
+          if (failures >= 6) throw Error("house progress stalled");
+          await delay(1300);
+        }
+        await delay(100);
+      }
+    } finally {
+      b.off("physicsTick", surface);
+      clearInterval(monitor);
+      b.off("forcedMove", corrected);
+      b.off("death", this.onDeath);
+      try {
+        if (!watch.ok() && !this.halted && this.ready()) await watch.resolve();
+      } finally {
+        watch.close();
+      }
+      console.log(
+        "HOME_PROGRESS",
+        home.job.progress,
+        JSON.stringify(inventory(b)),
+      );
+    }
+  }
+
+  onDeath = () => this.halt();
+
+  async recover(target: Vec3) {
+    this.halted = false;
+    const b = this.bot,
+      h = this.load(),
+      sk = this.skills(h);
+    if (!h.claimed || !inside(sk.z.build, target) || b.currentWindow)
+      throw Error("expected own grave on plot");
+    if (b.entity.position.distanceTo(target) > 4.4)
+      await sk.go(new goals.GoalNear(...xyz(target), 2));
+    sk.check();
+    const chest = b.blockAt(target);
+    if (chest?.name !== "chest") {
+      for (let i = 0; i < 16; i++) {
+        sk.check();
+        const drop = b.nearestEntity(
+          (e) =>
+            e.name === "item" &&
+            inside(sk.z.build, e.position) &&
+            e.position.distanceTo(target) < 9,
+        );
+        if (!drop) break;
+        await sk.go(new goals.GoalBlock(...xyz(drop.position)));
+        await delay(350);
+      }
+      console.log("RECOVERED", inventory(b));
+      return;
+    }
+    const slot = b.inventory.slots.slice(36, 45).findIndex((i) => !i);
+    if (slot >= 0) b.setQuickBarSlot(slot);
+    const container = await b.openChest(chest);
+    try {
+      for (const item of container.containerItems()) {
+        if (b.currentWindow !== container) throw Error("chest closed");
+        await b.clickWindow(item.slot, 0, 1);
+        await delay(160);
+      }
+      await delay(400);
+      console.log("REMAINING", container.containerItems().length);
+    } finally {
+      container.close();
+    }
+    console.log("RECOVERED", inventory(b));
+  }
+
+  ownGraves(radius = 64) {
+    const b = this.bot;
+    if (!b.entity)
+      return [] as Array<{
+        sign: Vec3;
+        chest?: Vec3;
+        distance: number;
+      }>;
+    const here = b.entity.position;
+    const found: Array<{ sign: Vec3; chest?: Vec3; distance: number }> = [];
+    const seen = new Set<string>();
+    for (const e of Object.values(b.entities)) {
+      if (e.name !== "text_display" || !e.isValid) continue;
+      const distance = e.position.distanceTo(here);
+      if (distance > radius) continue;
+      if (!entityTexts(e).some((text) => isOwnGrave(text, b.username)))
+        continue;
+      // Amata places the display 1.7 blocks above its chest. Never substitute
+      // a neighbouring storage chest if this display outlives its grave.
+      const below = e.position.floored().offset(0, -1, 0);
+      const chest = this.read(below) === "chest" ? below : undefined;
+      const key = chest ? xyz(chest).join(",") : xyz(e.position).join(",");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({ sign: e.position.clone(), chest, distance });
+    }
+    return found.sort((a, c) => a.distance - c.distance);
+  }
+
+  private async graveWalk(target: Vec3, radius: number, safe: () => boolean) {
+    const b = this.bot;
+    const check = () => {
+      if (!b.entity || this.halted || !this.ready() || !safe())
+        throw Error("grave walk stopped");
+    };
+    check();
+    if (b.entity.position.distanceTo(target) <= radius + 2) return;
+    const home = existsSync(stateFile) ? this.load() : undefined;
+    const sk = home ? this.skills(home) : this.allowedZone ? new Skills(b, structuredClone(this.allowedZone), this.ready) : undefined;
+    if (!sk) throw Error("No recovery zone");
+    // Use the profile-approved depths and travel bounds for recovery.
+    if (!this.allowedZone) { sk.z.mine[1] = 1; sk.z.travel[1] = 1; }
+    if (inside(sk.z.travel, target) && inside(sk.z.travel, b.entity.position)) {
+      const go = async () =>
+        walkGoal(
+          b,
+          new goals.GoalNear(...xyz(target), radius),
+          () => {
+            check();
+            sk.check();
+          },
+          { timeoutMs: 60000, log: (...args) => console.log("WALK", ...args) },
+        );
+      try {
+        await go();
+      } catch (error) {
+        check();
+        // A closed house door can isolate the bot; /home lands outside it.
+        if (
+          home?.respawn &&
+          b.entity.position.distanceTo(pos(home.site.marker)) <= 20
+        ) {
+          await this.returnHome(home);
+          check();
+          sk.check();
+          await go();
+        } else throw error;
+      }
+      sk.check();
+      return;
+    }
+    if (this.allowedZone) throw Error("Recovery target outside authorized travel bounds");
+    const start = b.entity.position;
+    const box: [number, number, number, number, number, number] = [
+      Math.min(start.x, target.x) - 16,
+      Math.min(start.y, target.y) - 8,
+      Math.min(start.z, target.z) - 16,
+      Math.max(start.x, target.x) + 16,
+      Math.max(start.y, target.y) + 12,
+      Math.max(start.z, target.z) + 16,
+    ];
+    const MovementClass = b.pathfinder.movements
+      .constructor as typeof Movements;
+    const moves = new MovementClass(b);
+    moves.canDig = false;
+    moves.allow1by1towers = false;
+    moves.allowParkour = false;
+    moves.canOpenDoors = false;
+    moves.scafoldingBlocks = [];
+    moves.maxDropDown = 3;
+    moves.infiniteLiquidDropdownDistance = false;
+    const water = b.registry.blocksByName.water?.id;
+    if (water != null) moves.blocksToAvoid.add(water);
+    const lava = b.registry.blocksByName.lava?.id;
+    if (lava != null) moves.blocksToAvoid.add(lava);
+    moves.exclusionAreasStep = [
+      (block) => (block.position && inside(box, block.position) ? 0 : 100),
+    ];
+    moves.exclusionAreasBreak = [() => 100];
+    moves.exclusionAreasPlace = [() => 100];
+    const previous = b.pathfinder.movements;
+    b.pathfinder.setMovements(moves);
+    try {
+      await walkGoal(b, new goals.GoalNear(...xyz(target), radius), check, {
+        timeoutMs: 45000,
+        log: (...args) => console.log("WALK", ...args),
+      });
+    } finally {
+      try {
+        b.pathfinder.setMovements(previous);
+      } catch {}
+    }
+  }
+
+  async breakExperienceBottles() {
+    const b = this.bot;
+    const count = () =>
+      b.inventory
+        .items()
+        .filter((i) => i.name === "experience_bottle")
+        .reduce((sum, i) => sum + i.count, 0);
+    const xp = () => ({
+      level: b.experience?.level ?? 0,
+      points: b.experience?.points ?? 0,
+      progress: Math.round((b.experience?.progress ?? 0) * 100) / 100,
+    });
+    for (let guard = 0; guard < 12; guard++) {
+      const item = b.inventory
+        .items()
+        .find((i) => i.name === "experience_bottle");
+      if (!item) break;
+      const feet = b.entity.position;
+      const safeThrow = () =>
+        this.ready() &&
+        !this.halted &&
+        b.entity.onGround &&
+        !this.life.risk.recentAttack(b.entity.position) &&
+        feet.distanceTo(b.entity.position) < 0.1 &&
+        !["water", "lava", "bubble_column"].includes(this.read(feet) ?? "") &&
+        b.blockAt(feet.offset(0, -0.1, 0))?.boundingBox === "block";
+      if (!safeThrow()) {
+        console.log("XP_BOTTLE_DEFERRED");
+        break;
+      }
+      const before = { ...xp(), count: count() };
+      try {
+        await b.equip(item, "hand");
+        // Break the bottle against the floor at our feet. Throwing it into
+        // nearby water or over a ledge wastes it without granting experience.
+        await b.look(b.entity.yaw, -Math.PI / 2, true);
+        await delay(250);
+        if (
+          !safeThrow() ||
+          b.entity.pitch > -1.5 ||
+          b.heldItem?.name !== "experience_bottle"
+        )
+          break;
+        await b.activateItem();
+        await delay(1200);
+        const after = { ...xp(), count: count() };
+        console.log("XP_BOTTLE", JSON.stringify({ before, after }));
+        if (after.count >= before.count) {
+          try {
+            await b.deactivateItem();
+          } catch {}
+          await delay(200);
+          if (guard >= 3) break;
+        }
+      } catch (error) {
+        console.log("XP_BOTTLE_SKIP", String(error).slice(0, 120));
+        break;
+      }
+    }
+    try {
+      await b.deactivateItem();
+    } catch {}
+  }
+
+  async recoverGrave(chest: Vec3, sign?: Vec3, safe = () => true) {
+    const b = this.bot;
+    if (b.currentWindow) throw Error("close the open window first");
+    if (this.read(chest) !== "chest") {
+      console.log("GRAVE_GONE", xyz(chest));
+      return { taken: 0, remaining: 0 };
+    }
+    await this.graveWalk(chest, 2, safe);
+    if (!this.ready() || this.halted || !safe())
+      throw Error("grave recovery stopped");
+    if (b.currentWindow) throw Error("close the open window first");
+    if (this.read(chest) !== "chest") {
+      console.log("GRAVE_GONE", xyz(chest));
+      return { taken: 0, remaining: 0 };
+    }
+    const slot = b.inventory.slots.slice(36, 45).findIndex((i) => !i);
+    if (slot >= 0) b.setQuickBarSlot(slot);
+    await b.lookAt(chest.offset(0.5, 0.5, 0.5), true);
+    if (this.halted || !this.ready() || !safe())
+      throw Error("grave recovery stopped");
+    if (
+      sign &&
+      !this.ownGraves(8).some(
+        (g) => g.chest?.equals(chest) && g.sign.equals(sign),
+      )
+    )
+      throw Error("grave label changed");
+    const container = await b.openChest(b.blockAt(chest)!);
+    let taken = 0,
+      remaining = 0;
+    const takenNames: Record<string, number> = {};
+    try {
+      for (let guard = 0; guard < 120; guard++) {
+        if (!this.ready() || this.halted || !safe())
+          throw Error("grave recovery stopped");
+        const items = container.containerItems();
+        if (!items.length) break;
+        const item = items[0];
+        const itemName = item.name;
+        const beforeCount = items.length;
+        const beforeStack = container.slots[item.slot]?.count ?? 0;
+        await b.clickWindow(item.slot, 0, 1);
+        await delay(200);
+        const after = container.containerItems();
+        const afterStack = after.find((i) => i.slot === item.slot)?.count ?? 0;
+        if (after.length >= beforeCount && afterStack >= beforeStack) {
+          console.log("GRAVE_STUCK", itemName, item.slot);
+          break;
+        }
+        taken++;
+        takenNames[itemName] =
+          (takenNames[itemName] ?? 0) + (beforeStack - afterStack);
+      }
+      remaining = container.containerItems().length;
+      console.log(
+        "GRAVE_TAKEN",
+        xyz(chest),
+        sign ? xyz(sign) : "",
+        taken,
+        JSON.stringify(takenNames),
+        "REMAINING",
+        container.containerItems().length,
+      );
+    } finally {
+      try {
+        container.close();
+      } catch {}
+    }
+    await delay(700);
+    console.log("GRAVE_BLOCK", xyz(chest), this.read(chest) ?? "unknown");
+    if (safe()) await this.breakExperienceBottles();
+    console.log("GRAVE_RECOVERED", JSON.stringify(inventory(b)));
+    return { taken, remaining };
+  }
+
+  async collectDropsNear(center: Vec3, radius = 10, safe = () => true) {
+    const b = this.bot;
+    const before = inventory(b);
+    for (let i = 0; i < 20; i++) {
+      if (!this.ready() || this.halted || !safe()) break;
+      const drop = b.nearestEntity(
+        (e) =>
+          e.name === "item" &&
+          e.isValid &&
+          e.position.distanceTo(center) <= radius,
+      );
+      if (!drop) break;
+      try {
+        await this.graveWalk(drop.position.floored(), 0, safe);
+      } catch (error) {
+        console.log("GRAVE_DROP_WALK", String(error).slice(0, 140));
+        break;
+      }
+      await delay(400);
+    }
+    console.log("GRAVE_DROPS", JSON.stringify({ before, after: inventory(b) }));
+  }
+
+  async bed() {
+    this.halted = false;
+    const h = this.load(),
+      sk = this.skills(h),
+      b = this.bot;
+    if (!h.claimed) throw Error("claim is not confirmed");
+    const [x, y, z] = h.site.base;
+    const target = pos(h.bed ?? [x + 2, y + 1, z + 4]);
+    const around = [
+      target,
+      target.offset(0, 0, 1),
+      target.offset(0, 0, -1),
+      target.offset(1, 0, 0),
+      target.offset(-1, 0, 0),
+    ];
+    if (around.some((p) => !inside(sk.z.build, p)))
+      throw Error("bed outside the plot");
+    if (!h.bed) {
+      const pair = (name:string) => {
+        const pieces=around.map(p=>b.blockAt(p)).filter(block=>block?.name===name);
+        if(pieces.length!==2 || !pieces.some(block=>block!.position.equals(target))) return false;
+        const props=pieces.map(block=>block!.getProperties());
+        return new Set(props.map(p=>p.part)).size===2 && props[0].facing===props[1].facing;
+      };
+      if (!h.pendingBed) {
+        if (around.some(p=>!air(this.read(p)))) throw Error("bed needs two clear blocks");
+        const bedItem = b.inventory.items().find(i => i.name.endsWith("_bed"));
+        if (!bedItem) { await sk.craft("white_bed"); return; }
+        h.pendingBed={at:xyz(target),name:bedItem.name,before:sk.count(bedItem.name)};
+        this.save(h);
+      }
+      const pending=h.pendingBed;
+      if (pending.at.join()!==xyz(target).join()) throw Error("Bed placement site changed");
+      if (around.every(p=>air(this.read(p))) && sk.count(pending.name)===pending.before) {
+        await sk.place(target,pending.name);
+      }
+      for(let i=0;i<20 && !pair(pending.name);i++) { sk.check(); await delay(150); }
+      if (!pair(pending.name) || sk.count(pending.name)>=pending.before) throw Error("Bed placement needs reconciliation");
+      h.bed=xyz(target);
+      delete h.pendingBed;
+      this.save(h);
+      console.log("BED_PLACED",h.bed);
+    }
+    await sk.approach(target, 3);
+    const bed = b.blockAt(target);
+    if (!bed?.name.endsWith("_bed")) throw Error("saved bed missing");
+    let message = "";
+    const listener = (text: string, origin: string) => {
+      if (
+        origin !== "chat" &&
+        /теперь это твой дом|точка возрождения|точка появления|respawn point set|(?:дом|кровать).{0,35}(?:установлен|сохранен|привязан)/i.test(
+          text,
+        )
+      )
+        message = text;
+    };
+    b.on("messagestr", listener);
+    try {
+      await b.activateBlock(bed);
+      await delay(750);
+      const menu = b.currentWindow;
+      if (
+        this.server.bedMenu && menu?.inventoryStart === 9 &&
+        menu.slots[1]?.name === "white_bed" &&
+        menu.slots[3]?.name === "oak_door" &&
+        menu.slots[5]?.name === "compass" &&
+        menu.slots[7]?.name === "barrier"
+      ) {
+        sk.check();
+        await b.clickWindow(3, 0, 0);
+      }
+      await delay(1200);
+      if (message) {
+        h.respawn = true;
+        this.save(h);
+        console.log("RESPAWN_CONFIRMED", message);
+      } else {
+        console.log("BED_INTERACTED", h.bed);
+      }
+    } finally {
+      b.off("messagestr", listener);
+    }
+  }
+
+  status() {
+    const h = this.load(),
+      blocks = house(h.site.base, h.job.plan!, h.timber);
+    const pending = diff(blocks, this.read);
+    console.log(
+      "HOME_STATUS",
+      JSON.stringify({
+        tasks: h.tasks?.slice(-10),
+        site: h.site,
+        claimed: h.claimed,
+        bed: h.bed,
+        respawn: h.respawn,
+        rebuilt: !!h.rebuilt,
+        progress: h.job.progress,
+        complete:
+          blocks.length -
+          pending.todo.length -
+          pending.conflict.length -
+          pending.unknown.length,
+        expected: blocks.length,
+        unknown: pending.unknown.length,
+        conflicts: pending.conflict.length,
+      }),
+    );
+  }
+}

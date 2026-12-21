@@ -1,0 +1,13 @@
+{
+ "world":"demo",
+ "protected":[[-1,-64,-10,1,100,10]],
+ "people":[
+ {"name":"LabMiner","skills":["gather","deliver"],"areas":[[-20,-62,-6,-2,-55,6]],"minHealth":15,"minFood":12,"night":true},
+ {"name":"LabFarmer","skills":["farm","repair","inspect"],"areas":[[2,-62,-6,20,-55,6]],"minHealth":16,"minFood":14,"night":false}
+ ],
+ "orders":[
+ {"id":"stone","kind":"gather","product":"cobblestone","quantity":3,"priority":10,"area":[-20,-62,-6,-2,-55,6],"locks":[],"after":[],"stock":{}},
+ {"id":"farm","kind":"farm","target":[10,-60,0],"priority":10,"area":[2,-62,-6,20,-55,6],"locks":[],"after":[],"stock":{}},
+ {"id":"supply","kind":"deliver","product":"cobblestone","quantity":3,"priority":8,"area":[-20,-62,-6,-2,-55,6],"locks":["chest--5_-60_0"],"after":["stone"],"stock":{},"target":[-5,-60,0]}
+ ]
+}

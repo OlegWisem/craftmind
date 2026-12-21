@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+exec 3<>console
+exec /usr/bin/java -Xms384M -Xmx1400M -jar server.jar nogui <&3

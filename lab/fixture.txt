@@ -1,0 +1,12 @@
+gamerule minecraft:spawn_mobs false
+gamerule minecraft:advance_time false
+gamerule minecraft:respawn_radius 0
+time set noon
+setworldspawn 0 -60 0
+forceload add -32 -32 32 32
+execute if block 0 -61 0 grass_block
+fill -5 -60 -7 -3 -59 7 oak_log
+fill -10 -60 -9 -8 -59 9 stone
+fill -15 -60 -7 -13 -59 7 spruce_log
+setblock 0 -60 3 crafting_table
+save-all

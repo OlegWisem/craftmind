@@ -1,0 +1,589 @@
+import type { Bot } from "mineflayer";
+import type { Entity } from "prismarine-entity";
+import { Vec3 } from "vec3";
+import { setTimeout as delay } from "node:timers/promises";
+import pf from "mineflayer-pathfinder";
+import { selectFood } from "./expedition.ts";
+import { eating, eatOnce, interruptMeal } from "./meal.ts";
+import { stop } from "./skills.ts";
+import { walkGoal } from "./walk.ts";
+import { hostile } from "./survival-policy.ts";
+const { goals } = pf;
+const armorTable: Record<string, number[]> = {
+  leather: [1, 3, 2, 1],
+  golden: [2, 5, 3, 1],
+  chainmail: [2, 5, 4, 1],
+  iron: [2, 6, 5, 2],
+  diamond: [3, 8, 6, 3],
+  netherite: [3, 8, 6, 3],
+};
+const armorSlots = ["head", "torso", "legs", "feet"] as const;
+const armorIndex: Record<string, number> = {
+  helmet: 0,
+  chestplate: 1,
+  leggings: 2,
+  boots: 3,
+};
+function armorPoints(b: Bot) {
+  let points = 0;
+  for (const slot of armorSlots) {
+    const dest = b.getEquipmentDestSlot?.(slot);
+    const item = dest == null ? null : b.inventory?.slots?.[dest];
+    if (!item?.name) continue;
+    const [tier, ...rest] = item.name.split("_");
+    const part = armorIndex[rest.join("_")];
+    if (part == null) continue;
+    points += armorTable[tier]?.[part] ?? 0;
+  }
+  return points;
+}
+const fightable =
+  /^(zombie|zombie_villager|husk|drowned|skeleton|stray|bogged|spider)$/;
+// Keep melee pursuit short. A shooter or a confirmed attacker can still
+// interrupt work beyond that radius, but never draws us into a long chase.
+const ranged = /^(skeleton|stray|bogged|pillager|witch|breeze|drowned)$/;
+
+export function safeBed(bot: Bot, bed: Vec3, menu?: Bot["currentWindow"]) {
+  return bot.health >= 16 && (!bot.currentWindow || bot.currentWindow === menu) && !eating(bot) &&
+    !Object.values(bot.entities).some((e) => {
+      if (!e.isValid || e.type === "player" || !hostile.test(e.name ?? "")) return false;
+      const range = ranged.test(e.name ?? "") ? 20 : 13;
+      return e.position.distanceTo(bed) < range ||
+        e.position.distanceTo(bot.entity.position) < range;
+    });
+}
+function alertRange(name: string, attacker: boolean) {
+  if (attacker) return 16;
+  // Witches are slow and only dangerous at close range; reacting to one
+  // visible through distant cave tunnels would make mining impossible.
+  if (name === "witch") return 6;
+  if (name === "creeper") return 11;
+  return ranged.test(name) ? 16 : 8;
+}
+export type ThreatInfo = {
+  action: string;
+  names: string[];
+  nearest?: { name: string; distance: number; attacker: boolean };
+  health: number;
+  food: number;
+};
+export function response(
+  health: number,
+  food: number,
+  targets: { name: string; distance: number; attacker: boolean }[],
+  armed: boolean,
+  armor = 0,
+) {
+  const threats = targets
+    .filter(
+      (t) =>
+        t.distance < alertRange(t.name, t.attacker) &&
+        (t.attacker || hostile.test(t.name)),
+    )
+    .sort((a, b) => a.distance - b.distance);
+  if (!threats.length) return "work";
+  const t = threats[0];
+  // Players are never hunted pre-emptively. A confirmed close attacker can
+  // be met with one retaliatory strike; longer threats are avoided locally.
+  if (threats.some(t=>t.name==="creeper"))return "escape";
+  if (t.name === "player") {
+    if (!t.attacker) return "work";
+    if (health >= 12 && food >= 8 && threats.length === 1 && t.distance < 3)
+      return "defend";
+    return "escape";
+  }
+  const explosiveOrBoss = /^(creeper|witch|warden|ravager|cave_spider)$/.test(
+    t.name,
+  );
+  if (explosiveOrBoss || threats.length > 1 || health <= 10 || (health < 16 && armor < 6) || food < 7)
+    return "escape";
+  const shooter = ranged.test(t.name);
+  const canFight =
+    armed &&
+    fightable.test(t.name) &&
+    health >= 12 &&
+    food >= 8 &&
+    threats.length === 1;
+  if (!canFight)
+    return t.distance < 4.5
+      ? "wait"
+      : shooter || t.attacker
+        ? "escape"
+        : "work";
+  if (t.name === "spider" && !t.attacker && t.distance >= 3)
+    return t.distance <= 5 ? "defend" : "work";
+  if (shooter && !t.attacker && t.distance >= 6) return "escape";
+  if (t.distance < 3) return "defend";
+  if (shooter && !t.attacker && armor < 6) return "escape";
+  // Only engage nearby threats or confirmed attackers; never chase distant
+  // mobs through dark caves just because armor is worn.
+  if (t.distance > 5 && t.attacker) return "escape";
+  if (t.attacker || (armor >= 6 && t.distance <= 5)) return "engage";
+  return t.distance < 4.5 ? "defend" : "work";
+}
+// The idle and campaign guards overlap, and campaign modules are reloaded.
+// Keep the cooldown and each damage receipt on the shared client.
+const combatKey: unique symbol = Symbol.for("craftmind.combat");
+type Combat = {
+  attackers: Map<Entity, number>;
+  answered: WeakSet<Entity>;
+  nextStrike: number;
+};
+export function guard(
+  b: Bot,
+  active: () => boolean,
+  retreat = () => b.chat("/spawn"),
+  allowed: (p: Vec3) => boolean = () => true,
+  onThreat: (info: ThreatInfo) => void = () => {},
+  canEat = () => true,
+) {
+  const client = b as Bot & { [combatKey]?: Combat };
+  const combat: Combat = (client[combatKey] ??= {
+    attackers: new Map<Entity, number>(),
+    answered: new WeakSet<Entity>(),
+    nextStrike: 0,
+  });
+  const { attackers } = combat;
+  const calm = new Map<Entity, number>();
+  function calmed(e: Entity, distance: number, attacker: boolean) {
+    const until = calm.get(e) ?? 0;
+    if (until > Date.now()) return !attacker && distance > 4.5;
+    if (until) calm.delete(e);
+    return false;
+  }
+  let cancelMeal: (() => void) | undefined,
+    interrupted = false,
+    escaped = false,
+    lastCheck = 0,
+    reported: string | undefined,
+    nextMeal = 0;
+  const hurt = (victim: Entity, source: Entity) => {
+    if (
+      victim === b.entity &&
+      source &&
+      source !== victim &&
+      (source.type === "player" || hostile.test(source.name ?? ""))
+    ) {
+      combat.answered.delete(source);
+      attackers.set(source, Date.now() + 4500);
+    }
+  };
+  function weapon() {
+    const items = b.inventory.items();
+    for (const kind of ["sword", "axe", "pickaxe"])
+      for (const tier of [
+        "netherite",
+        "diamond",
+        "iron",
+        "stone",
+        "golden",
+        "wooden",
+      ]) {
+        const item = items.find((i) => i.name === tier + "_" + kind);
+        if (item) return item;
+      }
+  }
+  function visibleFrom(feet: Vec3, e: Entity) {
+    const eye = feet.offset(0, 1.62, 0);
+    const ray = e.position.offset(0, e.height * 0.6, 0).minus(eye);
+    // Water, plants and other empty collision shapes do not stop a trident.
+    return !b.world.raycast(eye, ray.normalize(), ray.norm(), (block, iter?: {
+      intersect: (shapes: typeof block.shapes, offset: Vec3) => unknown;
+    }) => block.name !== "water" && block.name !== "bubble_column" &&
+      !!block.shapes.length && (!iter || !!iter.intersect(block.shapes, block.position)));
+  }
+  function assess() {
+    const feet = b.entity.position;
+    if (emergency()) return { action: "escape" as const, targets: [] };
+    const now = Date.now();
+    for (const [e, expiry] of attackers)
+      if (!e.isValid || now >= expiry) attackers.delete(e);
+    const underground = !!b.game && feet.y < 50;
+    const targets = Object.values(b.entities)
+      .filter(
+        (e) =>
+          e.isValid &&
+          e !== b.entity &&
+          (attackers.has(e) ||
+            (e.type !== "player" && hostile.test(e.name ?? ""))) &&
+          feet.distanceTo(e.position) <
+            alertRange(e.name ?? "", attackers.has(e)) &&
+          !calmed(e, feet.distanceTo(e.position), attackers.has(e)) &&
+          !(
+            e.name === "drowned" &&
+            !attackers.has(e) &&
+            feet.distanceTo(e.position) > 4
+          ) &&
+          (attackers.has(e) ||
+            Math.abs(e.position.y - feet.y) <=
+              (ranged.test(e.name ?? "") ? 6 : 4)) &&
+          !(
+            underground &&
+            !attackers.has(e) &&
+            ranged.test(e.name ?? "") &&
+            feet.distanceTo(e.position) >= 8
+          ) &&
+          visibleFrom(feet, e),
+      )
+      .map((e) => ({
+        e,
+        name: e.type === "player" ? "player" : (e.name ?? ""),
+        distance: e.position.distanceTo(feet),
+        attacker: attackers.has(e),
+      }))
+      .sort((a, b) => a.distance - b.distance);
+    // Route away from a blast even when a melee mob is closer.
+    const explosive = targets.findIndex(t=>t.name==="creeper");
+    if (explosive>0) targets.unshift(...targets.splice(explosive,1));
+    if (!targets.length) {
+      // Without a visible threat let the campaign forage when food is exhausted.
+      const meal =
+        b.health < 16 &&
+        b.food < 20 &&
+        !b.currentWindow &&
+        canEat() &&
+        !eating(b) &&
+        Date.now() >= nextMeal &&
+        selectFood(b);
+      return meal
+        ? { action: "eat" as const, meal, targets }
+        : { action: "work" as const, targets };
+    }
+    return {
+      action: combat.answered.has(targets[0].e)
+        ? ("escape" as const)
+        : response(b.health, b.food, targets, !!weapon(), armorPoints(b)),
+      target: targets[0]?.e,
+      targets,
+    };
+  }
+  function emergency() {
+    // Low HP alone is never permission to teleport out of combat.
+    const feet = b.entity.position,
+      eye = feet.offset(0, 1.62, 0);
+    return (
+      (b.blockAt(eye)?.name === "water" && b.oxygenLevel <= 3) ||
+      b.blockAt(feet)?.name === "lava"
+    );
+  }
+  function escape() {
+    if (escaped || !active()) return;
+    escaped = true;
+    interrupted = true;
+    stop(b);
+    retreat();
+    console.log("RETREAT", b.health);
+  }
+  function route(goal: InstanceType<typeof goals.GoalNear>, approach: boolean) {
+    const result = b.pathfinder.getPathTo(b.pathfinder.movements, goal, 45);
+    if (result.status !== "success" || !result.path.length) return;
+    if (!safePath(result.path, approach)) return;
+    const last = result.path.at(-1)!;
+    return new Vec3(last.x, last.y, last.z);
+  }
+  function safePath(path: readonly pf.Move[], approach: boolean) {
+    const hazards = Object.values(b.entities).filter(
+      (e) =>
+        e.isValid &&
+        e !== b.entity &&
+        b.entity.position.distanceTo(e.position) <= 20 &&
+        (e.type === "player" ? attackers.has(e) : hostile.test(e.name ?? "")),
+    );
+    for (const step of path) {
+      const p = new Vec3(step.x, step.y, step.z);
+      if (!allowed(p) || step.toBreak.length || step.toPlace.length)
+        return false;
+      if (
+        !approach &&
+        hazards.some(
+          (e) =>
+            p.distanceTo(e.position) <
+            Math.min(e.name==="creeper"?10:4, b.entity.position.distanceTo(e.position)) - 0.25,
+        )
+      )
+        return false;
+      for (const h of [-1, 0, 1]) {
+        const block = b.blockAt(p.offset(0, h, 0));
+        if (
+          !block ||
+          /^(water|lava|fire|soul_fire|magma_block|cactus|powder_snow|campfire|sweet_berry_bush)$/.test(
+            block.name,
+          )
+        )
+          return false;
+      }
+    }
+    return true;
+  }
+  async function move(target: Entity, approach: boolean) {
+    if (!b.pathfinder || !active() || escaped || !target.isValid) return false;
+    const origin = b.entity.position.clone();
+    const delta = origin.minus(target.position);
+    const len = Math.hypot(delta.x, delta.z);
+    const dx = len ? delta.x / len : 1,
+      dz = len ? delta.z / len : 0;
+    const candidates = approach
+      ? [target.position]
+      : [
+          [dx, dz],
+          [-dz, dx],
+          [dz, -dx],
+          [(dx-dz)*0.71,(dz+dx)*0.71],
+          [(dx+dz)*0.71,(dz-dx)*0.71],
+        ].flatMap(([x, z]) =>
+          [5, 3, 2].map((d) => origin.offset(x * d, 0, z * d)),
+        );
+    const seekCover =
+      !approach && (ranged.test(target.name ?? "") || target.type === "player");
+    let goal: InstanceType<typeof goals.GoalNear> | undefined;
+    const searchStart = performance.now();
+    for (const dest of candidates) {
+      if (performance.now() - searchStart > 70) break;
+      if (!allowed(dest)) continue;
+      const candidate = new goals.GoalNear(dest.x, dest.y, dest.z, 1);
+      const landing = route(candidate, approach);
+      if (!landing) continue;
+      const gain = target.position.distanceTo(landing) - delta.norm();
+      // A sidestep behind cover can be safer than running straight back.
+      if (seekCover && gain >= 0 && !visibleFrom(landing, target)) {
+        goal = candidate;
+        break;
+      }
+      if (!approach && gain <= 0.5) continue;
+      if (target.name==="creeper" && gain<1 && landing.distanceTo(target.position)<8) continue;
+      goal ??= candidate;
+      if (!seekCover) break;
+    }
+    if (!goal) return false;
+    try {
+      await walkGoal(
+        b,
+        goal,
+        () => {
+          if (!active() || escaped || !target.isValid) throw Error("stopped");
+          const distance = target.position.distanceTo(b.entity.position);
+          const state = assess();
+          if (
+            state.target !== target ||
+            (approach
+              ? distance <= 2.8 || state.action !== "engage"
+              : state.action === "work" ||
+                (state.action === "defend" && !b.currentWindow))
+          )
+            throw Error("stopped");
+        },
+        {
+          urgent: true,
+          sprint: !approach && b.food>=15,
+          acceptPath: (path) => safePath(path, approach),
+          timeoutMs: approach ? 900 : 1600,
+          stop: () => !active() || escaped || !target.isValid,
+        },
+      );
+    } catch {
+      stop(b);
+    }
+    return origin.distanceTo(b.entity.position) > 0.1;
+  }
+  function inspect() {
+    const state = assess();
+    if (
+      state.target &&
+      state.action !== "work" &&
+      (!reported || (state.action === "escape" && reported !== "escape"))
+    ) {
+      reported = state.action;
+      const t = state.targets[0];
+      onThreat({
+        action: state.action,
+        names: state.targets.map((x) => x.name),
+        nearest: t
+          ? { name: t.name, distance: t.distance, attacker: t.attacker }
+          : undefined,
+        health: b.health,
+        food: b.food,
+      });
+    }
+    if (!state.target) reported = undefined;
+    return state;
+  }
+  function tick() {
+    if (!active() || escaped) {
+      cancelMeal?.();
+      return;
+    }
+    if (Date.now() - lastCheck < 150) return;
+    lastCheck = Date.now();
+    const state = inspect();
+    if (state.target || emergency()) interruptMeal(b);
+    if (state.target && b.isSleeping && !interrupted)void b.wake().catch(()=>{});
+    if (emergency()) escape();
+    else if (state.action !== "work") {
+      if (!interrupted) {
+        interrupted = true;
+        stop(b);
+      }
+      // Long blocking actions (smelting, sleeping, crafting) may not yield
+      // to the campaign loop for several seconds. Resolve the threat now in
+      // the background; the main action later stops on its next check.
+      if (!resolving) void startResolve().catch((error) => {
+        // A window can close or a meal can be interrupted between ticks.
+        // Never leak a rejected promise from an event callback.
+        console.log("GUARD_RETRY", String(error).slice(0, 120));
+      });
+    }
+  }
+  b.on("entityHurt", hurt);
+  b.on("physicsTick", tick);
+  async function runResolve() {
+  if (b.currentWindow && assess().target) b.closeWindow(b.currentWindow);
+  const end = Date.now() + 10000;
+  let escapeMisses = 0;
+  let escapeTarget: Entity | undefined;
+  while (active() && !escaped && Date.now() < end) {
+    const state = inspect();
+    const { action, target, meal } = state;
+    if (target !== escapeTarget) {
+      escapeTarget = target;
+      escapeMisses = 0;
+    }
+    if (action === "work") {
+      interrupted = false;
+      return;
+    }
+    if (emergency()) {
+      escape();
+      return;
+    }
+    if (meal) {
+      nextMeal = Date.now() + 3000;
+      cancelMeal = () => interruptMeal(b);
+      try {
+        await eatOnce(b, meal, () =>
+          active() && !escaped && canEat() && assess().action === "work");
+      } finally {
+        cancelMeal = undefined;
+      }
+      continue;
+    }
+    const item = weapon();
+    if (!target) {
+      interrupted = false;
+      return;
+    }
+    if (
+      action === "escape" ||
+      (!item && target.type !== "player") ||
+      b.currentWindow
+    ) {
+      // A failed retreat never grants permission to attack. If a distant
+      // non-attacking mob sits where no escape path exists (for example a
+      // creeper on the roof or a drowned below the base), calm the alarm for
+      // a few seconds instead of freezing every activity forever.
+      if (!(await move(target, false))) {
+        escapeMisses++;
+        const distance = target.position.distanceTo(b.entity.position);
+        if (
+          escapeMisses >= 3 &&
+          !attackers.has(target) &&
+          distance > 4.5
+        ) {
+          calm.set(target, Date.now() + 30000);
+          console.log("GUARD_CALM", target.name ?? "mob", Math.round(distance * 10) / 10);
+          escapeMisses = 0;
+        } else await delay(250);
+      } else escapeMisses = 0;
+      continue;
+    }
+    if (action === "wait") {
+      if (
+        target.position.distanceTo(b.entity.position) < 3 ||
+        end - Date.now() < 8800
+      )
+        await move(target, false);
+      await delay(150);
+      continue;
+    }
+    if (item && (!b.heldItem || b.heldItem.slot !== item.slot))
+      await b.equip(item, "hand");
+    if (!active() || escaped || !target.isValid) continue;
+    await b.lookAt(target.position.offset(0, target.height * 0.6, 0), true);
+    if (
+      action === "engage" &&
+      target.position.distanceTo(b.entity.position) > 2.8
+    ) {
+      const state = assess();
+      if (
+        state.action === "engage" &&
+        state.target === target &&
+        !(await move(target, true))
+      )
+        await delay(200);
+      continue;
+    }
+    // Observe the fight between swings. Never sleep through a new creeper
+    // or a sudden loss of health while waiting for the axe to recharge.
+    if (Date.now() < combat.nextStrike) {
+      await delay(100);
+      continue;
+    }
+    const check = assess();
+    if (
+      active() &&
+      !escaped &&
+      !b.currentWindow &&
+      target.isValid &&
+      check.action === "defend" &&
+      check.target === target &&
+      b.entityAtCursor(3) === target
+    ) {
+      if (target.type === "player") combat.answered.add(target);
+      combat.nextStrike =
+        Date.now() +
+        (item?.name.endsWith("_sword")
+          ? 650
+          : item?.name.endsWith("_axe")
+            ? 1250
+            : 850);
+      b.attack(target);
+      console.log(
+        "DEFEND",
+        target.type === "player" ? "attacker" : target.name,
+      );
+    }
+    await delay(100);
+  }
+  // Yield to the controller without suppressing a live threat.
+  if (active() && !escaped) interrupted = inspect().action !== "work";
+  }
+  let resolving: Promise<void> | undefined;
+  function startResolve() {
+    if (!resolving) {
+      resolving = runResolve().finally(() => {
+        resolving = undefined;
+      });
+    }
+    return resolving;
+  }
+  return {
+    reset() {
+      cancelMeal?.();
+      escaped = interrupted = false;
+      reported = undefined;
+      attackers.clear();
+      calm.clear();
+      combat.answered = new WeakSet();
+    },
+    ok: () => !interrupted,
+    escaped: () => escaped,
+    tick,
+    resolve() {
+      return startResolve();
+    },
+    close() {
+      cancelMeal?.();
+      b.off("entityHurt", hurt);
+      b.off("physicsTick", tick);
+    },
+  };
+}

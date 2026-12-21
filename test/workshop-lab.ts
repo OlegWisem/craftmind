@@ -1,0 +1,675 @@
+// Run only with an isolated flat server (see HANDOFF.md).
+import mf from "mineflayer";
+import pf from "mineflayer-pathfinder";
+import { Vec3 } from "vec3";
+import { HomesteadBot } from "../src/homestead.ts";
+import { workshop as runWorkshop } from "../src/workshop.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { writeFileSync, statSync, readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+const workshop = (home: HomesteadBot, args: string[]) =>
+  runWorkshop(home, args, -64);
+const dir = process.argv[2];
+assert.match(dir, /^\/tmp\/atlas\.[a-zA-Z0-9]+$/);
+process.chdir(dir);
+assert.ok(statSync("console").isFIFO());
+const properties = readFileSync("server.properties", "utf8");
+assert.match(properties, /^server-ip=127\.0\.0\.1$/m);
+assert.match(properties, /^server-port=256(?:79|80)$/m);
+const b = mf.createBot({
+  host: "127.0.0.1",
+  port: Number(properties.match(/^server-port=(\d+)$/m)![1]),
+  version: "26.1",
+  username: "LabAtlas",
+  auth: "offline",
+});
+b.loadPlugin(pf.pathfinder);
+const cmd = async (s: string) => {
+  writeFileSync("console", s + "\n");
+  await delay(700);
+};
+const home = new HomesteadBot(b, () => b.health > 0);
+home.load = () => ({
+  site: { base: [0, -60, 0], marker: [-2, -60, 2], wood: "jungle", score: 0 },
+  claimed: true,
+  respawn: true,
+  timber: true,
+  job: { id: 1, goal: "lab", status: "done", failures: 0 },
+});
+try {
+  await new Promise<void>((ok, fail) => {
+    b.once("spawn", ok);
+    b.once("error", fail);
+  });
+  await b.waitForChunksToLoad();
+  const provisions = process.argv.includes("--provisions");
+  const nightStock = process.argv.includes("--night-stock");
+  if (process.argv.includes("--house-probe")) {
+    const { houseProbe } = await import("./house-probe.ts");
+    await houseProbe(b, cmd);
+  } else if (process.argv.includes("--house-runtime")) {
+    const { houseRuntimeLab } = await import("./house-runtime-lab.ts");
+    await houseRuntimeLab(b, home, cmd);
+  } else if (process.argv.includes("--survival-iron")) {
+    const { Skills } = await import("../src/skills.ts");
+    const { Survival } = await import("../src/survival.ts");
+    const { Store } = await import("../src/store.ts");
+    await cmd(
+      [
+        "time set noon",
+        "difficulty peaceful",
+        "clear LabAtlas",
+        "tp LabAtlas 17.5 -60 -10.5",
+        "fill 20 -60 -12 20 -60 -10 iron_ore",
+        "setblock 15 -60 -11 crafting_table",
+        "setblock 15 -60 -10 furnace",
+        "give LabAtlas stick 2",
+        "give LabAtlas bread 4",
+        "give LabAtlas coal 3",
+        "give LabAtlas stone_pickaxe",
+      ].join("\n"),
+    );
+    const skills = new Skills(
+      b,
+      {
+        home: [17, -60, -11],
+        mine: [19, -61, -13, 22, -55, -9],
+        build: [12, -61, -15, 18, -55, -6],
+        travel: [10, -62, -20, 25, -50, -5],
+        dimension: "overworld",
+      },
+      () => true,
+    );
+    const db = new Store(":memory:");
+    const survival = new Survival(
+      skills,
+      {
+        bench: [15, -60, -11],
+        furnace: [15, -60, -10],
+        chest: [14, -60, -10],
+        shelter: [13, -60, -13],
+        farm: [],
+        quarry: [22, -60, -9],
+      },
+      db,
+    );
+    for (let i = 0; i < 7; i++) {
+      assert.ok(await survival.ironWork(), JSON.stringify(db.recent(3)));
+      console.log(
+        "IRON_STEP",
+        survival.action,
+        skills.count("raw_iron"),
+        skills.count("iron_ingot"),
+      );
+      if (i === 2) assert.equal(skills.count("raw_iron"), 3);
+    }
+    assert.equal(skills.count("iron_pickaxe"), 1);
+    assert.equal(skills.count("iron_ingot"), 0);
+    assert.equal(skills.count("raw_iron"), 0);
+    for (let z = -12; z <= -10; z++)
+      assert.equal(skills.read(new Vec3(20, -60, z)), "air");
+    db.db.close();
+    console.log("SURVIVAL_IRON_OK");
+  } else if (process.argv.includes("--life") || nightStock || provisions) {
+    const { Advisor } = await import("../src/advisor.ts");
+    await cmd(
+      [
+        "difficulty peaceful",
+        nightStock ? "time set midnight" : "time set noon",
+        "clear LabAtlas",
+        "fill 0 -59 0 4 -55 6 air",
+        "fill 0 -60 0 4 -60 6 jungle_planks",
+        "setblock 2 -59 0 jungle_door[half=lower]",
+        "setblock 2 -58 0 jungle_door[half=upper]",
+        "setblock 1 -59 2 crafting_table",
+        "setblock 1 -59 3 furnace",
+        "setblock 3 -59 3 furnace",
+        "setblock 1 -59 5 chest",
+        "setblock 3 -59 5 chest",
+        "tp LabAtlas 2.5 -59 2.5",
+        "give LabAtlas stick 2",
+        ...(nightStock ? ["give LabAtlas wheat 3"] : []),
+        ...(provisions
+          ? [
+              "give LabAtlas bread 1",
+              "item replace block 3 -59 5 container.0 with carrot 3",
+            ]
+          : []),
+        nightStock
+          ? "item replace block 3 -59 5 container.0 with iron_ingot 11"
+          : "give LabAtlas iron_ingot 11",
+      ].join("\n"),
+    );
+    const count = (name: string) =>
+      b.inventory
+        .items()
+        .filter((i) => i.name === name)
+        .reduce((sum, i) => sum + i.count, 0);
+    const torso = () =>
+      b.inventory.slots[b.getEquipmentDestSlot("torso")]?.name;
+    assert.equal(count("iron_ingot"), nightStock ? 0 : 11);
+    assert.equal(count("iron_pickaxe"), 0);
+    assert.equal(torso(), undefined);
+    let disconnected = false;
+    b.once("end", () => {
+      disconnected = true;
+    });
+    const advice = "Сделаю кирку и нагрудник";
+    const requests: { target: unknown; available: unknown }[] = [];
+    home.ai = new Advisor();
+    home.ai.campaign = async (data) => {
+      requests.push({ target: data.target, available: data.available });
+      return { action: "forge", message: advice, reason: "", proposal: "" };
+    };
+    // Finish at the second observed result, without leaving the server.
+    const stop = setInterval(() => {
+      if (torso() === "iron_chestplate") home.halted = true;
+    }, 100);
+    try {
+      await workshop(home, ["auto", "30"]);
+    } finally {
+      clearInterval(stop);
+    }
+    assert.equal(disconnected, false);
+    assert.equal(count("iron_pickaxe"), 1);
+    assert.equal(torso(), "iron_chestplate");
+    assert.equal(count("iron_ingot"), 0);
+    assert.equal(count("stick"), 0);
+    if (provisions) {
+      assert.equal(count("bread"), 1);
+      assert.equal(count("carrot"), 3);
+      assert.equal(home.life.bank.carrot, 0);
+      console.log("PROVISIONS_OK", b.food, count("bread"), count("carrot"));
+    }
+    if (nightStock) {
+      assert.equal(count("bread"), 1);
+      assert.equal(count("wheat"), 0);
+      assert.ok(home.life.inventoryKnown);
+      assert.equal(home.life.bank.iron_ingot, 0);
+      assert.equal(b.time.timeOfDay >= 12000, true);
+      console.log("NIGHT_STOCK_OK");
+    } else {
+      // A new objective clears the previous message, even if the adviser
+      // has not yet replied. Check the actual two decisions before the stop.
+      for (const target of ["iron_pickaxe", "iron_chestplate"]) {
+        const request = requests.find((q) => q.target === target);
+        assert.ok(request && Array.isArray(request.available));
+        assert.equal(request.available[0], "forge");
+      }
+    }
+    console.log("LIFE_OK", count("iron_pickaxe"), torso(), requests.length);
+  } else if (process.argv.includes("--diamond-priority")) {
+    const old = home.load();
+    old.site.base = [0, -25, 0];
+    old.site.marker = [-2, -25, 2];
+    old.job.goal = "Starter cabin";
+    home.save(old);
+    home.load = HomesteadBot.prototype.load.bind(home);
+    const ore = new Vec3(17, -40, -2);
+    const iron = new Vec3(15, -40, -2);
+    const count = (name: string) => b.inventory.items()
+      .filter((i) => i.name === name).reduce((sum, i) => sum + i.count, 0);
+    await cmd([
+      "difficulty peaceful", "time set noon",
+      "fill 11 -43 -8 26 -35 6 stone",
+      "fill 14 -40 -5 23 -39 3 air",
+      "setblock 17 -40 -2 deepslate_diamond_ore",
+      "setblock 15 -40 -2 iron_ore",
+      "clear LabAtlas", "give LabAtlas iron_pickaxe",
+      "give LabAtlas bread 8", "give LabAtlas torch 20",
+      "tp LabAtlas 16.5 -40 -1.5",
+    ].join("\n"));
+    let stop = setInterval(() => {
+      if (count("diamond") || count("raw_iron")) home.halted = true;
+    }, 50);
+    try { await workshop(home, ["mine", "15"]); }
+    catch (error) { if (!home.halted) throw error; }
+    finally { clearInterval(stop); }
+    assert.equal(count("diamond"), 1);
+    assert.equal(count("raw_iron"), 0);
+    assert.equal(home.read(iron), "iron_ore");
+    console.log("DIAMOND_FIRST_OK");
+    await cmd([
+      "setblock 17 -40 -2 diamond_ore", "clear LabAtlas",
+      "setblock 16 -40 -3 iron_ore", "setblock 18 -40 -2 iron_ore",
+      "give LabAtlas stone_pickaxe",
+      "give LabAtlas coal 3", "give LabAtlas jungle_planks 12",
+      "give LabAtlas cobblestone 32", "give LabAtlas bread 8",
+      "give LabAtlas torch 20", "tp LabAtlas 16.5 -40 -1.5",
+    ].join("\n"));
+    stop = setInterval(() => {
+      if (home.load().diamondOre) home.halted = true;
+    }, 50);
+    try { await workshop(home, ["mine", "10"]); }
+    finally { clearInterval(stop); }
+    assert.deepEqual(home.load().diamondOre?.ore, [17, -40, -2]);
+    assert.equal(home.read(ore), "diamond_ore");
+    stop = setInterval(() => {
+      if (count("diamond")) home.halted = true;
+    }, 50);
+    try { await workshop(home, ["auto", "100"]); }
+    finally { clearInterval(stop); }
+    assert.equal(count("iron_pickaxe"), 1);
+    assert.equal(home.read(iron), "air");
+    assert.equal(home.read(new Vec3(16, -40, -3)), "air");
+    assert.equal(home.read(new Vec3(18, -40, -2)), "air");
+    assert.equal(count("diamond"), 1);
+    assert.equal(home.read(ore), "air");
+    assert.equal(home.load().diamondOre, undefined);
+    console.log("DIAMOND_RECOVERY_OK");
+    await cmd("give LabAtlas diamond 12\ngive LabAtlas stick 4");
+    stop = setInterval(() => {
+      if (b.inventory.slots[b.getEquipmentDestSlot("torso")]?.name === "diamond_chestplate")
+        home.halted = true;
+    }, 50);
+    try { await workshop(home, ["auto", "45"]); }
+    finally { clearInterval(stop); }
+    assert.equal(count("diamond_pickaxe"), 1);
+    assert.equal(count("diamond_sword"), 1);
+    assert.equal(b.inventory.slots[b.getEquipmentDestSlot("torso")]?.name, "diamond_chestplate");
+    assert.equal(count("diamond"), 0);
+    console.log("DIAMOND_GEAR_OK");
+  } else if (process.argv.includes("--field-smelt")) {
+    const old = home.load();
+    const base: [number, number, number] = [0, -25, 0];
+    const marker: [number, number, number] = [-2, -25, 2];
+    old.site.base = base;
+    old.site.marker = marker;
+    old.job.goal = "Starter cabin";
+    old.job.status = "done";
+    old.job.plan = {
+      action: "build",
+      item: "none",
+      count: 1,
+      wood: "jungle",
+      width: 5,
+      length: 7,
+      roof: "stepped",
+      site: 0,
+      radius: 32,
+      reason: "Starter cabin",
+      proposal: "",
+      message: "",
+    };
+    old.rebuilt = false;
+    old.claimed = true;
+    old.respawn = true;
+    old.timber = true;
+    home.save(old);
+    home.load = HomesteadBot.prototype.load.bind(home);
+    await cmd(
+      [
+        "difficulty peaceful",
+        "time set noon",
+        "fill 11 -43 -8 26 -35 6 stone",
+        "fill 14 -40 -5 23 -39 3 air",
+        "setblock 17 -40 -2 iron_ore",
+        "setblock 19 -40 -3 iron_ore",
+        "setblock 21 -40 1 iron_ore",
+        "setblock 15 -40 1 iron_ore",
+        "setblock 22 -40 0 coal_ore",
+        "clear LabAtlas",
+        // Leave only the iron shovel missing so the field cycle is quick
+        // and deterministic while still needing a furnace and a bench.
+        "give LabAtlas iron_pickaxe",
+        "give LabAtlas iron_chestplate",
+        "give LabAtlas iron_leggings",
+        "give LabAtlas iron_boots",
+        "give LabAtlas iron_helmet",
+        "give LabAtlas iron_axe",
+        "give LabAtlas bread 4",
+        "give LabAtlas torch 16",
+        "give LabAtlas cobblestone 32",
+        "give LabAtlas jungle_planks 8",
+        "give LabAtlas coal 3",
+        "give LabAtlas raw_iron 1",
+        "tp LabAtlas 16.5 -40 -1.5",
+      ].join("\n"),
+    );
+    const logs: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+      originalLog(...args);
+    };
+    let maxY = -100;
+    const track = () => {
+      maxY = Math.max(maxY, b.entity.position.y);
+    };
+    b.on("move", track);
+    const stop = setInterval(() => {
+      if (b.inventory.items().some((i) => i.name === "iron_shovel"))
+        home.halted = true;
+    }, 100);
+    try {
+      await workshop(home, ["auto", "70"]);
+    } finally {
+      clearInterval(stop);
+      b.off("move", track);
+      console.log = originalLog;
+    }
+    assert.ok(
+      logs.some((l) => l.startsWith("FIELD_SMELT_START")),
+      "field smelt did not start",
+    );
+    assert.ok(
+      logs.some((l) => l.startsWith("FIELD_PLACED crafting_table")),
+      "field bench was not placed",
+    );
+    assert.ok(
+      logs.some((l) => l.startsWith("FIELD_PLACED furnace")),
+      "field furnace was not placed",
+    );
+    assert.ok(
+      logs.some((l) => l.startsWith("FIELD_SMELT_DONE")),
+      "field smelt did not finish",
+    );
+    const startIdx = logs.findIndex((l) => l.startsWith("FIELD_SMELT_START"));
+    const doneIdx = logs.findIndex((l) => l.startsWith("FIELD_SMELT_DONE"));
+    assert.ok(
+      logs.slice(startIdx, doneIdx).some((l) => l.startsWith("CUT ")),
+      "bot did not keep mining while the furnace was working",
+    );
+    assert.ok(
+      logs.some((l) => l.startsWith("FIELD_CRAFT iron_shovel")),
+      "field craft did not happen",
+    );
+    assert.ok(
+      b.inventory.items().some((i) => i.name === "iron_shovel"),
+      "iron shovel missing after field craft",
+    );
+    assert.ok(maxY <= -39, "bot left the mine during the field cycle: " + maxY);
+    assert.equal(home.read(new Vec3(17, -40, -2)), "air");
+    console.log("FIELD_SMELT_OK", logs.length, maxY);
+    home.halted = false;
+  } else if (process.argv.includes("--lighting")) {
+    const old = home.load();
+    old.site.base = [20, -60, 20];
+    old.site.marker = [18, -60, 22];
+    home.load = () => old;
+    await cmd(
+      "clear LabAtlas\n" +
+        "give LabAtlas torch 16\n" +
+        "tp LabAtlas 20.5 -60 20.5",
+    );
+    const before = b.inventory
+      .items()
+      .filter((i) => i.name === "torch")
+      .reduce((n, i) => n + i.count, 0);
+    await workshop(home, ["light-home"]);
+    const after = b.inventory
+      .items()
+      .filter((i) => i.name === "torch")
+      .reduce((n, i) => n + i.count, 0);
+    const torchId = b.registry.blocksByName.torch.id;
+    const torches = b.findBlocks({
+      point: new Vec3(20, -60, 20),
+      matching: torchId,
+      maxDistance: 24,
+      count: 50,
+    });
+    assert.ok(
+      torches.length >= 3,
+      "expected several perimeter torches, got " + torches.length,
+    );
+    assert.ok(after <= before);
+    for (let i = 0; i < torches.length; i++)
+      for (let j = i + 1; j < torches.length; j++)
+        assert.ok(
+          torches[i].distanceTo(torches[j]) >= 5.5,
+          "torches clustered: " +
+            torches[i].toString() +
+            " " +
+            torches[j].toString(),
+        );
+    await workshop(home, ["light-home"]);
+    const again = b.inventory
+      .items()
+      .filter((i) => i.name === "torch")
+      .reduce((n, i) => n + i.count, 0);
+    assert.equal(again, after, "light-home is not idempotent");
+    console.log("LIGHT_OK", torches.length);
+  } else if (process.argv.includes("--flee")) {
+    const { guard } = await import("../src/defense.ts");
+    await cmd(
+      "difficulty normal\nclear LabAtlas\n" +
+        "tp LabAtlas 20.5 -60 20.5\n" +
+        "give LabAtlas iron_sword\n" +
+        "summon creeper 26.5 -60 20.5 {NoAI:1b}",
+    );
+    let retreats = 0;
+    const watch = guard(
+      b,
+      () => true,
+      () => {
+        retreats++;
+      },
+      () => true,
+    );
+    try {
+      await delay(500);
+      const creep = b.nearestEntity((e) => e.name === "creeper");
+      assert.ok(creep);
+      const before = b.entity.position.distanceTo(creep.position);
+      watch.tick();
+      assert.ok(!watch.ok());
+      await watch.resolve();
+      const after = creep.isValid
+        ? b.entity.position.distanceTo(creep.position)
+        : 99;
+      assert.ok(
+        !watch.escaped(),
+        "ordinary creeper must not teleport to spawn",
+      );
+      assert.equal(retreats, 0);
+      assert.ok(after > before, `fled distance ${before} -> ${after}`);
+      console.log("FLEE_OK", Math.round(before), Math.round(after));
+    } finally {
+      watch.close();
+      await cmd("kill @e[type=creeper]");
+    }
+  } else if (process.argv.includes("--route")) {
+    // At Y32 a long path to the dry hub starts outside the work strip.
+    // The order must finish at the wall on the way, without digging stone.
+    const { localPlan } = await import("../src/brain.ts");
+    const old = home.load();
+    old.site.base = [0, 80, 0];
+    old.site.marker = [-2, 80, 2];
+    const goal = "добудь 2 железной руды";
+    old.tasks = [
+      { id: 2, goal, plan: localPlan(goal), failures: 0, status: "queued" },
+    ];
+    home.save(old);
+    home.load = HomesteadBot.prototype.load.bind(home);
+    await cmd(
+      [
+        "difficulty peaceful",
+        "fill -18 29 1 4 36 16 stone",
+        "fill 0 32 5 0 33 13 air",
+        "fill -15 32 5 0 33 5 air",
+        "setblock -5 33 4 iron_ore",
+        "setblock -6 34 5 deepslate_iron_ore",
+        "clear LabAtlas",
+        "give LabAtlas iron_pickaxe",
+        "give LabAtlas torch 20",
+        "give LabAtlas bread 4",
+        "tp LabAtlas 0.5 32 13.5",
+      ].join("\n"),
+    );
+    let minX = 0;
+    const track = () => {
+      minX = Math.min(minX, b.entity.position.x);
+    };
+    b.on("move", track);
+    try {
+      await workshop(home, ["auto", "30"]);
+    } finally {
+      b.off("move", track);
+    }
+    assert.equal(home.load().tasks?.[0].status, "done");
+    assert.equal(
+      b.inventory.items().find((i) => i.name === "raw_iron")?.count,
+      2,
+    );
+    assert.ok(minX > -10, "passed the vein before mining: " + minX);
+    assert.equal(home.life.cuts, 2);
+    console.log("ROUTE_OK", minX, home.life.cuts);
+  } else if (process.argv.includes("--order")) {
+    const { localPlan } = await import("../src/brain.ts");
+    const old = home.load();
+    old.site.base = [0, -25, 0];
+    old.site.marker = [-2, -25, 2];
+    const goal = "добудь 2 железной руды";
+    old.tasks = [
+      { id: 2, goal, plan: localPlan(goal), failures: 0, status: "queued" },
+    ];
+    home.save(old);
+    // Use the real checkpoint loader after creating this isolated home.
+    home.load = HomesteadBot.prototype.load.bind(home);
+    await cmd(
+      [
+        "difficulty peaceful",
+        "fill -6 -43 -4 10 -36 4 stone",
+        "fill 0 -40 0 6 -39 0 air",
+        "setblock 3 -40 -1 iron_ore",
+        "setblock 5 -40 1 iron_ore",
+        "clear LabAtlas",
+        "give LabAtlas stone_pickaxe",
+        "give LabAtlas torch 10",
+        "give LabAtlas bread 4",
+        "give LabAtlas raw_iron 1",
+        "tp LabAtlas 0.5 -40 0.5",
+      ].join("\n"),
+    );
+    await workshop(home, ["auto", "45"]);
+    const job = home.load().tasks?.[0];
+    assert.equal(job?.target, 3);
+    assert.equal(job?.status, "done");
+    assert.equal(
+      b.inventory.items().find((i) => i.name === "raw_iron")?.count,
+      3,
+    );
+    assert.equal(home.read(new Vec3(3, -40, -1)), "air");
+    assert.equal(home.read(new Vec3(5, -40, 1)), "air");
+    console.log("ORDER_OK", job.progress);
+  } else if (process.argv.includes("--survey")) {
+    const old = home.load();
+    old.site.base = [0, -25, 0];
+    old.site.marker = [-2, -25, 2];
+    home.load = () => old;
+    await cmd(
+      "fill -6 -43 -4 10 -36 4 stone\n" +
+        "fill 0 -40 0 6 -39 0 air\n" +
+        "fill 7 -40 -2 9 -39 2 cave_air\n" +
+        "fill 6 -40 0 7 -40 0 air\n" +
+        "setblock 3 -40 -1 iron_ore\n" +
+        "setblock 8 -40 2 iron_ore\n" +
+        "clear LabAtlas\n" +
+        "give LabAtlas iron_pickaxe\n" +
+        "give LabAtlas torch 8\n" +
+        "tp LabAtlas 0.5 -40 0.5",
+    );
+    // Check exploration separately from the two ore acquisitions.
+    let explored = false;
+    const stop = setInterval(() => {
+      if (
+        b.entity.position.x >= 7 &&
+        b.entity.position.z < 0 &&
+        b.inventory.items().some((i) => i.name === "raw_iron" && i.count >= 2)
+      )
+        explored = true;
+    }, 50);
+    try {
+      await workshop(home, ["mine", "30"]);
+    } finally {
+      clearInterval(stop);
+    }
+    assert.ok(
+      explored || (b.entity.position.x >= 7 && b.entity.position.z < 0),
+      "did not inspect the empty side of the cave",
+    );
+    const iron = b.inventory
+      .items()
+      .filter((i) => i.name === "raw_iron")
+      .reduce((n, i) => n + i.count, 0);
+    assert.ok(iron >= 2, "survey should mine both exposed ores, got " + iron);
+    console.log("SURVEY_OK", iron);
+  } else if (process.argv.includes("--cave")) {
+    const old = home.load();
+    old.site.base = [0, -25, 0];
+    old.site.marker = [-2, -25, 2];
+    home.load = () => old;
+    await cmd(
+      "fill -5 -44 -4 12 -36 4 stone\nfill -1 -40 -1 8 -38 1 cave_air\nsetblock 8 -40 0 deepslate_diamond_ore\nclear LabAtlas\ngive LabAtlas iron_pickaxe\ngive LabAtlas torch 10\ntp LabAtlas 0.5 -40 0.5",
+    );
+    await workshop(home, ["cave", "10"]);
+    assert.ok(b.inventory.items().some((i) => i.name === "diamond"));
+    console.log("CAVE_OK");
+  } else if (process.argv.includes("--field")) {
+    const { guard } = await import("../src/defense.ts");
+    await cmd(
+      "difficulty normal\nclear LabAtlas\ntp LabAtlas -12.5 -60 0.5\ngive LabAtlas iron_sword\nsummon husk -10.5 -60 0.5 {NoAI:1b,Health:3.0f}",
+    );
+    const watch = guard(b, () => true);
+    try {
+      await delay(400);
+      watch.tick();
+      assert.ok(!watch.ok());
+      assert.ok(b.nearestEntity((e) => e.name === "husk"));
+      await cmd(
+        "damage LabAtlas 1 minecraft:mob_attack by @e[type=husk,limit=1]",
+      );
+      await watch.resolve();
+      assert.ok(!watch.escaped());
+      await delay(1200);
+      assert.ok(!b.nearestEntity((e) => e.name === "husk"));
+      console.log("DEFENSE_OK");
+    } finally {
+      watch.close();
+      await cmd("difficulty peaceful");
+    }
+    await cmd(
+      "give LabAtlas jungle_log 32\ngive LabAtlas cobblestone 64\ntp LabAtlas -21.5 -60 -1.5",
+    );
+    await workshop(home, ["estate-plan", "-18", "-60", "0"]);
+    await workshop(home, ["estate", "12"]);
+    const report = JSON.parse(readFileSync("state/default/estate.json", "utf8"));
+    assert.ok(report.placed >= 3);
+    await cmd("setblock -18 -60 5 crafting_table");
+    await assert.rejects(workshop(home, ["estate", "5"]), /estate conflict/);
+    assert.equal(home.read(new Vec3(-18, -60, 5)), "crafting_table");
+    console.log("ESTATE_OK", report.placed);
+  } else {
+    await cmd(
+      "clear LabAtlas\ntp LabAtlas 9.5 -60 0.5\ngive LabAtlas stone_axe",
+    );
+    await cmd(
+      "fill 0 -60 0 4 -60 6 jungle_planks\nsetblock 2 -59 0 jungle_door[half=lower]\nsetblock 2 -58 0 jungle_door[half=upper]\nsetblock 1 -59 2 crafting_table\nsetblock 1 -59 3 furnace\nsetblock 3 -59 3 furnace\nsetblock 1 -59 5 chest\nsetblock 3 -59 5 chest\nfill 11 -60 0 11 -57 0 jungle_log\nfill 10 -56 -1 12 -56 1 jungle_leaves[persistent=false,distance=1]",
+    );
+    await workshop(home, ["timber"]);
+    for (let i = 0; i < 4; i++)
+      assert.equal(home.read(new Vec3(11, -60 + i, 0)), "air");
+    await cmd(
+      "tp LabAtlas 2.5 -59 2.5\ngive LabAtlas stick 8\ngive LabAtlas iron_ingot 27\ngive LabAtlas gold_nugget 4",
+    );
+    if (process.argv.includes("--diamond")) {
+      await cmd(
+        "give LabAtlas iron_axe\ngive LabAtlas iron_hoe\ngive LabAtlas iron_shovel\ngive LabAtlas iron_sword\ngive LabAtlas stick 22\ngive LabAtlas diamond 35\ngive LabAtlas iron_pickaxe\ngive LabAtlas iron_chestplate\ngive LabAtlas iron_boots\ngive LabAtlas iron_helmet\ngive LabAtlas iron_leggings",
+      );
+      await workshop(home, ["kit", "90"]);
+    } else
+      await workshop(home, ["forge", "60"]).catch((e) => {
+        if (!String(e).includes("mine more iron")) throw e;
+      });
+    for (const slot of ["head", "torso", "legs", "feet"] as const)
+      assert.match(
+        b.inventory.slots[b.getEquipmentDestSlot(slot)]?.name ?? "",
+        process.argv.includes("--diamond") ? /^diamond_/ : /^iron_/,
+      );
+    await workshop(home, ["store"]);
+    assert.ok(!b.inventory.items().some((i) => i.name === "gold_nugget"));
+    console.log("LAB_OK");
+  }
+} finally {
+  b.quit();
+}

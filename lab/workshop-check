@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Independent flat fixture for test/workshop-lab.ts. No public client or credentials.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project="$PWD"
+d=$(mktemp -d /tmp/atlas.XXXXXXXX)
+echo "Lab $d"
+cp state/server/{eula.txt,server.properties} "$d/"
+ln -s "$project"/state/server/{server.jar,versions,libraries} "$d/"
+cd "$d"
+only=()
+if [[ "${1:-}" == "--only" ]]; then
+ shift
+ only=("$@")
+fi
+grep -q '^eula=true' eula.txt
+grep -q '^level-type=.*flat' server.properties
+sed -i 's/^server-port=.*/server-port=25679/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=peaceful/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/' server.properties
+grep -qx 'server-ip=127.0.0.1' server.properties
+if [[ "${1:-}" == "--team" || "${1:-}" == "--secondary" || "${1:-}" == "--social" ]]; then
+ sed -i 's/^server-port=.*/server-port=25680/' server.properties
+ grep -qx 'server-port=25680' server.properties
+else
+ grep -qx 'server-port=25679' server.properties
+fi
+# Serialize fixtures sharing a port through full client and server shutdown.
+port=$(sed -n "s/^server-port=//p" server.properties)
+exec 4>"$project/state/workshop-$port.lock"
+flock -w 180 4
+mkdir -p state/default
+echo '{"forest":[[9,-61,-2,14,-53,2]],"quarry":[],"protected":[],"estate":[[-24,-61,-6,-12,-51,12]]}' >state/default/land.json
+mkfifo -m 600 console
+exec 3<>console
+/usr/bin/java -Xms384M -Xmx1400M -jar server.jar nogui <&3 >test.log 2>&1 &
+server=$!
+finish_lab(){
+ if kill -0 "$server" 2>/dev/null; then printf 'stop\n' >&3; fi
+ wait "$server"
+}
+trap finish_lab EXIT
+for attempt in {1..100}; do
+ kill -0 "$server" || { tail -15 test.log; exit 1; }
+ if grep -Fq 'Done (' test.log; then break; fi
+ sleep 1
+done
+grep -Fq 'Done (' test.log
+head -n 7 "$project/lab/fixture.txt" >&3
+sleep 2
+grep -Fq 'Test passed' test.log
+cd "$project"
+if [[ "${1:-}" == "--village" ]]; then
+ echo "VILLAGE_READY $d"
+ wait "$server"
+ trap - EXIT
+ exit
+fi
+if [[ "${1:-}" == "--social" ]]; then
+ timeout 150 node test/social-lab.ts "$d"
+ exit
+fi
+if [[ "${1:-}" == "--team" ]]; then
+ timeout 150 node test/team-lab.ts "$d"
+ exit
+fi
+for scenario in --provisions --route --field-smelt --iron --diamond --field --cave --survey --order --lighting --flee --life --night-stock --survival-iron --diamond-priority --house-runtime --house-probe; do
+  if [[ ${#only[@]} -gt 0 ]]; then
+    keep=0
+    for wanted in "${only[@]}"; do
+      [[ "$scenario" == "$wanted" ]] && keep=1
+    done
+    [[ $keep -eq 0 ]] && continue
+  fi
+ timeout 165 node test/workshop-lab.ts "$d" "$scenario"
+done

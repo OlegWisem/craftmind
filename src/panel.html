@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  /><title>CraftMind · Local world</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 5vw auto;
+      padding: 0 20px;
+      max-width: 980px;
+      background: #101917;
+      color: #eef6e6;
+      font: 16px system-ui;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    h1 {
+      font-size: 38px;
+      letter-spacing: -1px;
+      margin: 6px 0 22px;
+    }
+    small,
+    h2 {
+      color: #97b9ad;
+      font: 600 12px system-ui;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    section {
+      border: 1px solid #35443d;
+      border-radius: 16px;
+      background: #192420;
+      padding: 20px;
+      min-width: 0;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      line-height: 1.55;
+    }
+    #map {
+      color: #9fe6aa;
+      font: clamp(10px, 1.4vw, 16px)/1 monospace;
+      letter-spacing: 0.3em;
+      text-align: center;
+    }
+    #badge {
+      background: #c9f49b;
+      color: #213923;
+      border-radius: 32px;
+      padding: 8px 16px;
+    }
+    #vitals {
+      font-size: 19px;
+      color: #c9f49b;
+    }
+    footer {
+      margin-top: 16px;
+      color: #99b2a7;
+    }
+    #events {
+      color: #bccec6;
+      font-size: 13px;
+    }
+    @media (max-width: 720px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+      #map {
+        font-size: 12px;
+      }
+    }
+    #house {
+      margin-bottom: 14px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      align-items: center;
+    }
+    #house[hidden] {
+      display: none;
+    }
+    canvas {
+      width: 100%;
+      display: block;
+    }
+    select {
+      font: 600 19px system-ui;
+      color: #e3f1cd;
+      border: 0;
+      background: #192420;
+      cursor: pointer;
+    }
+    input {
+      display: block;
+      width: 90%;
+      accent-color: #c9f49b;
+    }
+    #score {
+      font-variant-numeric: tabular-nums;
+    }
+    @media (max-width: 620px) {
+      #house {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+  <header>
+    <div>
+      <small>CraftMind · Local world</small>
+      <h1>CraftMind</h1>
+    </div>
+    <b id="badge">Connecting</b>
+  </header>
+  <section id="house" hidden>
+    <canvas
+      id="scene"
+      width="620"
+      height="450"
+      aria-label="Blocks verified by the client"
+    ></canvas>
+    <div>
+      <h2>World buildings</h2>
+      <select id="buildings" aria-label="Select building"></select>
+      <p id="score"></p>
+      <label id="floor" for="layer"></label>
+      <input type="range" min="0" max="5" value="5" id="layer" />
+      <footer>
+        Move the slider to inspect each level. Red blocks indicate discrepancies.
+      </footer>
+    </div>
+  </section>
+  <main>
+    <section>
+      <h2>Status</h2>
+      <p id="vitals"></p>
+      <h2>Task</h2>
+      <pre id="job"></pre>
+      <h2>Inventory</h2>
+      <pre id="items"></pre>
+    </section>
+    <section>
+      <h2>Foot-level map · north at top</h2>
+      <pre id="map"></pre>
+      <footer>
+        @ CraftMind · T log · P planks · C crafting table · # block · ~ water
+      </footer>
+    </section>
+  </main>
+  <footer id="info"></footer>
+  <pre id="events"></pre>
+  <script src="/panel.js"></script>
+</html>

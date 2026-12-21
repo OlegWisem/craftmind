@@ -1,0 +1,3507 @@
+{
+  "format": 1,
+  "front": "south",
+  "bounds": {
+    "size": [
+      14,
+      21,
+      16
+    ],
+    "min": [
+      0,
+      0,
+      0
+    ],
+    "max": [
+      13,
+      20,
+      15
+    ]
+  },
+  "mainDoorLower": [
+    [
+      6,
+      1,
+      11
+    ],
+    [
+      7,
+      1,
+      11
+    ]
+  ],
+  "phaseCounts": {
+    "lower": 270,
+    "upper": 41,
+    "roof": 24
+  },
+  "blockCount": 335,
+  "blockCounts": {
+    "stripped_spruce_wood": 1,
+    "stone_bricks": 227,
+    "stripped_spruce_log": 4,
+    "white_terracotta": 9,
+    "spruce_stairs": 1,
+    "spruce_fence": 1,
+    "gray_bed": 4,
+    "spruce_trapdoor": 1,
+    "potted_poppy": 1,
+    "spruce_planks": 72,
+    "polished_blackstone_bricks": 1,
+    "polished_blackstone_brick_stairs": 1,
+    "polished_blackstone_brick_slab": 1,
+    "spruce_door": 4,
+    "polished_blackstone_button": 1,
+    "daylight_detector": 1,
+    "sweet_berry_bush": 1,
+    "rose_bush": 1,
+    "lantern": 1,
+    "oak_planks": 1,
+    "lever": 1
+  },
+  "cells": [
+    {
+      "at": [
+        0,
+        0,
+        0
+      ],
+      "name": "stripped_spruce_wood",
+      "state": {
+        "axis": "y"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        6
+      ],
+      "name": "stripped_spruce_log",
+      "state": {
+        "axis": "x"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        6
+      ],
+      "name": "stripped_spruce_log",
+      "state": {
+        "axis": "x"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        6
+      ],
+      "name": "stripped_spruce_log",
+      "state": {
+        "axis": "x"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        6
+      ],
+      "name": "stripped_spruce_log",
+      "state": {
+        "axis": "x"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        9
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        0
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        1
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        3
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        4
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        5
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        6
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        7
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        8
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        9
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        10
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        11
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        12
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        13
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        14
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        13,
+        0,
+        15
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        0,
+        1,
+        0
+      ],
+      "name": "spruce_stairs",
+      "state": {
+        "facing": "east",
+        "half": "bottom",
+        "shape": "straight",
+        "waterlogged": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        1,
+        0
+      ],
+      "name": "spruce_fence",
+      "state": {
+        "north": "false",
+        "east": "false",
+        "south": "false",
+        "west": "false",
+        "waterlogged": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        1,
+        5
+      ],
+      "name": "gray_bed",
+      "state": {
+        "part": "foot",
+        "facing": "south",
+        "occupied": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        1,
+        1,
+        6
+      ],
+      "name": "gray_bed",
+      "state": {
+        "part": "head",
+        "facing": "south",
+        "occupied": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        1,
+        0
+      ],
+      "name": "spruce_trapdoor",
+      "state": {
+        "open": "true",
+        "half": "top",
+        "facing": "north",
+        "waterlogged": "false",
+        "powered": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        1,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        1,
+        5
+      ],
+      "name": "gray_bed",
+      "state": {
+        "part": "foot",
+        "facing": "south",
+        "occupied": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        1,
+        6
+      ],
+      "name": "gray_bed",
+      "state": {
+        "part": "head",
+        "facing": "south",
+        "occupied": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        1,
+        0
+      ],
+      "name": "potted_poppy",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        1,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        1,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        1,
+        0
+      ],
+      "name": "polished_blackstone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        1,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        1,
+        0
+      ],
+      "name": "polished_blackstone_brick_stairs",
+      "state": {
+        "facing": "east",
+        "half": "bottom",
+        "shape": "straight",
+        "waterlogged": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        1,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        1,
+        0
+      ],
+      "name": "polished_blackstone_brick_slab",
+      "state": {
+        "type": "bottom",
+        "waterlogged": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        1,
+        11
+      ],
+      "name": "spruce_door",
+      "state": {
+        "half": "lower",
+        "facing": "south",
+        "hinge": "left",
+        "open": "false",
+        "powered": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        1,
+        0
+      ],
+      "name": "polished_blackstone_button",
+      "state": {
+        "face": "floor",
+        "facing": "south",
+        "powered": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        1,
+        11
+      ],
+      "name": "spruce_door",
+      "state": {
+        "half": "lower",
+        "facing": "south",
+        "hinge": "left",
+        "open": "false",
+        "powered": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        8,
+        1,
+        0
+      ],
+      "name": "daylight_detector",
+      "state": {
+        "power": "0",
+        "inverted": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        9,
+        1,
+        0
+      ],
+      "name": "sweet_berry_bush",
+      "state": {
+        "age": "3"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        10,
+        1,
+        0
+      ],
+      "name": "rose_bush",
+      "state": {
+        "half": "upper"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        11,
+        1,
+        0
+      ],
+      "name": "lantern",
+      "state": {
+        "hanging": "false",
+        "waterlogged": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        12,
+        1,
+        12
+      ],
+      "name": "oak_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        2,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        2,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        2,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        2,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        2,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        6,
+        2,
+        11
+      ],
+      "name": "spruce_door",
+      "state": {
+        "half": "upper",
+        "facing": "south",
+        "hinge": "left",
+        "open": "false",
+        "powered": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        7,
+        2,
+        11
+      ],
+      "name": "spruce_door",
+      "state": {
+        "half": "upper",
+        "facing": "south",
+        "hinge": "left",
+        "open": "false",
+        "powered": "false"
+      },
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        3,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        3,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        3,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        3,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        3,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        4,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        4,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        4,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        4,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        4,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        5,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        5,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        3,
+        5,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        4,
+        5,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        5,
+        5,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "lower"
+    },
+    {
+      "at": [
+        2,
+        6,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        6,
+        3
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        6,
+        4
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        6,
+        3
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        6,
+        3
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        2,
+        7,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        7,
+        3
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        7,
+        4
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        7,
+        3
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        7,
+        3
+      ],
+      "name": "white_terracotta",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        2,
+        8,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        8,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        8,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        8,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        8,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        1,
+        9,
+        2
+      ],
+      "name": "lever",
+      "state": {
+        "face": "wall",
+        "facing": "west",
+        "powered": "true"
+      },
+      "phase": "upper"
+    },
+    {
+      "at": [
+        2,
+        9,
+        2
+      ],
+      "name": "stone_bricks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        9,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        9,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        9,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        9,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        10,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        10,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        10,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        10,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        11,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        11,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        11,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        11,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        12,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        12,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        12,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        12,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        13,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        13,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        13,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        13,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        14,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        14,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        4,
+        14,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        5,
+        14,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "upper"
+    },
+    {
+      "at": [
+        3,
+        15,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        15,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        4,
+        15,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        5,
+        15,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        16,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        16,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        4,
+        16,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        5,
+        16,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        17,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        17,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        4,
+        17,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        5,
+        17,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        18,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        18,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        4,
+        18,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        5,
+        18,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        19,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        19,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        4,
+        19,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        5,
+        19,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        20,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        3,
+        20,
+        4
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        4,
+        20,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    },
+    {
+      "at": [
+        5,
+        20,
+        3
+      ],
+      "name": "spruce_planks",
+      "state": {},
+      "phase": "roof"
+    }
+  ]
+}

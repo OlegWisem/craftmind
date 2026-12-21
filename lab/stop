@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+server_pid=${1:-}
+if [[ ! $server_pid =~ ^[0-9]+$ ]] || ! kill -0 "$server_pid" 2>/dev/null; then
+  exit 0
+fi
+timeout 4 bash -c 'printf "stop\n" > console'
+while kill -0 "$server_pid" 2>/dev/null; do
+  sleep 0.2
+done

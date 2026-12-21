@@ -1,0 +1,15 @@
+node_modules/
+/state/
+/profiles/
+/config.json
+/survival.json
+/lab.json
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.db-*
+*.sock
+*.jar
+coverage/
