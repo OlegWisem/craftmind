@@ -10,15 +10,15 @@ Clone the repository and give your coding agent (Codex, Claude Code, OpenCode, o
 
 [AGENTS.md](AGENTS.md) describes the setup conversation, profile creation, operation, and contribution workflow. The assistant and the in-game planning model can be completely different models.
 
-## Unattended contribution mission
+## Autonomous contribution mission
 
-To let an authenticated Claude Code instance autonomously improve CraftMind, use a dedicated clone and run:
+Open Claude Code or another coding agent in your own CraftMind checkout and paste this prompt:
 
-```sh
-./scripts/run-contributor.sh
+```text
+Complete the development mission in docs/development/mission.md autonomously. Follow its research and acceptance criteria, use subagents as needed, implement and test the changes, fix failures, and commit the results and report. Do not ask questions.
 ```
 
-The launcher uses Claude Code in print mode with unattended tool permissions. It instructs the agent to research, implement and test the complete [development mission](docs/development/mission.md), use a safe independent local Minecraft world, and make local commits. No interactive bot setup or routine decisions are required. The assignment covers resource-aware medieval house design, planned construction and scaffolding, movement and continuous defense/chat, item and death recovery, general crafting/resource acquisition, and renewable farms. The agent starts from [historical field notes](docs/development/field-notes.md) and [research references](docs/development/research.md). It can use subagents and takes responsibility for verifying the integrated result. The launcher reports failure if the run exits without new commits that contain an updated result report. Additional CLI options such as `--model` or a caller-selected budget may be passed to the launcher. See the [contribution workflow](CONTRIBUTING.md).
+The [development mission](docs/development/mission.md) covers resource-aware medieval house design, planned construction and scaffolding, movement and continuous defense/chat, item and death recovery, general crafting/resource acquisition, and renewable farms. The agent starts from [historical field notes](docs/development/field-notes.md) and [research references](docs/development/research.md), implements and tests the changes in an isolated local Minecraft world, and commits the results. For a non-interactive CLI invocation, see the [contribution workflow](CONTRIBUTING.md#autonomous-agent-contribution).
 
 ## Quick start
 

@@ -2,9 +2,23 @@
 
 CraftMind is designed to improve through real survival play. Start a personal profile and give your own coding agent a goal. When the bot encounters a reproducible problem or needs a new skill, use the shared engine to solve it.
 
-## Unattended agent contribution
+## Autonomous agent contribution
 
-If you have authenticated Claude Code and want to execute the current development assignment without an interactive conversation, run `./scripts/run-contributor.sh` in your own dedicated clone. It uses Claude's print mode and authorized local development tools, loads [the mission](docs/development/mission.md), runs the agent through implementation, independent testing, and local commits, and requires an evidence report. The research and previous failure analysis are bundled with the assignment. The launcher can accept Claude CLI options (e.g. `--model`); omitted limits use the contributor's configured model and CLI defaults. Set any desired spending budget yourself. An exit from Claude without both new commits and an updated committed `docs/development/result.md` is reported as a failed mission. Review the resulting feature branch and report before opening a PR. Claude must already have the necessary account and local environment permissions. Use a private test server unless you explicitly authorize a shared-server trial.
+In your own dedicated clone, paste this prompt into your coding agent:
+
+```text
+Complete the development mission in docs/development/mission.md autonomously. Follow its research and acceptance criteria, use subagents as needed, implement and test the changes, fix failures, and commit the results and report. Do not ask questions.
+```
+
+For authenticated Claude Code in non-interactive mode, the same prompt can be passed directly to the CLI:
+
+```sh
+claude -p 'Complete the development mission in docs/development/mission.md autonomously. Follow its research and acceptance criteria, use subagents as needed, implement and test the changes, fix failures, and commit the results and report. Do not ask questions.' \
+  --permission-mode dontAsk --permission-prompts none \
+  --allowedTools 'Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch,Agent'
+```
+
+The agent follows the [development mission](docs/development/mission.md), uses local development tools and optional subagents, and creates commits with a verified results report under `docs/development/result.md`. Review the feature branch and report before opening a PR. Claude must already have the necessary account and local environment permissions. Use a private test server unless you explicitly authorize a shared-server trial. Choose any model or budget options appropriate to your account. See [Claude Code's programmatic usage](https://code.claude.com/docs/en/headless).
 
 ## Manual contribution
 
