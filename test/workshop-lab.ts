@@ -655,8 +655,10 @@ try {
       "tp LabAtlas 2.5 -59 2.5\ngive LabAtlas stick 8\ngive LabAtlas iron_ingot 27\ngive LabAtlas gold_nugget 4",
     );
     if (process.argv.includes("--diamond")) {
+      // Equipment targets depend on the profile progression.
+      home.progression = "diamond";
       await cmd(
-        "give LabAtlas iron_axe\ngive LabAtlas iron_hoe\ngive LabAtlas iron_shovel\ngive LabAtlas iron_sword\ngive LabAtlas stick 22\ngive LabAtlas diamond 35\ngive LabAtlas iron_pickaxe\ngive LabAtlas iron_chestplate\ngive LabAtlas iron_boots\ngive LabAtlas iron_helmet\ngive LabAtlas iron_leggings",
+        "give LabAtlas iron_axe\ngive LabAtlas iron_hoe\ngive LabAtlas iron_shovel\ngive LabAtlas iron_sword\ngive LabAtlas stick 22\ngive LabAtlas diamond 35\ngive LabAtlas bread 8\ngive LabAtlas iron_pickaxe\ngive LabAtlas iron_chestplate\ngive LabAtlas iron_boots\ngive LabAtlas iron_helmet\ngive LabAtlas iron_leggings",
       );
       await workshop(home, ["kit", "90"]);
     } else
