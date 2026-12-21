@@ -433,6 +433,7 @@ export function guard(
       });
     }
   }
+  let closed = false;
   b.on("entityHurt", hurt);
   b.on("physicsTick", tick);
   async function runResolve() {
@@ -440,7 +441,7 @@ export function guard(
   const end = Date.now() + 10000;
   let escapeMisses = 0;
   let escapeTarget: Entity | undefined;
-  while (active() && !escaped && Date.now() < end) {
+  while (active() && !escaped && !closed && Date.now() < end) {
     const state = inspect();
     const { action, target, meal } = state;
     if (target !== escapeTarget) {
@@ -558,6 +559,7 @@ export function guard(
   }
   let resolving: Promise<void> | undefined;
   function startResolve() {
+    if (closed) return Promise.resolve();
     if (!resolving) {
       resolving = runResolve().finally(() => {
         resolving = undefined;
@@ -581,6 +583,9 @@ export function guard(
       return startResolve();
     },
     close() {
+      // The owner task is over. A resolve loop still in flight must stop
+      // driving movement and combat controls for the next task.
+      closed = true;
       cancelMeal?.();
       b.off("entityHurt", hurt);
       b.off("physicsTick", tick);
