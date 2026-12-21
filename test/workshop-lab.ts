@@ -198,6 +198,69 @@ try {
       }
     }
     console.log("LIFE_OK", count("iron_pickaxe"), torso(), requests.length);
+  } else if (process.argv.includes("--site-survey")) {
+    // Survey two different surroundings with the real client view.
+    const landFile = "state/default/land.json";
+    const permissions = JSON.parse(readFileSync(landFile, "utf8"));
+    const overlaps = (base: number[], box: number[]) =>
+      base[0] - 2 <= box[3] && base[0] + 4 >= box[0] &&
+      base[2] - 2 <= box[5] && base[2] + 8 >= box[2];
+    await cmd(
+      [
+        "difficulty peaceful",
+        "time set noon",
+        "tp LabAtlas 20.5 -60 20.5",
+      ].join("\n"),
+    );
+    await b.waitForChunksToLoad();
+    // The flat fixture has no trees of its own here.
+    await cmd("fill 34 -60 20 34 -56 20 oak_log");
+    await b.waitForChunksToLoad();
+    await delay(1500);
+    // 1. Birch is wanted but does not grow here.
+    home.preferredWood = "birch";
+    const first = home.survey();
+    assert.ok(first.chosen, JSON.stringify(first.rejected));
+    assert.equal(first.palette.preferredUnavailable, "birch");
+    assert.notEqual(first.palette.wood, "birch");
+    assert.ok(first.palette.missing.includes("birch_log"));
+    // Granite alone must not promise cobblestone.
+    await cmd("fill 24 -60 8 24 -57 14 granite");
+    const granite = home.survey();
+    assert.ok(granite.resources.rock.count > 0);
+    assert.equal(granite.palette.stone, undefined);
+    // Protect the best site: it must be rejected and another one chosen.
+    const [x, y, z] = first.chosen.base;
+    const box = [x - 2, y - 2, z - 2, x + 6, y + 8, z + 9];
+    writeFileSync(landFile, JSON.stringify({ ...permissions, protected: [box] }));
+    const second = home.survey();
+    assert.ok((second.rejected.protected?.count ?? 0) > 0);
+    for (const c of second.candidates)
+      assert.ok(!overlaps(c.base, box), "protected site offered " + c.base);
+    // 2. Other terrain: a pond, a wall and a birch grove.
+    await cmd(
+      [
+        "fill 12 -61 24 18 -61 30 water",
+        "fill 24 -60 8 24 -57 14 stone",
+        "fill 28 -60 26 28 -56 26 birch_log",
+        "fill 30 -60 29 30 -56 29 birch_log",
+      ].join("\n"),
+    );
+    await delay(1000);
+    const third = home.survey();
+    assert.equal(third.palette.wood, "birch");
+    assert.equal(third.palette.preferredUnavailable, undefined);
+    assert.equal(third.palette.stone, "cobblestone");
+    assert.ok((third.rejected.water?.count ?? 0) > 0);
+    assert.ok((third.rejected.obstructed?.count ?? 0) > 0);
+    for (const c of third.candidates) assert.ok(!overlaps(c.base, box));
+    const plan = home.choose(0);
+    const saved = JSON.parse(readFileSync("state/default/survey.json", "utf8"));
+    assert.deepEqual(saved.chosen.base, plan.site.base);
+    assert.equal(plan.site.wood, "birch");
+    // An established home is never surveyed or chosen again.
+    assert.throws(() => home.choose(0), /already exists/);
+    console.log("SITE_SURVEY_OK", JSON.stringify(saved.palette));
   } else if (process.argv.includes("--night-home")) {
     // At night without a bed the bot may do home work but must not start a
     // mine, an exploration or another expedition away from its lit base.

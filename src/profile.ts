@@ -32,6 +32,8 @@ export type Profile = {
   land?: Land;
   privateWorld?: boolean;
   maxCallsPerHour?: number;
+  // Wood the owner would like for the home, if it grows nearby.
+  preferredWood?: "oak" | "jungle" | "acacia" | "birch" | "spruce" | "dark_oak";
 };
 // Without an explicit limit a chatty server could drive unlimited AI spend.
 export const DEFAULT_MAX_CALLS_PER_HOUR = 120;
@@ -83,6 +85,13 @@ export function validateProfile(p: Profile) {
     !["openai-compatible", "command", "module", "opencode"].includes(p.ai.kind)
   )
     throw Error("Configure an AI model and provider");
+  if (
+    p.preferredWood !== undefined &&
+    !["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"].includes(
+      p.preferredWood,
+    )
+  )
+    throw Error("Unknown preferred wood");
   for (const [name, value] of [
     ["privateWorld", p.privateWorld],
     ["autoRespawn", p.autoRespawn],

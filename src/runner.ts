@@ -322,6 +322,7 @@ export async function runProfile(profile: Profile) {
     home.ai = advisor;
     home.goal = mission.goal;
     home.priorities = profile.priorities;
+    home.preferredWood = profile.preferredWood;
     home.progression = profile.progression ?? "basic";
     home.nightPolicy = new NightPolicy(runtimePath("night-skip.json"));
     death = db.get<typeof death>("death", death);
@@ -476,12 +477,8 @@ export async function runProfile(profile: Profile) {
       try {
         if (b.health < 6) throw Error("Health too low to continue safely");
         if (profile.mode === "homestead") {
-          if (!existsSync(runtimePath("home.json"))) {
-            const sites = home.sites();
-            if (!sites.length)
-              throw Error("No suitable authorized home site in loaded terrain");
-            home.choose(0);
-          }
+          // A new home is surveyed once; an established one is never moved.
+          if (!existsSync(runtimePath("home.json"))) home.choose(0);
           let state = home.load();
           if (!state.claimed) {
             await home.claim();

@@ -11,6 +11,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { localPlan } from "./brain.ts";
 import { serverNotice } from "./chat-origin.ts";
+import { surveySite, type SiteSurvey } from "./survey.ts";
 import type { Decision } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
@@ -34,6 +35,8 @@ import {
 } from "./world.ts";
 
 const stateFile = runtimePath("home.json");
+const surveyFile = runtimePath("survey.json");
+const woods = ["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"];
 const { goals, Movements } = pf;
 const groundNames =
   /^(grass_block|dirt|stone|sand|red_sand|(\w+_)?terracotta)$/;
@@ -110,6 +113,7 @@ export class HomesteadBot {
   activity = "";
   life = new Life();
   greet?: () => Promise<void>;
+  preferredWood?: string;
   ai?: Advisor;
   nightPolicy?: NightPolicy;
 
@@ -139,93 +143,85 @@ export class HomesteadBot {
   read = (p: Vec3) => this.bot.blockAt(p, false)?.name;
   free = (p: Vec3) => air(this.read(p)) || plants.has(this.read(p) ?? "");
 
-  sites(): Site[] {
+  // Read-only look at the loaded terrain around the player.
+  survey(): SiteSurvey {
     const b = this.bot,
-      center = b.entity.position.floored();
-
-    const availableWood = [
-      "oak",
-      "jungle",
-      "acacia",
-      "birch",
-      "spruce",
-      "dark_oak",
-    ]
-      .map((wood) => ({
-        wood,
-        occurrences: b.findBlocks({
-          matching: b.registry.blocksByName[wood + "_log"].id,
-          maxDistance: 52,
-          count: 32,
-          useExtraInfo: (block) =>
-            [
-              "dirt",
-              "grass_block",
-              "podzol",
-              "coarse_dirt",
-              "rooted_dirt",
-            ].includes(this.read(block.position.offset(0, -1, 0)) ?? ""),
-        }),
-      }))
-      .filter((entry) => entry.occurrences.length);
-
-    if (!availableWood.length) return [];
-    const result: Site[] = [];
+      center = b.entity.position.floored(),
+      radius = 26,
+      cap = 256;
     const memo = new Map<string, string | undefined>();
-    const block = (p: Vec3) => {
+    const read = (p: Vec3) => {
       const key = p.toString();
       if (!memo.has(key)) memo.set(key, this.read(p));
       return memo.get(key);
     };
-    for (let x = center.x - 26; x <= center.x + 26; x += 2)
-      for (let z = center.z - 26; z <= center.z + 26; z += 2) {
-        for (let y = center.y - 7; y <= center.y + 5; y++) {
-          const origin = new Vec3(x, y, z);
-          const pads = [origin.offset(-2, 0, 2), origin.offset(2, 0, -2)];
-          let valid = pads.every(
-            (p) =>
-              groundNames.test(block(p.offset(0, -1, 0)) ?? "") &&
-              (air(block(p)) || plants.has(block(p) ?? "")),
-          );
-          for (let dx = 0; valid && dx < width; dx++)
-            for (let dz = 0; valid && dz <= length + 1; dz++) {
-              const p = origin.offset(dx, 0, dz);
-              if (!groundNames.test(block(p.offset(0, -1, 0)) ?? "")) {
-                valid = false;
-                break;
-              }
-              for (let dy = 0; dy <= 5; dy++) {
-                const name = block(p.offset(0, dy, 0));
-                if (!air(name) && !(dy === 0 && plants.has(name ?? ""))) {
-                  valid = false;
-                  break;
-                }
-              }
-            }
-          if (!valid || (this.allowedZone && ![origin.offset(-8,-4,-8),origin.offset(8,12,8),pads[0]].every(p => inside(this.allowedZone!.build,p)))) continue;
-          const nearby = availableWood
-            .map(({ wood, occurrences }) => ({
-              wood,
-              count: occurrences.filter((p) => p.distanceTo(origin) < 24)
-                .length,
-              distance: Math.min(
-                ...occurrences.map((p) => p.distanceTo(origin)),
-              ),
-            }))
-            .sort((a, c) => c.count - a.count || a.distance - c.distance)[0];
-          if (nearby.distance > 35) continue;
-          result.push({
-            base: xyz(origin),
-            marker: xyz(pads[0]),
-            wood: nearby.wood,
-            score:
-              nearby.count * 0.9 -
-              nearby.distance -
-              origin.distanceTo(center) * 0.45,
-          });
-        }
-      }
-    return result.sort((a, b) => b.score - a.score).slice(0, 8);
+    const find = (
+      match: RegExp,
+      useExtraInfo?: (block: { position: Vec3 }) => boolean,
+    ) => {
+      const matching = Object.values(b.registry.blocksByName)
+        .filter((block) => match.test(block.name))
+        .map((block) => block.id);
+      return b.findBlocks({ matching, maxDistance: 52, count: cap, useExtraInfo });
+    };
+    // Buried blocks are not promised: only those touching air count.
+    const exposed = (block: { position: Vec3 }) =>
+      [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+      ].some(([x, y, z]) => air(read(block.position.offset(x, y, z))));
+    const trees = woods.map((wood) => ({
+      wood,
+      positions: find(new RegExp("^" + wood + "_log$"), (block) =>
+        soil.test(read(block.position.offset(0, -1, 0)) ?? ""),
+      ),
+    }));
+    const animals = Object.values(b.entities)
+      .filter(
+        (e) =>
+          /^(cow|pig|sheep|chicken)$/.test(e.name ?? "") &&
+          e.position.distanceTo(center) <= 52,
+      )
+      .map((e) => e.position);
+    const permissions = land();
+    return surveySite({
+      center,
+      radius,
+      read,
+      rules: { width, length, ground: groundNames, plants },
+      allowed: (p) => permitted(permissions, p, "home"),
+      zone: this.allowedZone,
+      trees,
+      finds: {
+        // Only these drop cobblestone; the variants are separate materials.
+        stone: find(/^(stone|cobblestone)$/, exposed),
+        rock: find(/^(andesite|diorite|granite|deepslate|tuff)$/, exposed),
+        sand: find(/^sand$/, exposed),
+        clay: find(/^clay$/, exposed),
+        water: find(/^water$/, exposed),
+        crops: find(/^(wheat|carrots|potatoes|beetroots|sugar_cane|pumpkin|melon)$/),
+        animals,
+        structures: find(
+          /(_planks|_door|_bed|_fence|_wall_sign|glass|glass_pane)$|^(crafting_table|chest|furnace|farmland)$/,
+        ),
+      },
+      cap,
+      preferredWood: this.preferredWood,
+      now: Date.now(),
+    });
+  }
+
+  sites(): Site[] {
+    return this.survey().candidates.map(({ base, marker, wood, score }) => ({
+      base,
+      marker,
+      wood,
+      score,
+    }));
   }
 
   load(): Home {
@@ -243,8 +239,33 @@ export class HomesteadBot {
 
   choose(index: number) {
     if (existsSync(stateFile)) throw Error("a home plan already exists");
-    const site = this.sites()[index];
-    if (!site) throw Error("no flat site near wood in the loaded area");
+    const survey = this.survey();
+    const picked = survey.candidates[index];
+    // Kept even when nothing fits, so the owner can see why.
+    survey.chosen = picked;
+    survey.palette.wood = picked?.wood;
+    writeFileSync(surveyFile + ".tmp", JSON.stringify(survey, null, 2) + "\n", {
+      mode: 0o600,
+    });
+    renameSync(surveyFile + ".tmp", surveyFile);
+    console.log(
+      "SITE_SURVEY",
+      JSON.stringify({
+        chosen: picked?.base,
+        palette: survey.palette,
+        rejected: survey.rejected,
+        coverage: survey.coverage,
+      }),
+    );
+    if (!picked)
+      throw Error(
+        "No suitable authorized home site in loaded terrain: " +
+          (Object.entries(survey.rejected)
+            .map(([reason, r]) => reason + " " + r.count)
+            .join(", ") || "nothing surveyed"),
+      );
+    const { base, marker, wood, score } = picked;
+    const site = { base, marker, wood, score };
     const plan: Decision = {
       action: "build",
       item: "none",
