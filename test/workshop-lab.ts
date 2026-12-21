@@ -198,6 +198,42 @@ try {
       }
     }
     console.log("LIFE_OK", count("iron_pickaxe"), torso(), requests.length);
+  } else if (process.argv.includes("--heal-hunt")) {
+    // A wounded bot at its base with no food item must hunt for food instead
+    // of waiting: natural regeneration needs food of at least 18.
+    await cmd(
+      [
+        "difficulty easy",
+        "time set noon",
+        "clear LabAtlas",
+        "tp LabAtlas 2.5 -59 2.5",
+        "give LabAtlas iron_sword",
+        "give LabAtlas stick 2",
+        "summon minecraft:cow 6 -59 3",
+        "summon minecraft:cow 7 -59 5",
+        "effect give LabAtlas minecraft:hunger 20 60",
+      ].join("\n"),
+    );
+    for (let i = 0; i < 300 && b.food > 16; i++) await delay(100);
+    await cmd("effect clear LabAtlas minecraft:hunger\ndamage LabAtlas 8");
+    for (let i = 0; i < 50 && b.health >= 14; i++) await delay(100);
+    assert.ok(b.food >= 12 && b.food < 18, "food " + b.food);
+    assert.ok(b.health < 14, "health " + b.health);
+    const meat = () =>
+      b.inventory
+        .items()
+        .filter((i) => /beef|porkchop/.test(i.name))
+        .reduce((sum, i) => sum + i.count, 0);
+    const stop = setInterval(() => {
+      if (meat() || b.food >= 18) home.halted = true;
+    }, 100);
+    try {
+      await workshop(home, ["auto", "60"]);
+    } finally {
+      clearInterval(stop);
+    }
+    assert.ok(meat() > 0 || b.food >= 18, "no hunt: food " + b.food);
+    console.log("HEAL_HUNT_OK", b.food, meat());
   } else if (process.argv.includes("--diamond-priority")) {
     const old = home.load();
     old.site.base = [0, -25, 0];

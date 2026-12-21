@@ -9187,6 +9187,28 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 console.log("HEAL_BAKE_SKIP", String(error).slice(0, 120));
               }
             }
+            // No food item, no ripe field and no wheat: natural regeneration
+            // needs food >= 18, so waiting cannot heal. Hunt, bounded by the
+            // same cooldown as the other hunting paths.
+            if (
+              !isNight(b.time.timeOfDay) &&
+              bestWeapon() &&
+              b.health >= emergencyHuntHealth() &&
+              Date.now() >= huntAfter &&
+              !s.threat()
+            ) {
+              home.activity = "hunt";
+              try {
+                await huntAnimals(2, false, emergencyHuntHealth());
+                deferHunt(0);
+                record("supply", "hunt");
+                continue;
+              } catch (error) {
+                if (/stopped|outside zone/.test(String(error))) throw error;
+                deferHunt(120000);
+                console.log("HEAL_HUNT_SKIP", String(error).slice(0, 120));
+              }
+            }
           }
           if (isNight(b.time.timeOfDay) && b.time.timeOfDay >= 12500) {
             if (await sleepThroughNight()) continue;
