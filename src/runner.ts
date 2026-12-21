@@ -7,6 +7,12 @@ import { NightPolicy, nightChatIntent } from "./night-policy.ts";
 import { publicMessage } from "./courtesy.ts";
 import { recentGrave } from "./graves.ts";
 import type { Point } from "./world.ts";
+import {
+  DEATH_WINDOW_MS,
+  settleDeath,
+  type Death,
+  type RecoveryOutcome,
+} from "./death-record.ts";
 import type { ServerAdapter } from "./servers/adapter.ts";
 import {
   mkdirSync,
@@ -91,7 +97,7 @@ export async function runProfile(profile: Profile) {
   let currentHome: HomesteadBot | undefined;
   let controller: AbortController | undefined;
   let mission: Mission | undefined;
-  let death: { at: number; position: Point } | undefined;
+  let death: Death | undefined;
   const requestStop = () => {
     shutdown = true;
     paused = true;
@@ -378,6 +384,11 @@ export async function runProfile(profile: Profile) {
       // inventory as a completion. Recover only the latest death location.
       if (!paused && (death || b.health <= 0)) {
         busy = true;
+        // The record that this attempt covers. A death during the attempt
+        // replaces `death` and must survive it.
+        const attempted = death;
+        let outcome: RecoveryOutcome = "skipped";
+        let retryDeath = false;
         try {
           if (b.health <= 0) {
             b.respawn();
@@ -393,7 +404,7 @@ export async function runProfile(profile: Profile) {
           skills = makeSkills();
           if (
             death &&
-            Date.now() - death.at < 20 * 60000 &&
+            Date.now() - death.at < DEATH_WINDOW_MS &&
             inside(zone.travel, pos(death.position))
           ) {
             const where = pos(death.position);
@@ -410,17 +421,28 @@ export async function runProfile(profile: Profile) {
                         !permitted(permissions, p, "home"),
                     )
                   : undefined;
-              if (grave?.chest)
-                await home.recoverGrave(grave.chest, grave.sign, safe);
-              else await home.collectDropsNear(where, 8, safe);
-            }
+              if (grave?.chest) {
+                const result = await home.recoverGrave(
+                  grave.chest,
+                  grave.sign,
+                  safe,
+                );
+                outcome = result.remaining > 0 ? "failed" : "recovered";
+              } else {
+                await home.collectDropsNear(where, 8, safe);
+                outcome = "recovered";
+              }
+            } else outcome = "unsafe";
           }
         } catch (e) {
           record("recovery", String(e));
+          outcome = "failed";
           if (b.health <= 0) paused = true;
         } finally {
-          death = undefined;
-          db.set("death", null);
+          const settled = settleDeath(attempted, death, outcome, Date.now());
+          death = settled.keep;
+          retryDeath = settled.retry;
+          db.set("death", death ?? null);
           busy = false;
           if (mission.task) {
             record("replan", "Interrupted by death");
@@ -428,6 +450,8 @@ export async function runProfile(profile: Profile) {
             save();
           }
         }
+        // Give a dangerous spot time to clear before the next attempt.
+        if (retryDeath && !shutdown) await delay(5000);
       }
       if (goalChange) {
         failures = 0;
