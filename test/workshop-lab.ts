@@ -205,6 +205,8 @@ try {
     old.job.goal = "Starter cabin";
     home.save(old);
     home.load = HomesteadBot.prototype.load.bind(home);
+    // Diamond ore is remembered only for a profile with diamond progression.
+    home.progression = "diamond";
     const ore = new Vec3(17, -40, -2);
     const iron = new Vec3(15, -40, -2);
     const count = (name: string) => b.inventory.items()
