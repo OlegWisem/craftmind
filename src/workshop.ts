@@ -1986,6 +1986,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     }
   }
   let heldNoticeAt = 0;
+  // Actions that stay at the lit base and are safe to continue at night.
+  const nightHomeActions = new Set(["forge", "bench", "spare", "lights", "store", "audit", "farm", "bake"]);
   async function sleepThroughNight() {
     try {
       const before = b.time.timeOfDay;
@@ -9124,6 +9126,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     while (!home.halted && home.ready() && Date.now() < until) {
       let action = "assess";
       let extra: string | undefined;
+      // Set at a lit base during the night when no bed is available: only
+      // safe work at home may proceed, never an expedition.
+      let nightHold = false;
       try {
         watch.tick();
         s.check();
@@ -9255,8 +9260,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             houseDelay("night-entry",20000);
             await enter();
           }
-          await delay(1000);
-          continue;
+          // Without a bed the night cannot be skipped. Keep working on safe
+          // home tasks (forge, storage, farm) instead of idling until dawn.
+          nightHold = true;
         }
         if (priority === "pick" && diamondPick()) return;
         if (priority === "diamondGear" && !readyDiamondGear()) return;
@@ -10536,6 +10542,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           }
           if (deficit === "light") action = "lights";
           if (deficit === "tool") throw Error("no durable pick for expedition");
+        }
+        if (nightHold && !nightHomeActions.has(action)) {
+          await delay(1000);
+          continue;
         }
         const stamp = JSON.stringify([
           action,
