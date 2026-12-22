@@ -7,12 +7,13 @@ import { runtimePath } from "./runtime-state.ts";
 import { air, inside, pos, xyz, type Box, type Point } from "./world.ts";
 import { permitted, type Land } from "./land.ts";
 import { compileHouse, type HouseLayout, type HouseProject } from "./house.ts";
-import { buildPlan, loadBuildJournal, verifyHouse } from "./house-build.ts";
+import { buildPlan, loadBuildJournal, saveBuildJournal, settleJournal, verifyHouse } from "./house-build.ts";
 import { designHouse, type Brief, type Design } from "./house-design.ts";
 import { eligibleFace, houseRemainder } from "./house-site.ts";
 import { placeHouseCell, runHouseBuildSlice, runtimeHouseReader } from "./house-place.ts";
-import { checkBuilder, reachHouseBlock, walkHouse } from "./house-approach.ts";
-import { APRON, buildStages, forecourt } from "./house-schedule.ts";
+import { checkBuilder, dryStand, reachHouseBlock, walkHouse } from "./house-approach.ts";
+import { groundSurvey, natural, weeds, wet, type Ground } from "./house-ground.ts";
+import { APRON, buildStages, forecourt, late, type BuildOrder } from "./house-schedule.ts";
 import { temporaryCell } from "./house-scaffold.ts";
 import type { Skills } from "./skills.ts";
 
@@ -26,6 +27,26 @@ export type PlannedHouse = {
   status: "building" | "done";
   /** Steps and decking we placed ourselves and must take away again. */
   temporary: Point[];
+  /** Earth to move before building; kept until the plot is level. */
+  ground?: Ground;
+  order?: BuildOrder;
+  stats?: BuildStats;
+};
+export type BuildStats = {
+  started: number;
+  finished?: number;
+  stage?: string;
+  slices: number;
+  /** Blocks laid and temporary blocks put up, including repeated ones. */
+  placed: number;
+  temporaryPlaced: number;
+  temporaryPeak: number;
+  moved: number;
+  /** Blocks that had gone missing or were taken out to be laid again. */
+  repaired: number;
+  /** Times a block could not be laid and the work went on elsewhere. */
+  replanned: number;
+  dropsLeft: number;
 };
 
 const file = () => runtimePath("house-design.json");
@@ -52,34 +73,9 @@ export function designLayout(design: Design, origin: Point, rotation: number, id
   return compileHouse(project, blueprint);
 }
 
-const footing = /^(grass_block|dirt|coarse_dirt|podzol|rooted_dirt|stone|andesite|diorite|granite|sandstone|(\w+_)?terracotta)$/;
-export const weeds = /^(short_grass|tall_grass|fern|large_fern|dead_bush|dandelion|poppy|azure_bluet|oxeye_daisy|cornflower|snow)$/;
-
-/** A level, empty, permitted plot. The apron keeps room to walk around. */
-export function plotProblem(box: Box, read: Read, land: Land, travel: Box, avoid: Box[]): string | undefined {
-  const [x0, y0, z0, x1, y1, z1] = box;
-  const wide: Box = [x0 - APRON, y0, z0 - APRON, x1 + APRON, y1, z1 + APRON];
-  if (avoid.some((a) => wide[0] <= a[3] && wide[3] >= a[0] && wide[1] <= a[4] && wide[4] >= a[1] && wide[2] <= a[5] && wide[5] >= a[2]))
-    return "occupied";
-  for (let x = wide[0]; x <= wide[3]; x++)
-    for (let z = wide[2]; z <= wide[5]; z++) {
-      const own = x >= x0 && x <= x1 && z >= z0 && z <= z1;
-      const ground = new Vec3(x, y0 - 1, z);
-      if (!inside(travel, ground) || !permitted(land, ground, "home")) return "not permitted";
-      const name = read(ground);
-      if (name === undefined) return "unloaded";
-      if (!footing.test(name)) return "uneven ground";
-      for (let y = y0; y <= (own ? y1 : y0 + 2); y++) {
-        const p = new Vec3(x, y, z), here = read(p);
-        if (!permitted(land, p, "home") || (own && !permitted(land, p, "estate"))) return "not permitted";
-        if (here === undefined) return "unloaded";
-        if (!air(here) && !(y <= y0 + 1 && weeds.test(here))) return "obstructed";
-      }
-    }
-}
-
-export function choosePlot(design: Design, base: Vec3, read: Read, land: Land, travel: Box, avoid: Box[]) {
-  const options: { origin: Point; rotation: number; score: number }[] = [];
+/** `dirt` is the filling at hand; with stone about, cobblestone makes up the rest. */
+export function choosePlot(design: Design, base: Vec3, read: Read, land: Land, travel: Box, avoid: Box[], dirt = 0) {
+  const options: { origin: Point; rotation: number; box: Box; score: number }[] = [];
   const reach = 40;
   for (const rotation of [0, 90, 180, 270]) {
     const probe = designLayout(design, [0, 0, 0], rotation);
@@ -88,22 +84,32 @@ export function choosePlot(design: Design, base: Vec3, read: Read, land: Land, t
     for (const area of land.estate)
       for (let x = Math.max(area[0], base.x - reach); x <= Math.min(area[3] - w + 1, base.x + reach); x += 2)
         for (let z = Math.max(area[2], base.z - reach); z <= Math.min(area[5] - d + 1, base.z + reach); z += 2)
-          for (let y = Math.max(area[1], base.y - 3); y <= Math.min(area[4] - h + 1, base.y + 3); y++) {
-            if (!footing.test(read(new Vec3(x, y - 1, z)) ?? "")) continue;
+          for (let y = Math.max(area[1], base.y - 6); y <= Math.min(area[4] - h + 1, base.y + 6); y++) {
             const centre = new Vec3(x + w / 2, y, z + d / 2), entry = new Vec3(x + door[0], y, z + door[2]);
             // The entrance should look towards the existing home.
             const turned = centre.distanceTo(base) - entry.distanceTo(base);
-            options.push({ origin: [x, y, z], rotation, score: turned - centre.distanceTo(base) - 2 * Math.abs(y - base.y) });
+            options.push({ origin: [x, y, z], rotation, box: [x, y, z, x + w - 1, y + h - 1, z + d - 1], score: turned - centre.distanceTo(base) - 2 * Math.abs(y - base.y) });
           }
   }
   options.sort((a, b) => b.score - a.score);
+  const survey = groundSurvey(read, land, travel, avoid);
   const rejected: Record<string, number> = {};
-  for (const { origin, rotation } of options) {
-    const { bounds } = designLayout(design, origin, rotation);
-    const problem = plotProblem(bounds, read, land, travel, avoid);
-    if (!problem) return { origin, rotation, rejected };
-    rejected[problem] = (rejected[problem] ?? 0) + 1;
+  let best: { origin: Point; rotation: number; ground: Ground; score: number } | undefined;
+  for (const { origin, rotation, box, score } of options) {
+    // Earthwork only lowers a score, so the rest cannot win any more.
+    if (best && score <= best.score) break;
+    const ground = survey(box);
+    const problem = typeof ground === "string" ? ground
+      // Some of the dug earth is always lost.
+      : !design.brief.stone && ground.fill.length > dirt + Math.floor(ground.cut.length * 0.7) ? "too little earth" : undefined;
+    if (problem || typeof ground === "string") {
+      rejected[problem!] = (rejected[problem!] ?? 0) + 1;
+      continue;
+    }
+    const total = score - 0.15 * (ground.cut.length + ground.fill.length);
+    if (!best || total > best.score) best = { origin, rotation, ground, score: total };
   }
+  if (best) return { origin: best.origin, rotation: best.rotation, ground: best.ground, rejected };
   throw Error("no level plot for the house: " + JSON.stringify(rejected));
 }
 
@@ -133,6 +139,13 @@ export function plannedNeeds(house: PlannedHouse, bot: Bot, land: Land) {
   const items = { ...remaining.items };
   const temporary = stepBlock(house);
   let now: Record<string, number> | undefined;
+  if (house.ground) {
+    // Dug earth goes into the holes; stone makes up what is still short.
+    const cut = house.ground.cut.filter((p) => !air(bot.blockAt(pos(p))?.name)).length;
+    const holes = house.ground.fill.filter((p) => !solid(bot, p)).length;
+    const dirt = bot.inventory.items().reduce((n, i) => n + (i.name === "dirt" ? i.count : 0), 0);
+    now = !cut && holes > dirt ? { [house.brief.stone ? "cobblestone" : "dirt"]: holes - dirt } : {};
+  }
   for (const stage of buildStages(design, layout)) {
     if (!plan.cells.some((c) => stage.includes(c) && air(reader.read(c)?.name))) continue;
     const steps = stage.up.filter((p) => bot.blockAt(pos(p))?.name !== temporary).length;
@@ -148,102 +161,248 @@ export function plannedNeeds(house: PlannedHouse, bot: Bot, land: Land) {
   return { items, now: now ?? {}, placed: remaining.placed, total: plan.cells.length };
 }
 
+const solid = (bot: Bot, p: Point) => bot.blockAt(pos(p))?.boundingBox === "block";
+
+/** A dug block needs somewhere to go, or it stays behind as litter. */
+const room = (bot: Bot, item: string) => bot.inventory.emptySlotCount() > 0 ||
+  bot.inventory.items().some((i) => i.name === item && i.count < i.stackSize);
+
+/** One spell of work. The record is saved however it ends. */
 export async function buildPlannedHouse(house: PlannedHouse, options: BuildOptions, seconds: number) {
+  try {
+    return await buildSlice(house, options, seconds);
+  } finally {
+    savePlannedHouse(house);
+  }
+}
+
+async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: number) {
   const { bot, skills, land, halted } = options;
   const { design, layout, plan, reader } = openPlannedHouse(house, bot, land);
   const [x0, y0, z0, x1, y1, z1] = layout.bounds;
-  const stand = (p: Vec3) =>
-    p.x >= x0 - APRON - 1 && p.x <= x1 + APRON + 2 && p.z >= z0 - APRON - 1 && p.z <= z1 + APRON + 2 &&
-    p.y >= y0 - 1 && p.y <= y1 + 2 && permitted(land, p.floored(), "home");
+  const around = (p: Vec3) => p.x >= x0 - APRON - 1 && p.x <= x1 + APRON + 2 && p.z >= z0 - APRON - 1 && p.z <= z1 + APRON + 2;
+  const stand = (p: Vec3) => around(p) && p.y >= y0 - 1 && p.y <= y1 + 2 && permitted(land, p.floored(), "home");
   const until = Date.now() + seconds * 1000;
   const check = () => checkBuilder(skills, halted);
-  const journal = loadBuildJournal(plan, journalFile());
+  const over = () => Date.now() > until || halted();
+  const stats = house.stats ??= { started: Date.now(), slices: 0, placed: 0, temporaryPlaced: 0, temporaryPeak: 0, moved: 0, repaired: 0, replanned: 0, dropsLeft: 0 };
+  stats.slices++;
+  let progress = 0;
+  const tool = (kind: string) => bot.inventory.items().find((i) => i.name.endsWith(kind));
+
+  /** Pick up what our own digging left on the plot. */
+  const gather = async (allowed: (p: Vec3) => boolean, limit = until) => {
+    const drops = () => Object.values(bot.entities).filter((e) => e.name === "item" && e.isValid && around(e.position) && e.position.y > y0 - 4 && e.position.y < y1 + 3);
+    const tried = new Set<number>();
+    for (let i = 0; i < 40 && Date.now() < limit && !halted(); i++) {
+      const drop = drops().filter((e) => !tried.has(e.id) && room(bot, e.getDroppedItem()?.name ?? ""))
+        .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
+      if (!drop) break;
+      tried.add(drop.id);
+      const at = drop.position.floored(), stands: Vec3[] = [];
+      for (const y of [0, 1, -1]) for (const x of [0, 1, -1]) for (const z of [0, 1, -1]) {
+        const feet = at.offset(x, y, z);
+        if (Math.hypot(feet.x + 0.5 - drop.position.x, feet.z + 0.5 - drop.position.z) <= 1.2 && allowed(feet) && dryStand(bot, feet)) stands.push(feet);
+      }
+      if (!stands.length) continue;
+      try { await walkHouse(skills, stands, allowed, 6000, halted); } catch { check(); }
+      for (let n = 0; n < 6 && drop.isValid; n++) await delay(100);
+    }
+    stats.dropsLeft = drops().length;
+  };
 
   // Work paths stay on the plot, so walk there first by an ordinary route.
-  if (!stand(bot.entity.position)) {
+  if (!around(bot.entity.position) || (!house.ground && !stand(bot.entity.position))) {
     const here = bot.entity.position.floored();
     const x = Math.min(x1 + APRON, Math.max(x0 - APRON, here.x)), z = Math.min(z1 + APRON, Math.max(z0 - APRON, here.z));
-    await skills.go(new pf.goals.GoalNear(x, y0, z, 1));
+    await skills.go(house.ground ? new pf.goals.GoalNearXZ(x, z, 1) : new pf.goals.GoalNear(x, y0, z, 1));
   }
 
-  if (!journal.pending)
-    for (const cell of plan.cells) {
-      const block = bot.blockAt(pos(cell.at));
-      if (!block || !weeds.test(block.name)) continue;
+  if (house.ground) {
+    stats.stage = "ground";
+    const rough = (p: Vec3) => around(p) && p.y >= y0 - 3 && p.y <= y0 + 4 && permitted(land, p.floored(), "home");
+    const { cut, fill } = house.ground;
+    const near = (a: Point, b: Point) => pos(a).distanceTo(bot.entity.position) - pos(b).distanceTo(bot.entity.position);
+    let dug = 0;
+    for (;;) {
+      const open = cut.filter((p) => !air(bot.blockAt(pos(p))?.name));
+      if (!open.length) break;
+      if (over()) return { status: "continue" as const, stage: "ground", progress };
+      const at = open.filter((p) => p[1] === Math.max(...open.map((q) => q[1]))).sort(near)[0], p = pos(at);
+      const block = bot.blockAt(p);
+      if (!block) throw Error("house volume not loaded");
+      // The plan was made from what grew there then; anything else is not ours to dig.
+      if (!natural.test(block.name) && !weeds.test(block.name)) return { status: "waiting" as const, stage: "ground", error: "plot changed at " + at + ": " + block.name, progress };
+      if (wet(p, (q) => bot.blockAt(q)?.name)) return { status: "waiting" as const, stage: "ground", error: "water beside the plot at " + at, progress };
+      const rocky = /stone|andesite|diorite|granite|terracotta/.test(block.name);
+      const dig = tool(rocky ? "_pickaxe" : "_shovel");
+      if (rocky && !dig) return { status: "waiting" as const, stage: "ground", error: "no pickaxe for the plot", item: "stone_pickaxe", progress };
+      if (!room(bot, rocky ? "cobblestone" : "dirt")) return { status: "waiting" as const, stage: "ground", error: "inventory full", full: true, progress };
+      check();
+      await reachHouseBlock(skills, p, rough, halted, (feet) => !feet.floored().equals(p.offset(0, 1, 0)), true, true);
+      if (dig) await bot.equip(dig, "hand");
+      await bot.dig(block, true);
+      await delay(100);
+      if (!air(bot.blockAt(p)?.name)) throw Error("digging unconfirmed at " + at);
+      progress++;
+      stats.moved++;
+      if (++dug % 12 === 0) await gather(rough);
+    }
+    if (dug) await gather(rough);
+    for (;;) {
+      const at = fill.filter((p) => !solid(bot, p)).sort((a, b) => a[1] - b[1] || near(a, b))[0];
+      if (!at) break;
+      if (over()) return { status: "continue" as const, stage: "ground", progress };
+      const block = bot.blockAt(pos(at));
+      if (!block) throw Error("house volume not loaded");
+      if (weeds.test(block.name)) {
+        await reachHouseBlock(skills, pos(at), rough, halted, () => true, true, true);
+        await bot.dig(block, true);
+        await delay(100);
+      }
+      const filling = skills.count("dirt") ? "dirt" : house.brief.stone ? "cobblestone" : undefined;
+      if (!filling || !skills.count(filling)) return { status: "waiting" as const, stage: "ground", error: "no filling", item: filling ?? "dirt", progress };
+      check();
+      await placeHouseCell(bot, skills, temporaryCell(layout, at, filling), filling, undefined, undefined, rough, halted);
+      progress++;
+      stats.moved++;
+    }
+    // From here on the same cells may hold the house and are never dug again.
+    delete house.ground;
+    savePlannedHouse(house);
+  }
+
+  const journal = loadBuildJournal(plan, journalFile());
+  const step = stepBlock(house);
+  const temporary = new Set(house.temporary.map(String));
+  // The platform stands where furniture will go. That is neither a conflict nor furniture.
+  const now = settleJournal(plan, journal, {
+    ...reader, count: (item) => skills.count(item),
+    read: (c) => {
+      const seen = reader.read(c);
+      return seen?.name === step && c.name !== step && temporary.has(c.at.join()) ? { name: "air", state: {} } : seen;
+    },
+  });
+  const foreign = new Set<string>();
+  for (const i of now.conflicts) {
+    const cell = plan.cells[i], block = bot.blockAt(pos(cell.at));
+    if (block && weeds.test(block.name)) {
       check();
       await reachHouseBlock(skills, pos(cell.at), stand, halted, () => true, true, true);
       await bot.dig(block, true);
       await delay(100);
-    }
+    } else for (const n of [i, plan.pairPrimary.get(i) ?? i]) foreign.add(plan.cells[n].at.join());
+  }
+  for (const i of now.redo) {
+    const half = [i, plan.pairPrimary.get(i) ?? i].map((n) => bot.blockAt(pos(plan.cells[n].at))).find((b) => b && !air(b.name));
+    if (!half) continue;
+    await reachHouseBlock(skills, half.position, stand, halted, (feet) => !feet.floored().equals(half.position.offset(0, 1, 0)), true, true);
+    const dig = tool("_axe");
+    if (dig) await bot.equip(dig, "hand");
+    await bot.dig(half, true);
+    await delay(150);
+    await gather(stand);
+  }
+  if (now.changed) {
+    stats.repaired += now.lost.length + now.redo.length;
+    console.log("HOUSE_SETTLED", JSON.stringify({ lost: now.lost.length, retry: now.retry, redo: now.redo.length, conflicts: foreign.size }));
+    saveBuildJournal(journalFile(), journal);
+  }
 
-  const step = stepBlock(house);
-  let progress = 0;
+  const furnished = !house.temporary.length && plan.cells.some((c) => late(c.name) && reader.read(c)?.name === c.name);
   for (const stage of buildStages(design, layout)) {
     const allowed = (p: Vec3) => stand(p) && stage.stand(p);
+    let taken = 0;
     // Only blocks we recorded are dug.
     for (const at of stage.down.filter((p) => house.temporary.some((q) => q.join() === p.join()))) {
-      if (Date.now() > until || halted()) return { status: "continue" as const, progress };
+      if (over()) return { status: "continue" as const, stage: stage.name, progress };
+      stats.stage = stage.name;
       const block = bot.blockAt(pos(at));
       if (!block) throw Error("house volume not loaded");
       if (block.name === step) {
         check();
-        const tool = bot.inventory.items().find((i) => i.name.endsWith(house.brief.stone ? "_pickaxe" : "_axe"));
-        if (!tool && house.brief.stone) return { status: "waiting" as const, error: "no pickaxe for the steps", item: "stone_pickaxe", progress };
+        const dig = tool(house.brief.stone ? "_pickaxe" : "_axe");
+        if (!dig && house.brief.stone) return { status: "waiting" as const, stage: stage.name, error: "no pickaxe for the steps", item: "stone_pickaxe", progress };
+        if (!room(bot, step)) return { status: "waiting" as const, stage: stage.name, error: "inventory full", full: true, progress };
         await reachHouseBlock(skills, pos(at), (p) => stand(p) && !p.floored().equals(pos(at).offset(0, 1, 0)), halted, stage.dig ?? stage.stand, true, true);
-        if (tool) await bot.equip(tool, "hand");
+        if (dig) await bot.equip(dig, "hand");
         await bot.dig(block, true);
         await delay(150);
         if (!air(bot.blockAt(pos(at))?.name)) throw Error("step removal unconfirmed");
         progress++;
+        taken++;
       }
       house.temporary = house.temporary.filter((p) => p.join() !== at.join());
       savePlannedHouse(house);
     }
+    if (taken) await gather(allowed);
     const open = () => plan.cells.some((c) => stage.includes(c) && air(reader.read(c)?.name));
     if (!open() && !journal.pending) continue;
+    stats.stage = stage.name;
     // After a restart the builder may still be on the roof: come down first.
     if (!allowed(bot.entity.position)) await walkHouse(skills, [pos(forecourt(design, layout))], stand, 30000, halted);
-    if (!journal.pending)
-      for (const at of stage.up) {
-        if (Date.now() > until || halted()) return { status: "continue" as const, progress };
-        if (bot.blockAt(pos(at))?.name === step) continue;
-        if (!skills.count(step)) return { status: "waiting" as const, error: "house stock missing", item: step, progress };
-        check();
-        if (!house.temporary.some((p) => p.join() === at.join())) {
-          house.temporary.push(at);
-          savePlannedHouse(house);
-        }
-        await placeHouseCell(bot, skills, temporaryCell(layout, at, step), step, undefined, undefined, allowed, halted);
-        progress++;
-      }
     let missing: string | undefined, failure: string | undefined;
-    const result = await runHouseBuildSlice({
+    const work = () => runHouseBuildSlice({
       bot, skills, layout, plan, journalFile: journalFile(), journal, zones: land, halted, allowedStand: allowed,
       available: (item) => {
         if (skills.count(item) > 0) return true;
         missing ??= item;
         return false;
       },
-      deferred: (cell) => !stage.includes(cell),
+      deferred: (cell) => !stage.includes(cell) || foreign.has(cell.at.join()),
       priority: (cell) => {
         if (!eligibleFace(cell, reader.readAt)) return Infinity;
         const p = pos(cell.at), here = bot.entity.position;
-        return (p.y - y0) * 4 + Math.hypot(p.x + 0.5 - here.x, p.z + 0.5 - here.z);
+        return (p.y - y0) * (house.order === "layers" ? 1000 : 4) + Math.hypot(p.x + 0.5 - here.x, p.z + 0.5 - here.z);
       },
       skipFailed: (cell, error) => {
         failure = cell.local.join() + " " + cell.name + ": " + String(error).slice(0, 160);
         return /no legal placement|Server refused|rollback/.test(String(error));
       },
-      onSkipped: (cell, error) => console.log("DESIGN_SKIP", cell.local.join(), cell.name, String(error).slice(0, 160)),
+      onSkipped: (cell, error) => {
+        stats.replanned++;
+        console.log("DESIGN_SKIP", cell.local.join(), cell.name, String(error).slice(0, 160));
+      },
     }, Math.max(1, (until - Date.now()) / 1000));
-    progress += result.progress;
+    let result: Awaited<ReturnType<typeof work>> | undefined;
+    // A block lost from a furnished house can often be put back from the floor.
+    if (furnished && stage.up.length) {
+      result = await work();
+      progress += result.progress;
+      stats.placed += result.progress;
+    }
+    if (open() || journal.pending) {
+      if (!journal.pending)
+        for (const at of stage.up) {
+          if (over()) return { status: "continue" as const, stage: stage.name, progress };
+          // Furniture or a stranger's block may already be there.
+          if (!air(bot.blockAt(pos(at))?.name)) continue;
+          if (!skills.count(step)) return { status: "waiting" as const, stage: stage.name, error: "house stock missing", item: step, progress };
+          check();
+          if (!house.temporary.some((p) => p.join() === at.join())) {
+            house.temporary.push(at);
+            stats.temporaryPeak = Math.max(stats.temporaryPeak, house.temporary.length);
+            savePlannedHouse(house);
+          }
+          await placeHouseCell(bot, skills, temporaryCell(layout, at, step), step, undefined, undefined, allowed, halted);
+          progress++;
+          stats.temporaryPlaced++;
+        }
+      missing = failure = undefined;
+      result = await work();
+      progress += result.progress;
+      stats.placed += result.progress;
+    }
     if (open() || journal.pending)
-      return { status: result.status, stage: stage.name, error: result.error, item: missing, failure, progress };
+      return { status: result!.status, stage: stage.name, error: result!.error, item: missing, failure, progress };
   }
+  // The last pieces are worth a few seconds more.
+  await gather(stand, Math.max(until, Date.now() + 20000));
   const verification = verifyHouse(layout, reader, plan);
   if (verification.complete) {
     house.status = "done";
-    savePlannedHouse(house);
+    stats.finished = Date.now();
+    delete stats.stage;
   }
-  return { status: verification.complete ? "complete" as const : "waiting" as const, error: verification.firstIssue, progress, verification };
+  return { status: verification.complete ? "complete" as const : "waiting" as const, error: verification.firstIssue, conflicts: [...foreign], progress, verification };
 }

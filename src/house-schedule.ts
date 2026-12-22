@@ -130,10 +130,25 @@ export function buildStages(design: Design, layout: HouseLayout): Stage[] {
 const soft = /^(wall_torch|torch|ladder)$/;
 const poorFloor = /_fence$|_pane$|_door$/;
 
+export type StageRecord = {
+  name: string;
+  blocks: number;
+  items: Record<string, number>;
+  /** Temporary blocks put up and taken away before the stage. */
+  up: number;
+  down: number;
+  /** Where the builder can work from, relative to the origin. */
+  stands: Point[];
+};
+export type BuildOrder = "sections" | "layers";
+
+export const scheduleProblems = (design: Design, layout: HouseLayout) => dryRun(design, layout).problems;
+
 /** Dry run of the whole job: every block needs a reachable place to stand,
  * a face to click and the right viewing direction at the time it is due.
- * Returns the blocks that could not be laid. */
-export function scheduleProblems(design: Design, layout: HouseLayout): string[] {
+ * Reports the blocks that could not be laid and what each stage takes.
+ * `plain` tries the same house without stages and temporary blocks. */
+export function dryRun(design: Design, layout: HouseLayout, { order = "sections" as BuildOrder, plain = false } = {}) {
   const plan = buildPlan(layout), ground = layout.origin[1];
   const world = new Map<string, string>();
   const read = (x: number, y: number, z: number) => y < ground ? "stone" : world.get([x, y, z].join()) ?? "air";
@@ -167,41 +182,52 @@ export function scheduleProblems(design: Design, layout: HouseLayout): string[] 
   };
   const placeable = (cell: CompiledCell, also: Point[], stands: Point[]) => {
     const target = pos(cell.at);
-    return placementCandidates(cell).some((pose) => {
+    for (const pose of placementCandidates(cell)) {
       const anchor = target.minus(pose.dir);
-      if (!isSupportName(read(anchor.x, anchor.y, anchor.z))) return false;
+      if (!isSupportName(read(anchor.x, anchor.y, anchor.z))) continue;
       const point = anchor.plus(clickDelta(pose));
-      return stands.some((s) =>
+      const from = stands.find((s) =>
         ![cell.at, ...also].some((p) => p[0] === s[0] && p[2] === s[2] && p[1] >= s[1] - 1 && p[1] <= s[1] + 1) &&
         Math.abs(s[0] - target.x) <= 3 && Math.abs(s[2] - target.z) <= 3 &&
         eyes(s).every((eye) => {
           const delta = point.minus(eye);
           return delta.norm() <= 4.3 && delta.norm() >= 0.45 && acceptsLook(pose, delta);
         }));
-    });
+      if (from) return from;
+    }
   };
-  const problems: string[] = [];
-  const lay = (stage: string, todo: CompiledCell[], pairs = false) => {
+  const problems: string[] = [], records: StageRecord[] = [];
+  const lay = (stage: string, todo: CompiledCell[], record?: StageRecord) => {
     let left = todo;
     while (left.length) {
       const stands = reachable();
       const before = left.length;
       left = left.filter((cell) => {
-        const pair = pairs ? plan.pairPrimary.get(plan.cells.indexOf(cell)) : undefined;
+        const pair = record ? plan.pairPrimary.get(plan.cells.indexOf(cell)) : undefined;
         const other = pair === undefined ? undefined : plan.cells[pair];
-        if (!placeable(cell, other ? [other.at] : [], stands)) return true;
+        const from = placeable(cell, other ? [other.at] : [], stands);
+        if (!from) return true;
+        if (record) {
+          const { item } = plan.meta[plan.cells.indexOf(cell)], at = xyz(pos(from).minus(pos(layout.origin)));
+          record.items[item] = (record.items[item] ?? 0) + 1;
+          if (!record.stands.some((p) => p.join() === at.join())) record.stands.push(at);
+        }
         world.set(cell.at.join(), cell.name);
         if (other) world.set(other.at.join(), other.name);
         return false;
       });
       if (left.length === before) break;
     }
+    return left;
+  };
+  const report = (stage: string, left: CompiledCell[]) => {
     for (const cell of left) {
       problems.push(stage + ": no place to stand for " + cell.name + " " + cell.local);
       world.set(cell.at.join(), cell.name);
     }
   };
-  for (const stage of buildStages(design, layout)) {
+  const whole: Stage = { name: "lower", up: [], down: [], includes: () => true, stand: () => true };
+  for (const stage of plain ? [whole] : buildStages(design, layout)) {
     allowed = () => true;
     for (const at of stage.down) {
       const p = pos(at).offset(0.5, 0.5, 0.5);
@@ -213,8 +239,15 @@ export function scheduleProblems(design: Design, layout: HouseLayout): string[] 
     allowed = stage.stand;
     for (const at of stage.up)
       if (world.has(at.join())) problems.push(stage.name + ": step overlaps the house " + at);
-    lay(stage.name + " steps", stage.up.map((at) => temporaryCell(layout, at)));
-    lay(stage.name, plan.cells.filter((c, i) => stage.includes(c) && !world.has(c.at.join()) && !plan.meta[i].secondary), true);
+    report(stage.name + " steps", lay(stage.name, stage.up.map((at) => temporaryCell(layout, at))));
+    const due = plan.cells.filter((c, i) => stage.includes(c) && !world.has(c.at.join()) && !plan.meta[i].secondary);
+    const record: StageRecord = { name: stage.name, blocks: due.length, items: {}, up: stage.up.length, down: stage.down.length, stands: [] };
+    // Layer by layer, only what needs a later block to hold on to waits.
+    const levels = order === "layers" ? [...new Set(due.map((c) => c.at[1]))].sort((a, b) => a - b) : [Infinity];
+    let left: CompiledCell[] = [];
+    for (const y of levels) left = lay(stage.name, [...left, ...due.filter((c) => y === Infinity || c.at[1] === y)], record);
+    report(stage.name, left);
+    records.push(record);
   }
-  return problems;
+  return { problems, stages: records };
 }

@@ -6,8 +6,10 @@ import { Vec3 } from "vec3";
 import { checkBrief, designHouse, houseWoods, sizes, styles, type Brief } from "../src/house-design.ts";
 import { designProblems, rawMaterials, reviewDesign, totalScore } from "../src/house-review.ts";
 import { png, renderHouse } from "../src/house-preview.ts";
-import { choosePlot, designLayout, plotProblem } from "../src/house-plot.ts";
-import { buildingSteps, buildStages, late, scheduleProblems } from "../src/house-schedule.ts";
+import { groundSurvey } from "../src/house-ground.ts";
+import { choosePlot, designLayout } from "../src/house-plot.ts";
+import { buildPlan, settleJournal } from "../src/house-build.ts";
+import { buildingSteps, buildStages, dryRun, late, scheduleProblems } from "../src/house-schedule.ts";
 import { designOptions, parseDesignChoice, supplyFrom } from "../src/house-brief.ts";
 import type { Box } from "../src/world.ts";
 
@@ -92,8 +94,10 @@ test("the preview is a readable picture", () => {
 
 const flat = (p: Vec3) => (p.y < 0 ? "grass_block" : "air");
 const area: Box = [-30, -1, -30, 30, 20, 30];
+const level = { cut: [], fill: [] };
 const travel: Box = [-60, -10, -60, 60, 30, 60];
 const land = { protected: [] as Box[], forest: [], quarry: [], estate: [area] };
+const deep = { ...land, estate: [[area[0], -6, area[2], area[3], area[4], area[5]] as Box] };
 
 test("the plot avoids the home and protected land and faces the home", () => {
   const design = designHouse(brief());
@@ -101,7 +105,7 @@ test("the plot avoids the home and protected land and faces the home", () => {
   const guarded = { ...land, protected: [[-30, -2, 0, 30, 20, 30] as Box] };
   const { origin, rotation } = choosePlot(design, base, flat, guarded, travel, [home]);
   const layout = designLayout(design, origin, rotation);
-  assert.equal(plotProblem(layout.bounds, flat, guarded, travel, [home]), undefined);
+  assert.deepEqual(groundSurvey(flat, guarded, travel, [home])(layout.bounds), level);
   assert.ok(layout.bounds[5] < 0);
   const [x0, , z0, x1, , z1] = layout.bounds, door = layout.mainDoorLower[0];
   const far = Math.hypot((x0 + x1) / 2, (z0 + z1) / 2);
@@ -112,11 +116,11 @@ test("the plot avoids the home and protected land and faces the home", () => {
 test("a tree, a slope or unloaded ground rules a plot out", () => {
   const { bounds } = designLayout(designHouse(brief()), [0, 0, 0], 0);
   const with_ = (at: string, name?: string) => (p: Vec3) => [p.x, p.y, p.z].join() === at ? name : flat(p);
-  assert.equal(plotProblem(bounds, flat, land, travel, []), undefined);
-  assert.equal(plotProblem(bounds, with_("3,0,3", "oak_log"), land, travel, []), "obstructed");
-  assert.equal(plotProblem(bounds, with_("3,0,3", "short_grass"), land, travel, []), undefined);
-  assert.equal(plotProblem(bounds, with_("3,-1,3", "water"), land, travel, []), "uneven ground");
-  assert.equal(plotProblem(bounds, with_("3,-1,3", undefined), land, travel, []), "unloaded");
+  assert.deepEqual(groundSurvey(flat, land, travel, [])(bounds), level);
+  assert.equal(groundSurvey(with_("3,0,3", "oak_log"), land, travel, [])(bounds), "obstructed");
+  assert.deepEqual(groundSurvey(with_("3,0,3", "short_grass"), land, travel, [])(bounds), level);
+  assert.equal(groundSurvey(with_("3,-1,3", "water"), land, travel, [])(bounds), "uneven ground");
+  assert.equal(groundSurvey(with_("3,-1,3", undefined), land, travel, [])(bounds), "unloaded");
 });
 
 test("building steps never overlap the house", () => {
@@ -171,4 +175,68 @@ test("temporary blocks are all taken away again", () => {
     assert.deepEqual([...up].sort(), stages.flatMap((s) => s.down).map(String).sort());
     assert.ok(up.length > 20 && up.every((p) => !planned.has(p)));
   }
+});
+
+test("natural ground is levelled within limits and nothing else is dug", () => {
+  const { bounds } = designLayout(designHouse(brief()), [0, 0, 0], 0);
+  const world = (changes: Record<string, string>) => (p: Vec3) => changes[[p.x, p.y, p.z].join()] ?? flat(p);
+  const survey = (changes: Record<string, string>) => groundSurvey(world(changes), deep, travel, [])(bounds);
+  assert.deepEqual(survey({ "3,0,3": "grass_block", "3,1,3": "dirt", "3,2,3": "short_grass" }), { cut: [[3, 1, 3], [3, 0, 3]], fill: [] });
+  assert.deepEqual(survey({ "3,-1,3": "air", "3,-2,3": "short_grass", "3,-3,3": "dirt" }), { cut: [], fill: [[3, -2, 3], [3, -1, 3]] });
+  assert.equal(survey({ "3,-1,3": "air", "3,-2,3": "air", "3,-3,3": "air" }), "uneven ground");
+  assert.equal(survey({ "3,0,3": "dirt", "3,1,3": "dirt", "3,2,3": "dirt" }), "obstructed");
+  assert.equal(survey({ "3,0,3": "dirt", "3,0,4": "water" }), "water");
+  assert.equal(survey({ "3,-1,3": "air", "3,-2,3": "dirt", "4,-1,3": "dirt", "2,-1,3": "water" }), "uneven ground");
+  for (const made of ["oak_planks", "chest", "cobblestone", "iron_ore"]) assert.equal(survey({ "3,0,3": made }), "obstructed");
+  // The outermost apron column is dug while sand stands right behind it.
+  assert.equal(survey({ "-2,0,3": "dirt", "-3,0,3": "sand" }), "loose ground");
+});
+
+test("the plot search prefers level ground and needs earth for holes", () => {
+  const design = designHouse(brief({ stone: false }));
+  const pits = (p: Vec3) => p.y === -1 ? (p.x + p.z) % 3 ? "grass_block" : "air" : p.y === -2 ? "dirt" : flat(p);
+  assert.throws(() => choosePlot(design, new Vec3(0, 0, 0), pits, deep, travel, []), /too little earth/);
+  const plot = choosePlot(design, new Vec3(0, 0, 0), pits, deep, travel, [], 200);
+  assert.ok(plot.ground.fill.length > 20 && !plot.ground.cut.length);
+  assert.deepEqual(choosePlot(design, new Vec3(0, 0, 0), flat, land, travel, []).ground, level);
+});
+
+test("the schedule lists materials and stands, also layer by layer", () => {
+  const design = designHouse(brief()), layout = designLayout(design, [0, 0, 0], 0);
+  const plan = buildPlan(layout), due = plan.meta.filter((m) => !m.secondary).length;
+  for (const order of ["sections", "layers"] as const) {
+    const { problems, stages } = dryRun(design, layout, { order });
+    assert.deepEqual(problems, []);
+    assert.equal(stages.reduce((n, s) => n + s.blocks, 0), due);
+    assert.equal(stages.reduce((n, s) => n + Object.values(s.items).reduce((a, b) => a + b, 0), 0), due);
+    assert.ok(stages.every((s) => !s.blocks || s.stands.length));
+  }
+  assert.ok(dryRun(design, layout, { plain: true }).problems.length > 10);
+});
+
+test("a broken-off build is settled against the world", () => {
+  const design = designHouse(brief()), layout = designLayout(design, [0, 0, 0], 0), plan = buildPlan(layout);
+  const world = new Map(plan.cells.map((c) => [c.at.join(), { name: c.name, state: { ...c.state } as Record<string, string> }]));
+  const settle = (verified: number[], pending?: object, count = 5) => {
+    const journal = { hash: plan.hash, verified: [...verified], ...(pending ? { pending } : {}) } as Parameters<typeof settleJournal>[1];
+    return { journal, ...settleJournal(plan, journal, { allowed: () => true, count: () => count, read: (c) => world.get(c.at.join()) ?? { name: "air", state: {} } }) };
+  };
+  const all = plan.cells.map((_, i) => i);
+  assert.equal(settle(all).changed, false);
+  const wall = plan.cells.findIndex((c, i) => !plan.meta[i].finish && !plan.pairPrimary.has(i) && !plan.meta[i].secondary && c.phase !== "roof");
+  const [door, top] = [...plan.pairPrimary].find(([i]) => plan.cells[i].name.endsWith("_door"))!;
+  const at = (i: number) => plan.cells[i].at.join();
+  world.delete(at(wall));
+  let r = settle(all);
+  assert.deepEqual([r.lost, r.redo, r.conflicts, r.journal.verified.includes(wall)], [[wall], [], [], false]);
+  // Placed or not, an unanswered packet leaves an empty cell to lay again.
+  r = settle(all.filter((i) => i !== wall), { index: wall, step: "place", item: plan.meta[wall].item, before: 9 });
+  assert.equal(r.journal.pending, undefined);
+  world.set(at(wall), { name: "gold_block", state: {} });
+  r = settle(all);
+  assert.deepEqual([r.redo, r.conflicts, r.journal.verified.includes(wall)], [[], [wall], false]);
+  world.set(at(wall), { name: plan.cells[wall].name, state: { ...plan.cells[wall].state } });
+  world.delete(at(top));
+  r = settle(all);
+  assert.deepEqual([r.redo, r.conflicts, r.journal.verified.includes(door)], [[door], [], false]);
 });

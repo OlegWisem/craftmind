@@ -727,6 +727,34 @@ export function recoverEmptyCells(plan:BuildPlan,journal:BuildJournal,
   return {lost,retry};
 }
 
+/** Compare the journal with the world after a break. A block that is gone is
+ * simply due again. `redo` are our own halves or misplaced blocks to take out
+ * first; `conflicts` hold somebody else's block and are left alone. */
+export function settleJournal(plan: BuildPlan, journal: BuildJournal, io: Pick<HouseBuildIO, "read" | "allowed" | "count">) {
+  const before = journal.verified.length, pending = journal.pending;
+  const own = new Set(journal.verified);
+  const { lost, retry } = recoverEmptyCells(plan, journal, io);
+  const redo: number[] = [], conflicts: number[] = [];
+  plan.cells.forEach((cell, i) => {
+    if (plan.meta[i].secondary) return;
+    const other = plan.pairPrimary.get(i), pair = other === undefined ? [i] : [i, other];
+    const seen = pair.map((n) => io.read(plan.cells[n]));
+    if (seen.some((s) => !s)) throw Error("house volume not loaded");
+    if (seen.every((s) => air(s!.name))) return;
+    if (pair.every((n, k) => seen[k]!.name === plan.cells[n].name && matchesBuildState(plan.cells[n], seen[k]!.name, seen[k]!.state))) return;
+    // Only names we would have put there ourselves can be ours.
+    const ours = pair.every((n, k) => air(seen[k]!.name) || seen[k]!.name === plan.cells[n].name);
+    const placed = pending?.index === i && pending.step === "place" && io.count(pending.item) === pending.before - 1;
+    if (pending?.index === i && pending.step !== "place") return;
+    if (ours && placed && plan.meta[i].finish) return;
+    if (ours && (placed || pair.length > 1 && pair.some((n) => own.has(n)))) redo.push(i);
+    else conflicts.push(i);
+    if (pending?.index === i) delete journal.pending;
+    journal.verified = journal.verified.filter((n) => !pair.includes(n));
+  });
+  return { lost, retry, redo, conflicts, changed: retry || journal.verified.length !== before || journal.pending !== pending };
+}
+
 /** A confirmed, self-placed block was removed but its drop was lost. */
 export class HouseDropLost extends Error {}
 

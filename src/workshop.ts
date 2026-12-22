@@ -52,7 +52,8 @@ import { deckOpenings, removableSupport, scaffoldBook, temporaryCell } from "./h
 import { inspectKiln,readKiln,saveKiln,type Kiln } from "./house-furnace.ts";
 import { productionPlan,productionStock,sameRecipe,type Operation,type Batch } from "./house-production.ts";
 import { describeOptions, designOptions, supplyFrom } from "./house-brief.ts";
-import { buildPlannedHouse, choosePlot, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
+import { dryRun } from "./house-schedule.ts";
+import { buildPlannedHouse, choosePlot, designLayout, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
 import { png, renderHouse, sheet } from "./house-preview.ts";
 import { houseRecipes, nextBatch, productionBill } from "./house-production.ts";
 import type { Box } from "./world.ts";
@@ -7683,15 +7684,20 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const { design, raw } = options[picked?.number ?? 0];
     const avoid: Box[] = [[base.x - 6, base.y - 12, base.z - 6, base.x + 10, base.y + 12, base.z + 14]];
     for (const at of [...(state.farm ?? []), ...(state.storage ?? [])]) avoid.push([...at, ...at] as Box);
-    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid);
+    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid, stock.dirt ?? 0);
     const views = (["iso", "iso-back", "north", "east", "south", "west"] as const).map((v) => renderHouse(design.blueprint, v, 16));
     const plans = Array.from({ length: design.blueprint.bounds.size[1] }, (_, y) => renderHouse(design.blueprint, "plan", 8, y + 1));
     writeFileSync(runtimePath("house-design.png"), png(sheet(views, 2)), { mode: 0o600 });
     writeFileSync(runtimePath("house-design-layers.png"), png(sheet(plans, 4)), { mode: 0o600 });
+    const order = home.houseWish?.order ?? "sections";
+    const schedule = dryRun(design, designLayout(design, plot.origin, plot.rotation), { order });
+    writeFileSync(runtimePath("house-schedule.json"), JSON.stringify({ order, ground: plot.ground, ...schedule }) + "\n", { mode: 0o600 });
+    const earth = plot.ground.cut.length + plot.ground.fill.length;
     savePlannedHouse({
       version: 1, id: "house-" + Date.now(), brief: design.brief, origin: plot.origin,
-      rotation: plot.rotation, status: "building", temporary: [],
+      rotation: plot.rotation, status: "building", temporary: [], order, ...(earth ? { ground: plot.ground } : {}),
     });
+    console.log("HOUSE_SCHEDULE", JSON.stringify({ order, earth, stages: schedule.stages.map(({ stands, items, ...stage }) => ({ ...stage, stands: stands.length })) }));
     console.log("HOUSE_DESIGN", JSON.stringify({ brief: design.brief, roles: design.roles, raw, options: options.length, reason: picked?.reason ?? "best review", rejected: plot.rejected }));
   }
 
@@ -7700,7 +7706,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const house = plannedHouse();
     if (!house || house.status !== "building") return;
     const halted = () => home.halted || !home.ready() || dusk(b.time.timeOfDay);
-    if (b.entity.position.distanceTo(pos(house.origin)) > 48 || b.entity.position.y < base.y - 2)
+    if (b.entity.position.distanceTo(pos(house.origin)) > 48 || b.entity.position.y < Math.min(base.y, house.origin[1]) - 2)
       await home.returnHome(state);
     const { now: items } = plannedNeeds(house, b, zones);
     const carried = Object.entries(items).reduce((n, [item, k]) => n + Math.min(k, s.count(item)), 0);
@@ -7712,6 +7718,12 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       const result = await safeTask(() => buildPlannedHouse(house, { bot: b, skills: s, land: zones, halted }, 60));
       console.log("HOUSE_BUILD", JSON.stringify(result).slice(0, 400));
       if (result.status === "complete") return "complete";
+      if ("full" in result && result.full) {
+        const free = b.inventory.emptySlotCount();
+        await storeGoods(false);
+        if (b.inventory.emptySlotCount() <= free) throw Error("no room for house materials");
+        return "stored goods";
+      }
       // Stock up again only when the builder ran out of something.
       houseLoading = !!result.item;
       if (result.progress) return "placed " + result.progress;

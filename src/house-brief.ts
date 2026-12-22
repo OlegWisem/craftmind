@@ -1,3 +1,4 @@
+import type { BuildOrder } from "./house-schedule.ts";
 import { designHouse, houseWoods, sizes, styles, type Brief, type Design } from "./house-design.ts";
 import { designProblems, rawMaterials, reviewDesign, totalScore } from "./house-review.ts";
 
@@ -9,7 +10,7 @@ export type Supply = {
   /** White wool, or string to make it from. */
   bedding: boolean;
 };
-export type Wish = Partial<Pick<Brief, "style" | "width" | "depth" | "wood" | "accent">>;
+export type Wish = Partial<Pick<Brief, "style" | "width" | "depth" | "wood" | "accent">> & { order?: BuildOrder };
 export type Option = { design: Design; score: number; blocks: number; raw: Record<string, number> };
 
 type Seen = { resources?: Record<string, { count?: number; reachable?: boolean | string }>; palette?: { wood?: string } };
@@ -75,7 +76,8 @@ export function parseDesignChoice(message: string, count: number): { number: num
 export function checkWish(wish: Wish): Wish {
   if (!wish || typeof wish !== "object" || Array.isArray(wish)) throw Error("house must be an object");
   for (const key of Object.keys(wish))
-    if (!["style", "width", "depth", "wood", "accent"].includes(key)) throw Error("unknown house setting " + key);
+    if (!["style", "width", "depth", "wood", "accent", "order"].includes(key)) throw Error("unknown house setting " + key);
+  if (wish.order !== undefined && !["sections", "layers"].includes(wish.order)) throw Error("unknown building order");
   const offered = Object.entries(sizes).filter(([style]) => !wish.style || wish.style === style).map(([, size]) => size);
   if (!offered.length) throw Error("unknown house style");
   if (!offered.some((size) => (wish.width === undefined || size.width.includes(wish.width)) &&
