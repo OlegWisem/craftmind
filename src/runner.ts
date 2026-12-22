@@ -1,3 +1,4 @@
+import { plannedHouse } from "./house-plot.ts";
 import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -302,7 +303,8 @@ export async function runProfile(profile: Profile) {
             protected: [],
             forest: [zone.mine],
             quarry: [zone.mine],
-            estate: [],
+            // The permanent house may use the owner's authorized building area.
+            estate: [zone.build],
           });
     writeFileSync(
       landFile,
@@ -323,6 +325,7 @@ export async function runProfile(profile: Profile) {
     home.goal = mission.goal;
     home.priorities = profile.priorities;
     home.preferredWood = profile.preferredWood;
+    home.houseWish = profile.house;
     home.progression = profile.progression ?? "basic";
     home.nightPolicy = new NightPolicy(runtimePath("night-skip.json"));
     death = db.get<typeof death>("death", death);
@@ -515,7 +518,7 @@ export async function runProfile(profile: Profile) {
               home: existsSync(runtimePath("home.json")) ? home.load() : null,
               project: existsSync(projectFile)
                 ? JSON.parse(readFileSync(projectFile, "utf8"))
-                : null,
+                : (plannedHouse() ?? null),
             },
             profile.ai.model,
             profile.mode === "homestead",

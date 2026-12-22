@@ -39,7 +39,7 @@ export function placementCandidates({ name, state }: CompiledCell): PosePlan[] {
   const f = FACINGS[state.facing];
   const half = state.half === "top" || state.type === "top" ? "top" : "bottom";
   const vertical = half === "top" ? down : up;
-  if (f && (state.face === "wall" || /_(wall_sign|wall_banner)$/.test(name)))
+  if (f && (state.face === "wall" || /_(wall_sign|wall_banner)$|^(wall_torch|ladder)$/.test(name)))
     return [{ dir: f, look: f.scaled(-1) }];
   if (/lantern$/.test(name))
     return state.hanging === "true"

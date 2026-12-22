@@ -19,6 +19,7 @@ import {
   type SurveyInput,
 } from "./survey.ts";
 import { pathProver } from "./site-routes.ts";
+import type { Wish } from "./house-brief.ts";
 import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-store.ts";
 import type { Decision } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
@@ -121,6 +122,7 @@ export class HomesteadBot {
   life = new Life();
   greet?: () => Promise<void>;
   preferredWood?: string;
+  houseWish?: Wish;
   ai?: Advisor;
   nightPolicy?: NightPolicy;
 

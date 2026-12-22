@@ -65,7 +65,12 @@ if [[ "${1:-}" == "--team" ]]; then
  timeout 150 node test/team-lab.ts "$d"
  exit
 fi
-for scenario in --provisions --route --field-smelt --iron --diamond --field --cave --survey --order --lighting --flee --life --heal-hunt --night-home --site-survey --night-stock --survival-iron --diamond-priority --house-runtime --house-probe; do
+# Building a whole house takes minutes, so these run only when asked for.
+if [[ "${only[0]:-}" == --design-* ]]; then
+ timeout "${LAB_TIMEOUT:-1500}" node test/workshop-lab.ts "$d" "${only[0]}"
+ exit
+fi
+for scenario in --provisions --route --field-smelt --iron --diamond --field --cave --survey --order --lighting --flee --life --heal-hunt --night-home --site-survey --plan-house --night-stock --survival-iron --diamond-priority --house-runtime --house-probe; do
   if [[ ${#only[@]} -gt 0 ]]; then
     keep=0
     for wanted in "${only[@]}"; do
@@ -73,5 +78,5 @@ for scenario in --provisions --route --field-smelt --iron --diamond --field --ca
     done
     [[ $keep -eq 0 ]] && continue
   fi
- timeout 165 node test/workshop-lab.ts "$d" "$scenario"
+ timeout "${LAB_TIMEOUT:-165}" node test/workshop-lab.ts "$d" "$scenario"
 done

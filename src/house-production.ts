@@ -15,12 +15,12 @@ type Recipes=Record<string,Operation>;
 
 /** Only workbench recipes, never the cheaper stonecutter yields. The live
  * recipe must have this exact input multiset and output before clicking. */
-export function houseRecipes(wood:string):Recipes {
+export function houseRecipes(wood:string,accent=wood):Recipes {
   const recipes:Recipes={};
   function make(item:string,output:number,ingredients:Stock,kind:Operation["kind"]="craft"){
     recipes[item]={kind,item,output,ingredients};
   }
-  for(const species of new Set([wood,"birch","jungle"])) {
+  for(const species of new Set([wood,accent,"birch","jungle"])) {
     const log=species+"_log",planks=species+"_planks";
     const boards=(n:number)=>({[planks]:n});
     make(planks,4,{[log]:1});
@@ -39,6 +39,9 @@ export function houseRecipes(wood:string):Recipes {
   }
   const planks=wood+"_planks",slab=wood+"_slab";
   make("stick",4,{[planks]:2});
+  make("ladder",3,{stick:7});
+  make("chest",1,{[planks]:8});
+  make("furnace",1,{cobblestone:8});
   make("crafting_table",1,{[planks]:4});
   make("composter",1,{[slab]:7});
   make("barrel",1,{[planks]:6,[slab]:2});

@@ -23,6 +23,8 @@ export type Blueprint = {
 };
 export type HouseProject = {
   id: string;
+  /** Block names come from the design generator and are used as they are. */
+  generated?: boolean;
   title?: string;
   priority?: string;
   sections?: { wall: Point[]; beam: Point[] };
@@ -218,6 +220,12 @@ export function rotateState(state: BlockState, rotation: number): BlockState {
 }
 
 export function paletteSelection(project: HouseProject) {
+  if (project.generated)
+    return {
+      wood: project.palette.wood.preferred,
+      wall: project.palette.wall,
+      roof: project.palette.roof.preferred,
+    };
   const wood = project.palette.wood;
   const selectedWood = wood.selected ?? wood.preferred;
   const darkAllowed = wood.analogApproved === true
@@ -242,6 +250,7 @@ export function mapBlock(
   name: string,
   project: HouseProject,
 ): { name: string; state: BlockState } {
+  if (project.generated) return { name, state: {} };
   const palette = paletteSelection(project);
   const replacements = project.palette.blockReplacements ?? {};
   let next = name;
@@ -400,7 +409,7 @@ export function billItems(cells: CompiledCell[]): Record<string, number> {
 // supported by the layer below, then walls, attachments and decoration.
 export function buildOrder(cells: CompiledCell[]): CompiledCell[] {
   const decor =
-    /^(torch|wall_torch|lever|button|.*_button|.*_sign|.*_banner|sweet_berry_bush|rose_bush|potted_.*|.*_pressure_plate|.*_carpet|daylight_detector|.*_bed|.*_door|.*_trapdoor|lever|chain|iron_chain|lantern|.*_lantern|.*_fence_gate|.*_fence|.*_wall|.*_pane|.*_stairs|.*_slab|.*_shelf|.*_gate|.*_pot|.*_bush|.*_sapling)$/;
+    /^(torch|wall_torch|ladder|lever|button|.*_button|.*_sign|.*_banner|sweet_berry_bush|rose_bush|potted_.*|.*_pressure_plate|.*_carpet|daylight_detector|.*_bed|.*_door|.*_trapdoor|lever|chain|iron_chain|lantern|.*_lantern|.*_fence_gate|.*_fence|.*_wall|.*_pane|.*_stairs|.*_slab|.*_shelf|.*_gate|.*_pot|.*_bush|.*_sapling)$/;
   const rank = (cell: CompiledCell) => {
     const n = cell.name;
     if (/^(air)$/.test(n)) return 9;
@@ -412,6 +421,8 @@ export function buildOrder(cells: CompiledCell[]): CompiledCell[] {
       n.startsWith("potted_") ||
       n === "lever" ||
       n === "torch" ||
+      n === "wall_torch" ||
+      n === "ladder" ||
       n === "lantern"
     )
       return 6;

@@ -127,6 +127,7 @@ export function placementMeta(cell: CompiledCell): Omit<CellMeta, "secondary" | 
   if (name.endsWith("_wall_banner"))
     return { item: name.replace("_wall_banner", "_banner") };
   if (name === "sweet_berry_bush") return { item: "sweet_berries" };
+  if (name === "wall_torch") return { item: "torch" };
   if (RAW_STRIPPED.test(name))
     return { item: name.replace(/^stripped_/, ""), finish: "strip" };
   if (name === "lever" && state.powered === "true")
@@ -333,7 +334,7 @@ export function cellHasSupport(
     east: [-1, 0, 0],
   };
   const wallSupported =
-    /_(wall_sign|wall_banner)$/.test(cell.name) ||
+    /_(wall_sign|wall_banner)$|^(wall_torch|ladder)$/.test(cell.name) ||
     ((/_button$/.test(cell.name) || cell.name === "lever" || cell.name === "grindstone") &&
       face === "wall");
   if (wallSupported && facing && opposite[facing]) {

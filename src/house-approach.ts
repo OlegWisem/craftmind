@@ -130,6 +130,9 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
     // Corner cells of the 9x9x9 box can be 6+ blocks away; relaxed mode has
     // no sight() call to enforce the 4.35 reach limit, so check it here.
     if (reach < 0.35 || reach > 4.35) continue;
+    // On stairs and slabs the eye is really half a block lower.
+    if (/_(slab|stairs)$/.test(b.blockAt(feet.offset(0,-1,0),false)?.name ?? "") &&
+        eye.offset(0,-0.5,0).distanceTo(target.offset(0.5,0.5,0.5)) > 4.35) continue;
     if (canUse(feet.offset(0.5,0,0.5)) && dryStand(b,feet,allowed) &&
         (relaxed || sight(b,eye,target,target.offset(0.5,0.5,0.5))))
       stands.push(feet);

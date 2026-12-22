@@ -51,6 +51,11 @@ import { extendAccess, removeScaffold } from "./house-access.ts";
 import { deckOpenings, removableSupport, scaffoldBook, temporaryCell } from "./house-scaffold.ts";
 import { inspectKiln,readKiln,saveKiln,type Kiln } from "./house-furnace.ts";
 import { productionPlan,productionStock,sameRecipe,type Operation,type Batch } from "./house-production.ts";
+import { describeOptions, designOptions, supplyFrom } from "./house-brief.ts";
+import { buildPlannedHouse, choosePlot, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
+import { png, renderHouse, sheet } from "./house-preview.ts";
+import { houseRecipes, nextBatch, productionBill } from "./house-production.ts";
+import type { Box } from "./world.ts";
 import { constructionQueue, constructionSite, houseRemainder, houseRetries, inConstruction, insideClaim, requiresClaim } from "./house-site.ts";
 import { clearSite, nearHouse } from "./house-clearance.ts";
 import { migrateBuildJournal, previousSurvivalLayout, survivalLayout } from "./house-survival.ts";
@@ -7661,6 +7666,126 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     }
     return safeTask(() => withdrawInner(name, quantity, index, optional));
   }
+  /** Design the permanent house from the survey, then record plot and preview. */
+  async function planHouse() {
+    let seen;
+    try { seen = JSON.parse(readFileSync(runtimePath("survey.json"), "utf8")); } catch {}
+    const stock = { ...bank };
+    for (const [name, n] of Object.entries(inventory(b))) stock[name] = (stock[name] ?? 0) + n;
+    const supply = supplyFrom(seen, stock, zones.quarry.length > 0);
+    if (!supply.woods.length) supply.woods.push(wood);
+    const options = designOptions(supply, home.houseWish ?? {}, b.registry as never);
+    if (!options.length) throw Error("no house design fits the known materials");
+    const picked = options.length > 1
+      ? await home.ai?.design({ goal: home.goal, priorities: home.priorities, options: describeOptions(options) })
+      : undefined;
+    s.check();
+    const { design, raw } = options[picked?.number ?? 0];
+    const avoid: Box[] = [[base.x - 6, base.y - 12, base.z - 6, base.x + 10, base.y + 12, base.z + 14]];
+    for (const at of [...(state.farm ?? []), ...(state.storage ?? [])]) avoid.push([...at, ...at] as Box);
+    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid);
+    const views = (["iso", "iso-back", "north", "east", "south", "west"] as const).map((v) => renderHouse(design.blueprint, v, 16));
+    const plans = Array.from({ length: design.blueprint.bounds.size[1] }, (_, y) => renderHouse(design.blueprint, "plan", 8, y + 1));
+    writeFileSync(runtimePath("house-design.png"), png(sheet(views, 2)), { mode: 0o600 });
+    writeFileSync(runtimePath("house-design-layers.png"), png(sheet(plans, 4)), { mode: 0o600 });
+    savePlannedHouse({
+      version: 1, id: "house-" + Date.now(), brief: design.brief, origin: plot.origin,
+      rotation: plot.rotation, status: "building", temporary: [],
+    });
+    console.log("HOUSE_DESIGN", JSON.stringify({ brief: design.brief, roles: design.roles, raw, options: options.length, reason: picked?.reason ?? "best review", rejected: plot.rejected }));
+  }
+
+  /** One bounded piece of work on the planned house: place, fetch or craft. */
+  async function workOnHouse(): Promise<string | undefined> {
+    const house = plannedHouse();
+    if (!house || house.status !== "building") return;
+    const halted = () => home.halted || !home.ready() || dusk(b.time.timeOfDay);
+    if (b.entity.position.distanceTo(pos(house.origin)) > 48 || b.entity.position.y < base.y - 2)
+      await home.returnHome(state);
+    const { now: items } = plannedNeeds(house, b, zones);
+    const carried = Object.entries(items).reduce((n, [item, k]) => n + Math.min(k, s.count(item)), 0);
+    const left = Object.values(items).reduce((n, k) => n + k, 0);
+    // A new order goes on with what is already carried.
+    houseLoading ??= carried < Math.min(24, left);
+    if (!houseLoading || !left) {
+      if (insideRoom()) await home.returnHome(state);
+      const result = await safeTask(() => buildPlannedHouse(house, { bot: b, skills: s, land: zones, halted }, 60));
+      console.log("HOUSE_BUILD", JSON.stringify(result).slice(0, 400));
+      if (result.status === "complete") return "complete";
+      // Stock up again only when the builder ran out of something.
+      houseLoading = !!result.item;
+      if (result.progress) return "placed " + result.progress;
+      if (!result.item) throw Error("house: " + (result.failure ?? result.error ?? "no reachable block"));
+    }
+    // A full load saves a walk home for every kind of block.
+    if (b.inventory.emptySlotCount() < 5) {
+      if (carried >= 24) {
+        houseLoading = false;
+        return "loaded " + carried;
+      }
+      await storeGoods(false);
+      if (b.inventory.emptySlotCount() < 5) throw Error("no room for house materials");
+    }
+    for (const [item, k] of Object.entries(items)) {
+      if (s.count(item) >= Math.min(k, 64) || !(bank[item] ?? 0)) continue;
+      const before = s.count(item);
+      if (await withdraw(item, Math.min(k, 64) - before, undefined, true) && s.count(item) > before) {
+        return "fetched " + item;
+      }
+    }
+    const recipes = houseRecipes(house.brief.wood, house.brief.accent);
+    const carry = inventory(b);
+    const total = { ...bank };
+    for (const [item, n] of Object.entries(carry)) total[item] = (total[item] ?? 0) + n;
+    const batch = nextBatch(items, total, recipes);
+    if (batch) {
+      const runs = Math.min(batch.batches, 8);
+      for (const [item, k] of Object.entries(batch.ingredients))
+        if (s.count(item) < k * runs) await withdraw(item, k * runs - s.count(item), undefined, true);
+      const possible = Math.min(runs, ...Object.entries(batch.ingredients).map(([item, k]) => Math.floor(s.count(item) / k)));
+      if (possible < 1) throw Error("house ingredients missing for " + batch.item);
+      if (batch.kind === "smelt") {
+        await enter();
+        s.furnaceSite = furnaces[1];
+        await s.smelt(batch.item, Object.keys(batch.ingredients)[0]);
+      } else await safeTask(() => craftBatch(batch.item, possible, batch));
+      return "made " + batch.item;
+    }
+    if (carried) {
+      houseLoading = false;
+      return "loaded " + carried;
+    }
+    const { raw } = productionBill(items, total, recipes);
+    const log = Object.keys(raw).find((name) => name.endsWith("_log"));
+    if (log) {
+      if (insideRoom()) await home.returnHome(state);
+      await harvestTree(log.slice(0, -4));
+      return "cut " + log;
+    }
+    if (raw.sand && zones.quarry.length) {
+      await collectSand(8);
+      return "dug sand";
+    }
+    throw Error("house needs " + Object.entries(raw).map(([name, n]) => n + " " + name).join(", "));
+  }
+  let houseLoading: boolean | undefined;
+
+  /** Direct order: design the house if needed, then work on it until time is up. */
+  async function houseOrder(seconds: number) {
+    const end = Date.now() + seconds * 1000;
+    if (!home.life.inventoryKnown) await storeGoods(false);
+    if (!plannedHouse()) {
+      if (insideRoom()) await home.returnHome(state);
+      await planHouse();
+    }
+    while (Date.now() < end && !home.halted && plannedHouse()?.status === "building") {
+      s.check();
+      if (dusk(b.time.timeOfDay)) throw Error("house work waits for daylight");
+      if (b.food < 16) await s.eat();
+      console.log("HOUSE_WORK", await workOnHouse());
+    }
+  }
+
   async function campaign(priority: "normal" | "pick" | "diamondGear" = "normal") {
     const until = deadline;
     const life = home.life;
@@ -10084,7 +10209,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             flowers: !!flower && !!garden(),
             field: fieldWork,
             land: !replacesCabin && zones.estate.length > 0,
-            estate: !replacesCabin && existsSync(runtimePath("estate.json")),
+            estate: !replacesCabin && (existsSync(runtimePath("estate.json")) || !!plannedHouse()),
             forest: zones.forest.length > 0,
             health: b.health,
             food: b.food,
@@ -10156,7 +10281,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 .some((i) => expeditionPick(i, true)),
               armor,
               rebuilt: !!state.rebuilt,
-              building: situation.estate && Date.now() >= building,
+              building: situation.estate && Date.now() >= building && plannedHouse()?.status !== "done",
             },
             JSON.stringify([
               Object.entries(stock).sort(),
@@ -10290,8 +10415,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           }
           if (action === "plan-house") {
             if (replacesCabin) throw Error("legacy estate superseded");
-            const site = chooseEntry(base, home.read, zones, s.z.travel);
-            estate(s, zones, wood, site);
+            if (insideRoom()) await home.returnHome(state);
+            await planHouse();
             record("initiative", "plan-house");
             continue;
           }
@@ -10315,6 +10440,18 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             record("supply", "audit");
             continue;
           }
+        }
+        if (action === "build" && !replacesCabin && !deep && plannedHouse()?.status === "building" && Date.now() >= building) {
+          try {
+            record("build", (await workOnHouse()) ?? "idle");
+          } catch (error) {
+            s.check();
+            // Other work, such as mining the stone, goes on in the meantime.
+            building = Date.now() + 120000;
+            record("blocked", "build", String(error));
+            life.failed(action, String(error));
+          }
+          continue;
         }
         if (
           action === "build" &&
@@ -11213,6 +11350,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     if (!inside(s.z.travel, b.entity.position)) {
       await home.returnHome(state);
       refreshStations();
+    }
+    if (mode === "house") {
+      if (replacesCabin) throw Error("a configured house project is already selected");
+      return await houseOrder(seconds);
     }
     if (mode === "estate" || mode === "smithy") {
       if (insideRoom()) await home.returnHome(state);

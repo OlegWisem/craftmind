@@ -1,3 +1,4 @@
+import { checkWish, type Wish } from "./house-brief.ts";
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AIConfig } from "./ai-provider.ts";
@@ -32,6 +33,8 @@ export type Profile = {
   land?: Land;
   privateWorld?: boolean;
   maxCallsPerHour?: number;
+  // Wishes for the permanent house; anything left out is chosen from the survey.
+  house?: Wish;
   // Wood the owner would like for the home, if it grows nearby.
   preferredWood?: "oak" | "jungle" | "acacia" | "birch" | "spruce" | "dark_oak";
 };
@@ -92,6 +95,7 @@ export function validateProfile(p: Profile) {
     )
   )
     throw Error("Unknown preferred wood");
+  if (p.house !== undefined) checkWish(p.house);
   for (const [name, value] of [
     ["privateWorld", p.privateWorld],
     ["autoRespawn", p.autoRespawn],

@@ -48,6 +48,9 @@ try {
   if (process.argv.includes("--house-probe")) {
     const { houseProbe } = await import("./house-probe.ts");
     await houseProbe(b, cmd);
+  } else if (process.argv.some((a) => a.startsWith("--design-"))) {
+    const { houseDesignLab } = await import("./house-design-lab.ts");
+    await houseDesignLab(b, home, cmd, process.argv.find((a) => a.startsWith("--design-"))!.slice(9));
   } else if (process.argv.includes("--house-runtime")) {
     const { houseRuntimeLab } = await import("./house-runtime-lab.ts");
     await houseRuntimeLab(b, home, cmd);
@@ -317,6 +320,53 @@ try {
     home.load = () => JSON.parse(homeFile);
     assert.equal(home.refreshSurvey(), true);
     console.log("SITE_SURVEY_OK", JSON.stringify(saved.palette));
+  } else if (process.argv.includes("--plan-house")) {
+    // The ordinary campaign designs a house from the survey, then fetches,
+    // crafts and places the first of its materials.
+    const { plannedHouse, plannedNeeds } = await import("../src/house-plot.ts");
+    const permissions = JSON.parse(readFileSync("state/default/land.json", "utf8"));
+    const estate = [-40, -61, -40, 40, -44, 40];
+    writeFileSync("state/default/land.json", JSON.stringify({ ...permissions, forest: [], estate: [estate] }));
+    writeFileSync("state/default/survey.json", JSON.stringify({
+      version: 1, at: Date.now(), refreshedAt: Date.now(), center: [0, -60, 0],
+      resources: { oak_log: { count: 40 }, spruce_log: { count: 40 }, stone: { count: 9 }, sand: { count: 0 } },
+      palette: { wood: "oak" },
+    }));
+    const slots = [...Array(4).fill("oak_log 64"), ...Array(4).fill("spruce_log 64"), ...Array(6).fill("cobblestone 64"), "coal 32"]
+      .map((item, i) => `{Slot:${i}b,id:"minecraft:${item.split(" ")[0]}",count:${item.split(" ")[1]}}`);
+    await cmd([
+      "difficulty peaceful", "time set 1000", ...(process.env.PLAN_SECONDS ? ["gamerule minecraft:advance_time false"] : []), "clear LabAtlas",
+      "fill 0 -59 0 4 -55 6 air", "fill 0 -60 0 4 -60 6 jungle_planks",
+      "setblock 2 -59 0 jungle_door[half=lower]", "setblock 2 -58 0 jungle_door[half=upper]",
+      "setblock 1 -59 2 crafting_table", "setblock 1 -59 3 furnace", "setblock 3 -59 3 furnace",
+      `setblock 1 -59 5 chest{Items:[${slots.join(",")}]}`, "setblock 3 -59 5 chest",
+      "setblock 3 -59 1 torch",
+      "give LabAtlas stone_axe", "give LabAtlas iron_pickaxe 1", "give LabAtlas iron_sword", "give LabAtlas torch 16", "give LabAtlas bread 16",
+      "item replace entity LabAtlas armor.head with iron_helmet", "item replace entity LabAtlas armor.chest with iron_chestplate",
+      "item replace entity LabAtlas armor.legs with iron_leggings", "item replace entity LabAtlas armor.feet with iron_boots",
+      "tp LabAtlas 2.5 -59 1.5",
+    ].join("\n"));
+    let offered = 0;
+    home.goal = "Build a beautiful medieval survival house";
+    home.ai = {
+      design: async (data: { options: unknown[] }) => { offered = data.options.length; return { number: 1, reason: "lab" }; },
+      campaign: async () => undefined, recover: async () => undefined, status: () => ({}),
+    } as never;
+    // Several orders in a row, each resuming the last one.
+    const whole = Number(process.env.PLAN_SECONDS || 0), end = Date.now() + (whole || 100) * 1000;
+    const placed = () => { const h = plannedHouse(); return h ? plannedNeeds(h, b, { ...permissions, estate: [estate] } as never).placed : 0; };
+    do await workshop(home, ["house", whole ? "100" : "30"]);
+    while (Date.now() < end && plannedHouse()?.status === "building" && (whole || !placed()));
+    const house = plannedHouse();
+    assert.ok(house, "no house was planned");
+    assert.ok(offered > 1, "the model saw one option only");
+    assert.ok(["oak", "spruce"].includes(house.brief.wood) && !house.brief.glass);
+    assert.ok(statSync("state/default/house-design.png").size > 1000);
+    assert.ok(statSync("state/default/house-design-layers.png").size > 1000);
+    const work = plannedNeeds(house, b, { ...permissions, estate: [estate] } as never);
+    assert.ok(work.placed > 0, "nothing was placed");
+    if (Number(process.env.PLAN_SECONDS) > 600) assert.equal(house.status, "done");
+    console.log("PLAN_HOUSE_OK", house.status, house.brief.style, work.placed + "/" + work.total);
   } else if (process.argv.includes("--night-home")) {
     // At night without a bed the bot may do home work but must not start a
     // mine, an exploration or another expedition away from its lit base.

@@ -2,6 +2,39 @@
 
 A normal `build` task uses the procedural cabin builder. The planner selects the width, length, wood, roof shape, and a compatible site, then collects and places the blocks using checked skills. A homestead bootstraps a small base and bed before its broader survival workshop is available.
 
+## The permanent house
+
+An established homestead designs its own permanent house. No blueprint is needed:
+
+1. The site survey and the stock on hand decide which woods, stone and glass may be used.
+2. `src/house-design.ts` generates complete plans in several styles and sizes. Plans that fail a geometry or supply check are dropped.
+3. The configured model compares the remaining plans by style, materials, interior and cost, and answers with an option number. Without a model, the best review score wins.
+4. A level, empty, authorized plot near the home is chosen, with the entrance facing the home.
+5. The bot withdraws, crafts or cuts what is missing and places the blocks. Every block is compared with the plan before the house counts as done.
+
+The survival campaign starts this through its `plan-house` and `build` steps. A mission can use the `house` action. An existing `estate.json` project is continued as before.
+
+Files in `state/<profile>/`:
+
+| File | Content |
+| --- | --- |
+| `house-design.json` | Chosen brief, plot, rotation, status and the temporary steps still standing |
+| `house-design-build.json` | Placement journal |
+| `house-design.png` | Two isometric views and four elevations |
+| `house-design-layers.png` | Plan of each layer |
+
+Wishes go in the profile. Everything left out is decided from the survey:
+
+```json
+"house": { "style": "hall", "width": 9, "depth": 11, "wood": "spruce", "accent": "birch" }
+```
+
+Styles are `timber`, `hall` and `cottage`. A wood that was not seen nearby is not used. See [medieval design](design/medieval.md) for sizes, rules and sources.
+
+`src/house-schedule.ts` divides the work into stages: lower walls, upper walls, loft, roof, furniture, door and clearing. The builder puts up a low platform inside for the upper walls and two flights of steps beside the eaves for the roof. Both are recorded and removed again. They are cobblestone, or planks where no stone was found. Before a plan is offered, a dry run checks that every block has a reachable place to stand and a face the builder can see.
+
+Expect 10 to 16 minutes of building for one house with all materials at hand, and longer when parts have to be crafted. The plot must be level: the bot does not terrace the ground for this house.
+
 ## Imported blueprints
 
 The advanced construction engine supports a JSON blueprint of relative block coordinates, names, block-state properties, and phases (`lower`, `upper`, `roof`). It compiles a layout at a chosen origin and a 0/90/180/270-degree rotation, derives material requirements, and checks loaded blocks. The synthetic [block mechanics fixture](../test/fixtures/block-mechanics.json) illustrates the format.

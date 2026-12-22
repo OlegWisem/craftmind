@@ -1,3 +1,4 @@
+import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
 import type pf from "mineflayer-pathfinder";
 import { setTimeout as delay } from "node:timers/promises";
@@ -114,6 +115,17 @@ async function walkNode(
   }
 }
 
+/** A diagonal step past one solid block can catch on its corner, and the same
+ * route is found again. Returns the free cell to go around through. */
+export function aroundCorner(b: Bot, node: { x: number; y: number; z: number }) {
+  const from = b.entity.position.floored(), x = Math.floor(node.x), z = Math.floor(node.z);
+  if (Math.abs(x - from.x) !== 1 || Math.abs(z - from.z) !== 1) return;
+  const solid = (p: Vec3, dy: number) => b.blockAt(p.offset(0, dy, 0))?.boundingBox !== "empty";
+  const sides = [new Vec3(x, from.y, from.z), new Vec3(from.x, from.y, z)];
+  const free = sides.filter((p) => !solid(p, 0) && !solid(p, 1) && solid(p, -1));
+  return free.length === 1 ? free[0].offset(0.5, 0, 0.5) : undefined;
+}
+
 export async function walkGoal(
   b: Bot,
   goal: pf.goals.Goal,
@@ -219,6 +231,9 @@ export async function walkGoal(
             deadline += Date.now() - start;
             check();
           }
+          const corner = attempts ? aroundCorner(b, node) : undefined;
+          if (corner && (!opts.canStep || opts.canStep(b.entity.position.floored() as unknown as pf.Move, corner.floored() as unknown as pf.Move)))
+            await walkNode(b, corner, check, deadline, opts.stop);
           await walkNode(b, node, check, deadline, opts.stop, opts.sprint);
           if (goal.isEnd(b.entity.position.floored() as unknown as pf.Move)) {
             return;
