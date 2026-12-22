@@ -10,7 +10,7 @@ type Read = (p: Vec3) => string | undefined;
 export type Ground = { cut: Point[]; fill: Point[] };
 
 const footing = /^(grass_block|dirt|coarse_dirt|podzol|rooted_dirt|stone|andesite|diorite|granite|sandstone|(\w+_)?terracotta)$/;
-export const weeds = /^(short_grass|tall_grass|fern|large_fern|dead_bush|dandelion|poppy|azure_bluet|oxeye_daisy|cornflower|snow)$/;
+export const weeds = /^(short_grass|tall_grass|fern|large_fern|dead_bush|dandelion|poppy|azure_bluet|oxeye_daisy|cornflower|allium|blue_orchid|lily_of_the_valley|\w+_tulip|sunflower|lilac|rose_bush|peony|wildflowers|pink_petals|leaf_litter|bush|firefly_bush|short_dry_grass|tall_dry_grass|snow)$/;
 /** Only plain earth and rock may be dug; ores and anything made stay. */
 export const natural = /^(grass_block|dirt|coarse_dirt|podzol|rooted_dirt|mycelium|moss_block|sand|red_sand|gravel|stone|andesite|diorite|granite|sandstone|(\w+_)?terracotta)$/;
 const fluid = /^(water|lava|bubble_column|kelp\w*|\w*seagrass)$/;

@@ -232,7 +232,8 @@ export async function walkGoal(
             check();
           }
           const corner = attempts ? aroundCorner(b, node) : undefined;
-          if (corner && (!opts.canStep || opts.canStep(b.entity.position.floored() as unknown as pf.Move, corner.floored() as unknown as pf.Move)))
+          const move = (p: Vec3) => ({ x: p.x, y: p.y, z: p.z, toBreak: [], toPlace: [] }) as unknown as pf.Move;
+          if (corner && (!opts.canStep || opts.canStep(move(b.entity.position.floored()), move(corner.floored()))))
             await walkNode(b, corner, check, deadline, opts.stop);
           await walkNode(b, node, check, deadline, opts.stop, opts.sprint);
           if (goal.isEnd(b.entity.position.floored() as unknown as pf.Move)) {

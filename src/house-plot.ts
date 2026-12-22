@@ -211,6 +211,22 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
     stats.dropsLeft = drops().length;
   };
 
+  /** Clear plants and snow from a cell. One that cannot be reached now is left for later. */
+  const weed = async (at: Point) => {
+    const p = pos(at), block = bot.blockAt(p);
+    if (!block || !weeds.test(block.name)) return false;
+    check();
+    try {
+      await reachHouseBlock(skills, p, stand, halted, () => true, true, true);
+      await bot.dig(block, true);
+      await delay(100);
+    } catch (error) {
+      check();
+      console.log("HOUSE_WEED_SKIP", at.join(), block.name, String(error).slice(0, 120));
+    }
+    return air(bot.blockAt(p)?.name);
+  };
+
   // Work paths stay on the plot, so walk there first by an ordinary route.
   if (!around(bot.entity.position) || (!house.ground && !stand(bot.entity.position))) {
     const here = bot.entity.position.floored();
@@ -285,13 +301,8 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   });
   const foreign = new Set<string>();
   for (const i of now.conflicts) {
-    const cell = plan.cells[i], block = bot.blockAt(pos(cell.at));
-    if (block && weeds.test(block.name)) {
-      check();
-      await reachHouseBlock(skills, pos(cell.at), stand, halted, () => true, true, true);
-      await bot.dig(block, true);
-      await delay(100);
-    } else for (const n of [i, plan.pairPrimary.get(i) ?? i]) foreign.add(plan.cells[n].at.join());
+    const cell = plan.cells[i];
+    if (!await weed(cell.at)) for (const n of [i, plan.pairPrimary.get(i) ?? i]) foreign.add(plan.cells[n].at.join());
   }
   for (const i of now.redo) {
     const half = [i, plan.pairPrimary.get(i) ?? i].map((n) => bot.blockAt(pos(plan.cells[n].at))).find((b) => b && !air(b.name));
@@ -337,7 +348,9 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
     }
     if (taken) await gather(allowed);
     const open = () => plan.cells.some((c) => stage.includes(c) && air(reader.read(c)?.name));
-    if (!open() && !journal.pending) continue;
+    // An unfinished operation belongs to one stage; the others must not wait on it.
+    const pending = () => !!journal.pending && stage.includes(plan.cells[journal.pending.index]);
+    if (!open() && !pending()) continue;
     stats.stage = stage.name;
     // After a restart the builder may still be on the roof: come down first.
     if (!allowed(bot.entity.position)) await walkHouse(skills, [pos(forecourt(design, layout))], stand, 30000, halted);
@@ -371,10 +384,11 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
       progress += result.progress;
       stats.placed += result.progress;
     }
-    if (open() || journal.pending) {
+    if (open() || pending()) {
       if (!journal.pending)
         for (const at of stage.up) {
           if (over()) return { status: "continue" as const, stage: stage.name, progress };
+          await weed(at);
           // Furniture or a stranger's block may already be there.
           if (!air(bot.blockAt(pos(at))?.name)) continue;
           if (!skills.count(step)) return { status: "waiting" as const, stage: stage.name, error: "house stock missing", item: step, progress };
@@ -393,7 +407,7 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
       progress += result.progress;
       stats.placed += result.progress;
     }
-    if (open() || journal.pending)
+    if (open() || pending())
       return { status: result!.status, stage: stage.name, error: result!.error, item: missing, failure, progress };
   }
   // The last pieces are worth a few seconds more.
