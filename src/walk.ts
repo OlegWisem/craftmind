@@ -102,7 +102,9 @@ async function walkNode(
       bestAt = Date.now();
     }
     if (Date.now() - bestAt > 1400) {
-      throw new WalkStall("walk stuck at " + p);
+      const ahead = p.offset(Math.sign(Math.round(dx)), 0, Math.sign(Math.round(dz))).floored();
+      throw new WalkStall("walk stuck at " + p + " to " + [node.x, node.y, node.z].map((v) => Math.round(v * 100) / 100) +
+        " ahead " + [0, 1, 2].map((y) => b.blockAt(ahead.offset(0, y, 0), false)?.name) + " above " + b.blockAt(p.floored().offset(0, 2, 0), false)?.name);
     }
     const feet = b.blockAt(p.floored());
     const inWater = (b.entity as unknown as { isInWater?: boolean }).isInWater;
@@ -124,6 +126,26 @@ export function aroundCorner(b: Bot, node: { x: number; y: number; z: number }) 
   const sides = [new Vec3(x, from.y, from.z), new Vec3(from.x, from.y, z)];
   const free = sides.filter((p) => !solid(p, 0) && !solid(p, 1) && solid(p, -1));
   return free.length === 1 ? free[0].offset(0.5, 0, 0.5) : undefined;
+}
+
+/** For walks over unknown country: no digging, no water or powder snow, and no
+ * step beside a drop that would hurt. */
+export function groundStep(b: Bot): NonNullable<WalkOptions["canStep"]> {
+  const known = new Map<string, boolean>();
+  const open = (p: Vec3) => b.blockAt(p, false)?.boundingBox === "empty";
+  const safe = (p: Vec3) => {
+    for (const q of [p, p.offset(0, -1, 0)])
+      if (/^(water|lava|powder_snow|magma_block|cactus|sweet_berry_bush|.*fire)$/.test(b.blockAt(q, false)?.name ?? "water")) return false;
+    return [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([x, z]) =>
+      ![0, -1, -2, -3, -4].every((y) => open(p.offset(x, y, z))));
+  };
+  return (_from, to) => {
+    if (to.toBreak.length || to.toPlace.length || to.parkour) return false;
+    const p = new Vec3(Math.floor(to.x), Math.ceil(to.y), Math.floor(to.z)), key = String(p);
+    let ok = known.get(key);
+    if (ok === undefined) known.set(key, ok = safe(p));
+    return ok;
+  };
 }
 
 export async function walkGoal(

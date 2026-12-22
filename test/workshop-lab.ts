@@ -256,7 +256,8 @@ try {
     assert.equal(third.palette.preferredUnavailable, undefined);
     assert.equal(third.palette.stone, "cobblestone");
     assert.ok((third.rejected.water?.count ?? 0) > 0);
-    assert.ok((third.rejected.obstructed?.count ?? 0) > 0);
+    // The survey looks for ground under each column, so a wall top is uneven ground.
+    assert.ok((third.rejected["uneven-ground"]?.count ?? 0) > 0);
     for (const c of third.candidates) assert.ok(!overlaps(c.base, box));
     // 3. An acacia walled in on all sides is seen but cannot be walked to.
     await cmd(

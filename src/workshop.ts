@@ -52,8 +52,9 @@ import { deckOpenings, removableSupport, scaffoldBook, temporaryCell } from "./h
 import { inspectKiln,readKiln,saveKiln,type Kiln } from "./house-furnace.ts";
 import { productionPlan,productionStock,sameRecipe,type Operation,type Batch } from "./house-production.ts";
 import { describeOptions, designOptions, supplyFrom } from "./house-brief.ts";
+import { groundWork, grown } from "./house-ground.ts";
 import { dryRun } from "./house-schedule.ts";
-import { buildPlannedHouse, choosePlot, designLayout, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
+import { badPlots, buildPlannedHouse, choosePlot, designLayout, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
 import { png, renderHouse, sheet } from "./house-preview.ts";
 import { houseRecipes, nextBatch, productionBill } from "./house-production.ts";
 import type { Box } from "./world.ts";
@@ -62,7 +63,7 @@ import { clearSite, nearHouse } from "./house-clearance.ts";
 import { migrateBuildJournal, previousSurvivalLayout, survivalLayout } from "./house-survival.ts";
 import { basinInReach, fetchWater } from "./irrigation.ts";
 import { tendWheat, pickup } from "./survival.ts";
-import { stationSites, type HomesteadBot } from "./homestead.ts";
+import { homeArea, stationSites, type HomesteadBot } from "./homestead.ts";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7682,9 +7683,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       : undefined;
     s.check();
     const { design, raw } = options[picked?.number ?? 0];
-    const avoid: Box[] = [[base.x - 6, base.y - 12, base.z - 6, base.x + 10, base.y + 12, base.z + 14]];
+    const avoid: Box[] = [homeArea(base), ...badPlots()];
     for (const at of [...(state.farm ?? []), ...(state.storage ?? [])]) avoid.push([...at, ...at] as Box);
-    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid, stock.dirt ?? 0);
+    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid, stock.dirt ?? 0, (p) => grown(b, p));
     const views = (["iso", "iso-back", "north", "east", "south", "west"] as const).map((v) => renderHouse(design.blueprint, v, 16));
     const plans = Array.from({ length: design.blueprint.bounds.size[1] }, (_, y) => renderHouse(design.blueprint, "plan", 8, y + 1));
     writeFileSync(runtimePath("house-design.png"), png(sheet(views, 2)), { mode: 0o600 });
@@ -7692,7 +7693,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const order = home.houseWish?.order ?? "sections";
     const schedule = dryRun(design, designLayout(design, plot.origin, plot.rotation), { order });
     writeFileSync(runtimePath("house-schedule.json"), JSON.stringify({ order, ground: plot.ground, ...schedule }) + "\n", { mode: 0o600 });
-    const earth = plot.ground.cut.length + plot.ground.fill.length;
+    const earth = groundWork(plot.ground);
     savePlannedHouse({
       version: 1, id: "house-" + Date.now(), brief: design.brief, origin: plot.origin,
       rotation: plot.rotation, status: "building", temporary: [], order, ...(earth ? { ground: plot.ground } : {}),

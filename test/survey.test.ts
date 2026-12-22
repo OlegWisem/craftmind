@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Vec3 } from "vec3";
-import { surveySite, type SurveyInput } from "../src/survey.ts";
+import { surveySite, surveyWithRoutes, type SurveyInput } from "../src/survey.ts";
+import { groundSurvey } from "../src/house-ground.ts";
+import type { Box } from "../src/world.ts";
 
 // A flat grass plain at y=0 (first free cell), with optional overrides.
 function world(changes: Record<string, string | undefined> = {}) {
@@ -90,4 +92,50 @@ test("without trees there is no site and the reason is kept", () => {
   assert.equal(s.chosen, undefined);
   assert.equal(s.palette.wood, undefined);
   assert.ok((s.rejected["no-wood-nearby"]?.count ?? 0) > 0);
+});
+
+const natural = (o: Partial<SurveyInput> = {}) => {
+  const base = input({ height: 40, ...o });
+  const area: Box = [-100, -60, -100, 100, 60, 100];
+  const level = groundSurvey(base.read, { protected: [], forest: [], quarry: [], estate: [] }, area, [],
+    { apron: 0, limit: 40, rock: false, use: "home", grown: () => true });
+  return { ...base, prepare: ({ x, y, z }: Vec3) => {
+    const ground = level([x - 2, y, z - 2, x + 4, y + 5, z + 8]);
+    return typeof ground === "string" ? undefined : ground;
+  } };
+};
+
+test("a player on a treetop still finds the ground far below", () => {
+  assert.equal(surveySite(input({ center: new Vec3(0, 20, 0) })).candidates.length, 0);
+  const s = surveySite(input({ center: new Vec3(0, 20, 0), height: 40 }));
+  assert.equal(s.chosen?.base[1], 0);
+});
+
+test("a bumpy spot is offered with the work it needs", () => {
+  const bumps = (p: Vec3) => p.y === 0 && (p.x + 100) % 5 === 0 && (p.z + 100) % 5 === 0 ? "dirt" : p.y < 0 ? "grass_block" : "air";
+  assert.equal(surveySite(input({ read: bumps, height: 40 })).candidates.length, 0);
+  const s = surveySite(natural({ read: bumps }));
+  assert.ok(s.chosen?.ground?.cut.length && !s.chosen.ground.fill.length);
+});
+
+test("small trees may be felled, tall ones and planted leaves may not", () => {
+  const box: Box = [0, 0, 0, 6, 5, 10], area: Box = [-100, -60, -100, 100, 60, 100];
+  const land = { protected: [], forest: [], quarry: [], estate: [] };
+  const forest = (height: number) => (p: Vec3) => p.y < 0 ? "grass_block"
+    : p.x === 3 && p.z === 3 && p.y < height ? "oak_log"
+    : Math.abs(p.x - 3) <= 1 && Math.abs(p.z - 3) <= 1 && p.y >= height - 2 && p.y <= height ? "oak_leaves" : "air";
+  const check = (height: number, grown: boolean) =>
+    groundSurvey(forest(height), land, area, [], { apron: 0, use: "home", grown: () => grown })(box);
+  const small = check(5, true);
+  assert.ok(typeof small !== "string" && small.logs?.length === 5 && small.leaves?.length);
+  assert.deepEqual(small.logs![0], [3, 0, 3]);
+  assert.equal(check(9, true), "obstructed");
+  assert.equal(check(5, false), "obstructed");
+});
+
+test("sites with room for the house come first", async () => {
+  const s = await surveyWithRoutes(input({ spacious: (base) => base.x >= 0 }), async () => true);
+  assert.ok(s.chosen!.base[0] >= 0 && s.chosen!.spacious);
+  const none = await surveyWithRoutes(input({ spacious: () => false }), async () => true);
+  assert.ok(none.chosen && !none.chosen.spacious);
 });

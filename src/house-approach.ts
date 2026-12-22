@@ -137,6 +137,9 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
         (relaxed || sight(b,eye,target,target.offset(0.5,0.5,0.5))))
       stands.push(feet);
   }
+  // A stand at the very limit of reach fails when the walk ends a little off.
+  const near = stands.filter((p) => p.offset(0.5,1.62,0.5).distanceTo(target.offset(0.5,0.5,0.5)) <= 4.1);
+  if (near.length) stands.splice(0, stands.length, ...near);
   try {
     await walkHouse(s,stands,allowed,35000,halted);
   } catch (error) {

@@ -1,4 +1,5 @@
 import { Vec3 } from "vec3";
+import { groundWork, type Ground } from "./house-ground.ts";
 import { air, inside, xyz, type Point, type Zone } from "./world.ts";
 
 export type Read = (p: Vec3) => string | undefined;
@@ -43,7 +44,12 @@ export type Candidate = {
   wood: string;
   score: number;
   reachable?: Reachable;
+  ground?: Ground;
+  /** Checked for the best sites only. */
+  spacious?: boolean;
   parts: {
+    /** Trunks the cabin builder could fell, when the ground was followed. */
+    trunks?: number;
     woodCount: number;
     woodDistance: number;
     travel: number;
@@ -92,6 +98,12 @@ export type SurveyInput = {
   verdicts?: Verdicts;
   // Number of sites returned.
   keep?: number;
+  /** Look for the ground of each column this far up and down, below trees. */
+  height?: number;
+  /** Small natural work that would make a spot fit, for one that is not flat. */
+  prepare?: (origin: Vec3) => Ground | undefined;
+  /** Whether a permanent house would find a plot near this site. */
+  spacious?: (base: Vec3) => boolean;
 };
 
 const padOffsets = [
@@ -253,6 +265,33 @@ export function refreshResources(
   };
 }
 
+/** Sites with room for the permanent house come first. Neighbouring spots share
+ * the answer, and only the best few areas are looked at. */
+async function roomFirst(sites: Candidate[], spacious?: (base: Vec3) => boolean) {
+  if (!spacious) return sites;
+  const areas = new Map<string, boolean>();
+  for (const site of sites) {
+    const [x, y, z] = site.base, area = [x >> 4, y >> 3, z >> 4].join();
+    if (!areas.has(area) && areas.size < 12) {
+      areas.set(area, spacious(new Vec3(x, y, z)));
+      await breathe();
+    }
+    site.spacious = areas.get(area);
+  }
+  return [...sites.filter((s) => s.spacious), ...sites.filter((s) => !s.spacious)];
+}
+
+/** Height of the first free cell above the ground, looking through trees and
+ * plants. Undefined over water or where nothing is loaded. */
+export function surfaceAt(read: Read, x: number, z: number, top: number, bottom: number, plants: Set<string>) {
+  for (let y = top; y >= bottom; y--) {
+    const name = read(new Vec3(x, y, z));
+    if (name === undefined) return;
+    if (air(name) || plants.has(name) || /_(leaves|log|wood)$|^(vine|cocoa|bee_nest)$/.test(name)) continue;
+    return name === "water" || name === "lava" ? undefined : y + 1;
+  }
+}
+
 export async function surveyWithRoutes(
   input: SurveyInput,
   prove: Prove,
@@ -284,12 +323,12 @@ export async function surveyWithRoutes(
       if (!name.endsWith("_log") && checked.some((v) => v.reachable === true)) continue;
       checked.push({ at: list[i], reachable: await check(list[i], "block", deadline - siteMs) });
     }
-  const survey = surveySite({ ...input, verdicts, keep: Infinity });
-  const ranked = survey.candidates;
+  const survey = await surveySiteSlowly({ ...input, verdicts, keep: Infinity });
+  const ranked = await roomFirst(survey.candidates, input.spacious);
   const open: Candidate[] = [];
   let proven: Candidate | undefined;
   for (const site of ranked) {
-    site.reachable = proven ? "unknown" : await check(new Vec3(...site.base), "site", deadline);
+    site.reachable = proven ? "unknown" : await check(new Vec3(...site.base), site.ground ? "block" : "site", deadline);
     if (site.reachable === false) {
       const entry = (survey.rejected.unreachable ??= { count: 0, example: site.base });
       entry.count++;
@@ -310,6 +349,26 @@ export async function surveyWithRoutes(
 }
 
 export function surveySite(input: SurveyInput): SiteSurvey {
+  const scan = scanSite(input);
+  for (;;) {
+    const step = scan.next();
+    if (step.done) return step.value;
+  }
+}
+
+const breathe = () => new Promise<void>((ok) => setImmediate(ok));
+
+/** The same survey in short pieces, so that the connection stays alive. */
+async function surveySiteSlowly(input: SurveyInput) {
+  const scan = scanSite(input);
+  for (;;) {
+    const step = scan.next();
+    if (step.done) return step.value;
+    await breathe();
+  }
+}
+
+function* scanSite(input: SurveyInput): Generator<void, SiteSurvey> {
   const { center, radius, read, rules, preferredWood } = input;
   // Trees proven out of reach are not building material.
   const blocked = new Set(
@@ -318,10 +377,12 @@ export function surveySite(input: SurveyInput): SiteSurvey {
       .filter((v) => v.reachable === false)
       .map((v) => String(v.at)),
   );
-  const usableTrees = input.trees.map(({ wood, positions }) => ({
+  const openTrees = input.trees.map(({ wood, positions }) => ({
     wood,
     positions: positions.filter((p) => !blocked.has(String(p))),
   }));
+  const usableTrees = (wood: string, at: Vec3) => (openTrees.find((t) => t.wood === wood)?.positions ?? []).filter((p) =>
+    Math.max(Math.abs(p.x - at.x), Math.abs(p.z - at.z)) <= 38 && p.y >= at.y - 8 && p.y <= at.y + 6).length;
   const candidates: Candidate[] = [];
   const rejected: SiteSurvey["rejected"] = {};
   const reject = (reason: Reason, at: Vec3) => {
@@ -330,12 +391,23 @@ export function surveySite(input: SurveyInput): SiteSurvey {
   };
   const near = (list: Vec3[] | undefined, p: Vec3, range: number) =>
     (list ?? []).filter((v) => v.distanceTo(p) < range).length;
-  for (let x = center.x - radius; x <= center.x + radius; x += 2)
+  for (let x = center.x - radius; x <= center.x + radius; x += 2) {
+    yield;
     for (let z = center.z - radius; z <= center.z + radius; z += 2) {
+      // Farther out a coarser grid will do.
+      if (Math.max(Math.abs(x - center.x), Math.abs(z - center.z)) > 26 && ((x - center.x) % 4 || (z - center.z) % 4)) continue;
       let found = false,
         unknown = false,
         why: { reason: Reason; at: Vec3 } | undefined;
-      for (let y = center.y - 7; y <= center.y + 5; y++) {
+      const surface = input.height === undefined ? undefined
+        : surfaceAt(read, x, z, center.y + input.height, center.y - input.height, rules.plants);
+      const [low, high] = input.height === undefined ? [center.y - 7, center.y + 5]
+        : surface === undefined ? [0, -1] : [surface - 1, surface + 1];
+      if (low > high) {
+        const top = read(new Vec3(x, center.y, z)) === undefined;
+        why = { reason: top ? "unloaded" : "water", at: new Vec3(x, center.y, z) };
+      }
+      for (let y = low; y <= high; y++) {
         const origin = new Vec3(x, y, z);
         const below = read(origin.offset(0, -1, 0)),
           here = read(origin);
@@ -343,15 +415,15 @@ export function surveySite(input: SurveyInput): SiteSurvey {
         // Only surface levels can hold a house; other heights say nothing.
         if (
           below === undefined ||
-          air(below) ||
           here === undefined ||
-          !(air(here) || rules.plants.has(here))
+          (!input.prepare && (air(below) || !(air(here) || rules.plants.has(here))))
         )
           continue;
-        let reason = footprintProblem(origin, input);
+        let reason = footprintProblem(origin, input), ground: Ground | undefined;
+        if (reason && /ground|obstructed/.test(reason) && (ground = input.prepare?.(origin))) reason = undefined;
         const tree = reason
           ? undefined
-          : woodFor(origin, usableTrees, preferredWood);
+          : woodFor(origin, openTrees, preferredWood);
         if (!reason && !tree) reason = "no-wood-nearby";
         if (reason || !tree) {
           why = { reason: reason!, at: origin };
@@ -359,6 +431,7 @@ export function surveySite(input: SurveyInput): SiteSurvey {
         }
         found = true;
         const parts = {
+          ...(input.height !== undefined ? { trunks: usableTrees(tree.wood, origin) } : {}),
           woodCount: tree.count,
           woodDistance: tree.distance,
           travel: origin.distanceTo(center),
@@ -370,8 +443,12 @@ export function surveySite(input: SurveyInput): SiteSurvey {
           base: xyz(origin),
           marker: xyz(origin.offset(padOffsets[0][0], 0, padOffsets[0][1])),
           wood: tree.wood,
+          ...(ground ? { ground } : {}),
           score:
             parts.woodCount * 0.9 -
+            (ground ? groundWork(ground) * 0.4 : 0) -
+            // A cabin takes several trees that can be felled from the ground.
+            (input.height !== undefined && usableTrees(tree.wood, origin) < 4 ? 40 : 0) -
             parts.woodDistance -
             parts.travel * 0.45 +
             parts.water +
@@ -389,6 +466,7 @@ export function surveySite(input: SurveyInput): SiteSurvey {
           );
       }
     }
+  }
   candidates.sort((a, b) => b.score - a.score);
 
   let sampled = 0,

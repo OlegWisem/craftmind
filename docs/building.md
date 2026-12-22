@@ -36,7 +36,7 @@ Styles are `timber`, `hall` and `cottage`. A wood that was not seen nearby is no
 
 Expect 10 to 16 minutes of building for one house with all materials at hand, and longer when parts have to be crafted.
 
-Levelling (`src/house-ground.ts`) digs at most two blocks above and fills at most two below the floor, up to 150 blocks in total. It covers the house and the two-block path around it. Trees, ores, water, made blocks and sand beside a cut rule a plot out. Holes are filled with the dug earth, then with cobblestone.
+Levelling (`src/house-ground.ts`) digs at most two blocks above and fills at most two below the floor, up to 150 blocks in total. It covers the house and the two-block path around it. Small grown trees on the plot are felled; leaves a player placed are kept. Tall trees, ores, water, made blocks and sand beside a cut rule a plot out. Holes are filled with the dug earth, then with cobblestone.
 
 Set `"order": "layers"` under `house` to finish each layer of a stage before the next one. The default, `sections`, also works upwards but keeps to the nearest wall.
 

@@ -1,3 +1,4 @@
+import { surfaceAt } from "./survey.ts";
 import { plannedHouse } from "./house-plot.ts";
 import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
@@ -43,9 +44,12 @@ import { inside, pos, xyz, type Zone, type Box } from "./world.ts";
 import { maxCallsPerHour, type Profile } from "./profile.ts";
 
 function privateZone(bot: mf.Bot): Zone {
-  const [x, y, z] = xyz(bot.entity.position);
+  const [x, spawnY, z] = xyz(bot.entity.position);
   const floor = (bot.game as { minY?: number }).minY ?? -64;
   const top = floor + ((bot.game as { height?: number }).height ?? 384) - 1;
+  // A player may appear on top of a tree.
+  const read = (p: Vec3) => bot.blockAt(p, false)?.name;
+  const y = surfaceAt(read, x, z, spawnY, spawnY - 48, new Set()) ?? spawnY;
   const bounds = (radius: number, lower: number, upper: number): Box => [
     x - radius,
     Math.max(floor, lower),
@@ -57,8 +61,9 @@ function privateZone(bot: mf.Bot): Zone {
   return {
     travel: bounds(1000, floor, top),
     mine: bounds(1000, floor, top),
-    build: bounds(48, y - 8, y + 30),
-    home: [x, y, z],
+    // Room to look for a home around the start, from valleys to hills.
+    build: bounds(128, y - 48, y + 64),
+    home: [x, spawnY, z],
     dimension: bot.game.dimension,
   };
 }
