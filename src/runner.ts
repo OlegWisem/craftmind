@@ -6,7 +6,7 @@ import { Vec3 } from "vec3";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { NightPolicy, nightChatIntent } from "./night-policy.ts";
-import { publicMessage } from "./courtesy.ts";
+import { chatText, publicMessage } from "./courtesy.ts";
 import { addressedTo, serverNotice } from "./chat-origin.ts";
 import { recentGrave } from "./graves.ts";
 import type { Point } from "./world.ts";
@@ -393,13 +393,32 @@ export async function runProfile(profile: Profile) {
         courtesy.needsAttention() ? home.greet : undefined,
       );
       b.on("messagestr", (message, origin) => {
-        if (origin !== "chat" && !/^\[/.test(message.trim())) return;
-        const q = publicMessage(message, b.username);
+        const clean = chatText(message);
+        const q = publicMessage(clean, b.username);
+        // Amata relays player chat as formatted system lines with a time
+        // prefix ("23:32 [Амата] Name: text"). Do not require the raw line to
+        // start with "[" before stripping colors/time prefixes.
+        if (
+          origin !== "chat" &&
+          !q &&
+          !/^(?:\d{2}:\d{2}\s+)?\[(?:Амата|Сайт)\]/iu.test(clean)
+        )
+          return;
         const intent =
           q && addressedTo(q.text, b.username) && nightChatIntent(q.text);
         if (intent === "hold") home.nightPolicy?.requested(q!.name);
         else if (intent === "allow") home.nightPolicy?.released(q!.name);
-        courtesy.message(message, active, home.activity, home.away);
+        if (q)
+          console.log(
+            "CHAT_IN",
+            JSON.stringify({
+              origin,
+              from: q.name,
+              channel: /\[Сайт\]/iu.test(clean) ? "web" : "game",
+              length: q.text.length,
+            }),
+          );
+        courtesy.message(clean, active, home.activity, home.away);
       });
     }
     const permissions = land();

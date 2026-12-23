@@ -5,9 +5,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { line, type Dialogue } from "./brain.ts";
 import { hostile } from "./survival-policy.ts";
 
+/** Strip Minecraft color codes and control characters from a chat line. */
+export function chatText(raw: string) {
+  return String(raw ?? "")
+    .replace(/§./g, "")
+    .replace(/[\p{C}]/gu, "")
+    .trim();
+}
 export function publicMessage(raw: string, self?: string) {
-  const match = /^(?:\d{2}:\d{2}\s+)?\[(?:Амата|Сайт)\]\s+(?:\[[^\]\r\n]{1,48}\]\s+)*([a-z0-9_]{1,16}):\s+(.{1,256})$/iu.exec(raw.trim()) ??
-    /^<([a-z0-9_]{1,16})>\s+(.{1,256})$/iu.exec(raw.trim());
+  const clean = chatText(raw);
+  const match = /^(?:\d{2}:\d{2}\s+)?\[(?:Амата|Сайт)\]\s+(?:\[[^\]\r\n]{1,48}\]\s+)*([a-z0-9_]{1,16}):\s+(.{1,256})$/iu.exec(clean) ??
+    /^<([a-z0-9_]{1,16})>\s+(.{1,256})$/iu.exec(clean);
   if (!match || match[1].toLowerCase() === self?.toLowerCase()) return;
   return { name: match[1], text: match[2].trim() };
 }
@@ -222,6 +230,7 @@ export class Courtesy {
   private replies: number[] = [];
   private recentReplies: string[] = [];
   private lastSpeaker?: { name: string; at: number };
+  private remoteTimer?: ReturnType<typeof setTimeout>;
   canInitiate?: () => boolean;
   aiReply?: (
     text: string,
@@ -244,6 +253,10 @@ export class Courtesy {
     bot.once("end", () => {
       this.ended = true;
       this.cancel();
+      if (this.remoteTimer) {
+        clearTimeout(this.remoteTimer);
+        this.remoteTimer = undefined;
+      }
       bot.off("entityHurt", this.hurt);
       bot.off("entityCrouch", this.crouch);
       bot.off("death", this.cancel);
@@ -253,6 +266,10 @@ export class Courtesy {
     this.generation++;
     for (const { timer } of this.waiting.values()) clearTimeout(timer);
     this.waiting.clear();
+    if (this.remoteTimer) {
+      clearTimeout(this.remoteTimer);
+      this.remoteTimer = undefined;
+    }
     this.thoughts.clear();
     this.queue = [];
     this.ready = [];
@@ -349,10 +366,11 @@ export class Courtesy {
     resting: boolean,
   ) {
     if (!enabled() || this.ended || !this.active()) return;
+    const visible = chatText(raw);
     const now = Date.now();
     const joined =
       /^(?:\d{2}:\d{2}\s+)?\[Сайт\]\s+([a-z0-9_]{1,16}) вошёл в чат$/iu.exec(
-        raw.trim(),
+        visible,
       );
     for (const [name, at] of this.speakers)
       if (now - at > 300000) this.speakers.delete(name);
@@ -363,10 +381,10 @@ export class Courtesy {
     for (const [key, thought] of this.thoughts)
       if (now - thought.parts.at(-1)!.at > fragmentGap)
         this.thoughts.delete(key);
-    const q = publicMessage(raw, this.b.username);
+    const q = publicMessage(visible, this.b.username);
     if (!q || q.name === this.b.username) return;
     this.lastMessage = now;
-    const channel = /^(?:\d{2}:\d{2}\s+)?\[Сайт\]/iu.test(raw.trim())
+    const channel = /^(?:\d{2}:\d{2}\s+)?\[Сайт\]/iu.test(visible)
       ? "web"
       : "game";
     const target = recipient(q.text, [
@@ -443,13 +461,23 @@ export class Courtesy {
       return;
     }
     if (!target && mentions(text, this.b.username)) return;
-    if (target === String(this.b.username)) this.elsewhere.delete(key);
+    const botName = String(this.b.username);
+    const toBot = target?.toLowerCase() === botName.toLowerCase();
+    if (toBot) this.elsewhere.delete(key);
     if (this.elsewhere.has(key)) return;
-    // Do not spend attention or AI replies on players far away: the bot may
-    // keep working. Only writers within 20 blocks can pause the routine.
-    if (!this.writerNear(q.name)) {
-      console.log("CHAT_DROP", "far");
-      return;
+    const near = this.writerNear(q.name);
+    const recent = this.history.get(key)?.at(-1);
+    const remoteFollowUp =
+      !!recent && now - recent.at < 120000 && !!recent.answer ||
+      previous?.addressedTo?.toLowerCase() === botName.toLowerCase();
+    if (!near) {
+      // Remote players still get answers when they address the bot directly
+      // or continue a conversation the bot already answered. Unrelated far
+      // chatter must not spend AI calls or interrupt work.
+      if (!toBot && !remoteFollowUp) {
+        console.log("CHAT_DROP", "far");
+        return;
+      }
     }
     const player =
       channel === "game"
@@ -467,7 +495,9 @@ export class Courtesy {
       !(target && /[?？]$/u.test(last.question));
     const thought: Thought = {
       parts: continuing ? [...previous.parts, turn].slice(-8) : [turn],
-      addressedTo: target ?? (continuing ? previous.addressedTo : undefined),
+      addressedTo:
+        target ??
+        (!near ? botName : continuing ? previous.addressedTo : undefined),
     };
     this.thoughts.set(key, thought);
     this.history.set(key, [...(this.history.get(key) ?? []), turn].slice(-41));
@@ -512,7 +542,11 @@ export class Courtesy {
       const { name, text, player, initiative, at } = input;
       try {
         if (!this.valid(input)) continue;
-        if (!this.writerNear(name)) {
+        if (
+          !this.writerNear(name) &&
+          input.addressedTo?.toLowerCase() !==
+            String(this.b.username).toLowerCase()
+        ) {
           console.log("CHAT_DROP", "far");
           continue;
         }
@@ -587,12 +621,48 @@ export class Courtesy {
           continue;
         }
         this.ready.push({ input, decision: { reply }, turn });
+        if (!input.player) this.queueRemoteFlush();
       } catch {
         console.log("CHAT_DECISION_ERROR");
       } finally {
         this.current = undefined;
       }
     }
+  }
+  private queueRemoteFlush() {
+    if (this.remoteTimer || this.ended) return;
+    this.remoteTimer = setTimeout(() => {
+      this.remoteTimer = undefined;
+      void this.flushRemote();
+    }, 250);
+    this.remoteTimer.unref?.();
+  }
+  private async flushRemote() {
+    if (this.ended || !this.active()) return;
+    this.ready = this.ready.filter((o) => this.valid(o.input));
+    const output = this.ready.find(
+      (o) => !o.input.player && this.valid(o.input),
+    );
+    if (!output) return;
+    if (this.running || this.typing || this.current) {
+      this.queueRemoteFlush();
+      return;
+    }
+    this.ready = this.ready.filter((o) => o !== output);
+    this.typing = output;
+    try {
+      const status = await this.send(output);
+      if (status === "paused" && this.valid(output.input)) {
+        this.ready.unshift(output);
+        this.queueRemoteFlush();
+      }
+    } catch {
+      console.log("CHAT_SEND_ERROR");
+    } finally {
+      this.typing = undefined;
+    }
+    if (this.ready.some((o) => !o.input.player && this.valid(o.input)))
+      this.queueRemoteFlush();
   }
   private valid(q: Input) {
     return (
@@ -604,7 +674,10 @@ export class Courtesy {
       q.enabled() &&
       q.generation === this.generation &&
       Date.now() - q.at < REPLY_WINDOW_MS &&
-      (!q.player || this.writerNear(q.name))
+      (q.player
+        ? this.writerNear(q.name)
+        : q.addressedTo?.toLowerCase() ===
+            String(this.b.username).toLowerCase() || this.writerNear(q.name))
     );
   }
   private watcher(near: Entity[]) {
@@ -656,10 +729,13 @@ export class Courtesy {
   private async send({ input: q, decision, turn }: Output) {
     const b = this.b,
       origin = b.entity.position.clone();
+    const local = !!q.player;
     const still = () =>
-      this.safe() &&
+      (local
+        ? this.safe()
+        : this.active() && !this.ended && Date.now() >= this.hurtUntil) &&
       this.valid(q) &&
-      b.entity.position.distanceTo(origin) < 0.08;
+      (!local || b.entity.position.distanceTo(origin) < 0.08);
     const wait = typingDelayMs(decision.reply, Date.now() - q.at);
     for (let ms = 0; ms < wait; ms += 100) {
       if (!still()) return "paused";
@@ -710,7 +786,7 @@ export class Courtesy {
   }
   // Only the owner of the movement loop may turn or type.
   async greet() {
-    if (this.running || !this.safe() || this.b.controlState.sneak) return;
+    if (this.running || this.typing || !this.safe() || this.b.controlState.sneak) return;
     this.running = true;
     try {
       const started = Date.now();
@@ -723,11 +799,6 @@ export class Courtesy {
               "CHAT_DROP",
               now - o.input.at >= REPLY_WINDOW_MS ? "expired" : "cancelled",
             );
-            return false;
-          }
-          // Writers farther than 20 blocks never hold the bot in place.
-          if (!this.writerNear(o.input.name)) {
-            console.log("CHAT_DROP", "far");
             return false;
           }
           return true;
