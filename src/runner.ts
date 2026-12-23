@@ -40,7 +40,7 @@ import { planMission, type Mission } from "./mission.ts";
 import { vanilla } from "./servers/adapter.ts";
 import { amata } from "./servers/amata.ts";
 import { denied, land, permitted } from "./land.ts";
-import { inside, pos, xyz, type Zone, type Box } from "./world.ts";
+import { inside, pos, xyz, zoneAround, type Zone, type Box } from "./world.ts";
 import { maxCallsPerHour, type Profile } from "./profile.ts";
 
 function privateZone(bot: mf.Bot): Zone {
@@ -66,6 +66,16 @@ function privateZone(bot: mf.Bot): Zone {
     home: [x, spawnY, z],
     dimension: bot.game.dimension,
   };
+}
+
+function rtpZone(bot: mf.Bot): Zone {
+  const center = xyz(bot.entity.position);
+  const [x, spawnY, z] = center;
+  const floor = (bot.game as { minY?: number }).minY ?? -64;
+  const top = floor + ((bot.game as { height?: number }).height ?? 384) - 1;
+  const read = (p: Vec3) => bot.blockAt(p, false)?.name;
+  const y = surfaceAt(read, x, z, spawnY, spawnY - 48, new Set()) ?? spawnY;
+  return zoneAround(center, y, bot.game.dimension, floor, top);
 }
 
 export async function runProfile(profile: Profile) {
@@ -292,7 +302,27 @@ export async function runProfile(profile: Profile) {
       );
     await b.waitForChunksToLoad();
     connected = true;
-    const zone = profile.zone ?? db.get<Zone>("zone", privateZone(b));
+    const savedZone = db.get<Zone | undefined>("zone", undefined);
+    if (
+      profile.server.randomTravel &&
+      !profile.zone &&
+      !savedZone &&
+      !existsSync(runtimePath("home.json"))
+    ) {
+      if (!server.randomTravel)
+        throw Error("Server adapter does not support configured random travel");
+      const from = xyz(b.entity.position);
+      await server.randomTravel(b);
+      await b.waitForChunksToLoad();
+      if (!b.entity || b.health <= 0 || b.game?.gameMode !== "survival")
+        throw Error("Survival world unavailable after random travel");
+      const to = xyz(b.entity.position);
+      db.set("randomTravel", { from, to, at: Date.now() });
+      console.log("RANDOM_TRAVEL", JSON.stringify({ from, to }));
+    }
+    const zone =
+      profile.zone ??
+      db.get<Zone>("zone", profile.server.randomTravel ? rtpZone(b) : privateZone(b));
     db.set("zone", zone);
     if (
       !inside(zone.travel, b.entity.position) ||

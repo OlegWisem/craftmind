@@ -92,6 +92,40 @@ async function authenticate(bot: Bot, register: boolean) {
   if (authStage(bot.currentWindow))
     throw Error("Authentication was not confirmed");
 }
+export async function waitForRandomTravel(
+  bot: Bot,
+  start: { x: number; y: number; z: number },
+  dimension: string,
+  timeoutMs = 20000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await delay(100);
+    if (!bot.entity || !bot.game) continue;
+    const position = bot.entity.position;
+    if (
+      bot.game.dimension !== dimension ||
+      Math.hypot(position.x - start.x, position.z - start.z) > 64
+    )
+      return position.clone();
+  }
+  throw Error("Amata random travel was not confirmed");
+}
+async function randomTravel(bot: Bot) {
+  if (!bot.entity || !bot.game || bot.health <= 0)
+    throw Error("Player is unavailable for random travel");
+  if (bot.currentWindow) bot.closeWindow(bot.currentWindow);
+  const start = bot.entity.position.clone();
+  const dimension = bot.game.dimension;
+  bot.chat("/rtp");
+  const landed = await waitForRandomTravel(bot, start, dimension);
+  console.log(
+    "RANDOM_TRAVEL_CONFIRMED",
+    [Math.floor(landed.x), Math.floor(landed.y), Math.floor(landed.z)].join(
+      ",",
+    ),
+  );
+}
 export const amata: ServerAdapter = {
   id: "amata",
   claimBlock: "lapis_ore",
@@ -110,6 +144,7 @@ export const amata: ServerAdapter = {
   retreatCommand: "/spawn",
   bedMenu: true,
   authenticate,
+  randomTravel,
   prepare(bot) {
     // These packet corrections apply only to the 26.3 native protocol client.
     if (bot.version !== "26.3") return;

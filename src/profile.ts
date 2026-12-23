@@ -14,6 +14,7 @@ export type Profile = {
     adapter: "vanilla" | "amata";
     register?: boolean;
     acceptResourcePack?: boolean;
+    randomTravel?: boolean;
   };
   username: string;
   persona: string;
@@ -101,6 +102,7 @@ export function validateProfile(p: Profile) {
     ["autoRespawn", p.autoRespawn],
     ["server.register", p.server.register],
     ["server.acceptResourcePack", p.server.acceptResourcePack],
+    ["server.randomTravel", p.server.randomTravel],
   ] as const)
     if (value !== undefined && typeof value !== "boolean")
       throw Error(name + " must be true or false");
@@ -129,10 +131,14 @@ export function validateProfile(p: Profile) {
     throw Error("Invalid mode or chat setting");
   if (p.progression && !["basic", "iron", "diamond"].includes(p.progression))
     throw Error("Invalid equipment progression");
-  if (!p.privateWorld && !p.zone)
+  if (!p.privateWorld && !p.zone && !p.server.randomTravel)
     throw Error(
-      "Specify an authorized zone for a shared world, or explicitly select a private world",
+      "Specify an authorized zone for a shared world, set server.randomTravel for a fresh random area, or explicitly select a private world",
     );
+  if (p.zone && p.server.randomTravel)
+    throw Error("randomTravel cannot be combined with a fixed zone");
+  if (p.land && p.server.randomTravel)
+    throw Error("randomTravel cannot be combined with fixed land permissions");
   if (p.zone) {
     const { travel, build, mine, home, dimension } = p.zone;
     if (

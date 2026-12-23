@@ -8,5 +8,6 @@ export interface ServerAdapter {
   bedMenu?: boolean;
   prepare?: (bot: Bot) => void;
   authenticate?: (bot: Bot, register: boolean) => Promise<void>;
+  randomTravel?: (bot: Bot) => Promise<void>;
 }
 export const vanilla: ServerAdapter = { id: "vanilla" };

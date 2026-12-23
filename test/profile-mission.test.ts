@@ -6,6 +6,8 @@ import { configureProvider, makeProvider } from "../src/ai-provider.ts";
 import { parseMissionChoice, planMission } from "../src/mission.ts";
 import { runtimePath } from "../src/runtime-state.ts";
 import { permitted } from "../src/land.ts";
+import { inside, pos, zoneAround } from "../src/world.ts";
+import { waitForRandomTravel } from "../src/servers/amata.ts";
 import { Vec3 } from "vec3";
 
 const sample = JSON.parse(
@@ -34,6 +36,59 @@ test("profiles require a user goal, model, and explicit permissions", () => {
   );
   assert.throws(() => profilePath("../other"));
   assert.ok(profilePath("one") !== profilePath("two"));
+});
+test("a shared profile may begin with verified random travel and a bounded landing zone", () => {
+  const shared: Profile = {
+    ...sample,
+    privateWorld: false,
+    server: { ...sample.server, adapter: "amata", randomTravel: true },
+  };
+  const zone = zoneAround([100, 64, 200], 63, "overworld", -64, 319);
+  assert.equal(validateProfile(shared).server.randomTravel, true);
+  assert.throws(
+    () => validateProfile({ ...shared, zone }),
+    /fixed zone/,
+  );
+  assert.throws(
+    () => validateProfile({ ...shared, land: { protected: [], forest: [], quarry: [], estate: [] } }),
+    /fixed land/,
+  );
+  assert.throws(
+    () => validateProfile({ ...shared, server: { ...sample.server, randomTravel: "yes" as never } }),
+    /true or false/,
+  );
+  assert.equal(zone.dimension, "overworld");
+  assert.ok(inside(zone.travel, pos([100, 64, 200])));
+  assert.ok(inside(zone.build, pos([100, 15, 200])));
+  assert.ok(!inside(zone.build, pos([100, 135, 200])));
+  assert.ok(inside(zone.travel, pos([zone.build[0], 64, zone.build[2]])));
+  assert.ok(inside(zone.mine, pos([zone.build[3], 64, zone.build[5]])));
+});
+test("random travel requires an observed world transition before confirming", async () => {
+  const position = { x: 0, y: 70, z: 0, clone() { return { ...this }; } };
+  const bot = {
+    entity: { position },
+    game: { dimension: "overworld" },
+  } as unknown as Parameters<typeof waitForRandomTravel>[0];
+  await assert.rejects(
+    waitForRandomTravel(bot, position, "overworld", 150),
+    /not confirmed/,
+  );
+  const moving = {
+    entity: { position: { x: 0, y: 70, z: 0, clone() { return { ...this }; } } },
+    game: { dimension: "overworld" },
+  };
+  const pending = waitForRandomTravel(
+    moving as unknown as Parameters<typeof waitForRandomTravel>[0],
+    { x: 0, y: 70, z: 0 },
+    "overworld",
+    1000,
+  );
+  setTimeout(() => {
+    moving.entity.position = { x: 120, y: 70, z: 30, clone() { return { ...this }; } };
+  }, 30);
+  const landed = await pending;
+  assert.equal(landed.x, 120);
 });
 test("a model can plan executable tasks but cannot invent commands", async () => {
   configureProvider(async ({ prompt, model }) => {

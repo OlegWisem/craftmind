@@ -23,6 +23,30 @@ export type Config = {
   dashboardPort: number;
   login: null | { title: string; items: string[] };
 };
+export function zoneAround(
+  center: Point,
+  surface: number,
+  dimension: string,
+  floor: number,
+  top: number,
+) {
+  const [x, y, z] = center;
+  const box = (radius: number, lower: number, upper: number): Box => [
+    x - radius,
+    Math.max(floor, lower),
+    z - radius,
+    x + radius,
+    Math.min(top, upper),
+    z + radius,
+  ];
+  return {
+    travel: box(256, floor, top),
+    mine: box(192, floor, top),
+    build: box(128, surface - 48, surface + 64),
+    home: [x, y, z] as Point,
+    dimension,
+  } satisfies Zone;
+}
 export const pos = (p: Point) => new Vec3(...p);
 export const xyz = (v: Vec3): Point => [
   Math.floor(v.x),
