@@ -131,6 +131,37 @@ test("a model can plan executable tasks but cannot invent commands", async () =>
     ),
   );
 });
+test("mission planning retries a malformed model reply without leaking special tokens", async () => {
+  let calls = 0;
+  configureProvider(async ({ prompt }) => {
+    calls++;
+    if (calls === 1) return { message: '<｜DSML｜ invalid' };
+    assert.match(prompt, /previous reply was not valid JSON/);
+    return {
+      message: JSON.stringify({
+        kind: "task",
+        decision,
+        reason: "Gather logs",
+      }),
+    };
+  });
+  try {
+    const choice = await planMission({ goal: "test" }, "provider/model", false);
+    assert.equal(calls, 2);
+    assert.equal(choice.kind, "task");
+  } finally {
+    configureProvider(undefined);
+  }
+  configureProvider(async () => ({ message: "<｜DSML｜ still bad" }));
+  try {
+    await assert.rejects(
+      planMission({ goal: "test" }, "provider/model", false),
+      /^Error: invalid model response$/,
+    );
+  } finally {
+    configureProvider(undefined);
+  }
+});
 test("command AI provider receives the prompt and requested model", async () => {
   const provider = await makeProvider({
     kind: "command",

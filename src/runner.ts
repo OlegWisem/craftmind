@@ -459,13 +459,15 @@ export async function runProfile(profile: Profile) {
                 try {
                   await server.graveTeleport(b, death.position);
                   teleported = true;
+                  await b.waitForChunksToLoad();
+                  await delay(1200);
                 } catch (teleportError) {
                   record("recovery", String(teleportError));
                 }
               }
               if (!teleported)
                 await skills.go(new pf.goals.GoalNear(...death.position, 5));
-              const grave =
+              const findGrave = () =>
                 server.id === "amata"
                   ? recentGrave(
                       home.ownGraves(48),
@@ -475,6 +477,12 @@ export async function runProfile(profile: Profile) {
                         !permitted(permissions, p, "home"),
                     )
                   : undefined;
+              let grave = findGrave();
+              if (server.id === "amata" && !grave)
+                for (let i = 0; i < 8 && !grave; i++) {
+                  await delay(500);
+                  grave = findGrave();
+                }
               if (grave?.chest) {
                 const result = await home.recoverGrave(
                   grave.chest,
@@ -483,7 +491,10 @@ export async function runProfile(profile: Profile) {
                 );
                 outcome = result.remaining > 0 ? "failed" : "recovered";
               } else {
+                const before = JSON.stringify(inventory(b));
                 await home.collectDropsNear(where, 8, safe);
+                if (JSON.stringify(inventory(b)) === before)
+                  throw Error("grave location not confirmed");
                 outcome = "recovered";
               }
             } else outcome = "unsafe";
@@ -658,7 +669,12 @@ export async function runProfile(profile: Profile) {
         }
       } catch (e) {
         if (shutdown || paused) continue;
-        error = e instanceof Error ? e.message : String(e);
+        const raw = e instanceof Error ? e.message : String(e);
+        if (death && Date.now() - death.at < 15000 && /ABORT_ERR|aborted/i.test(raw))
+          continue;
+        error = /Unexpected token|not valid JSON|invalid model response/i.test(raw)
+          ? "invalid model response"
+          : raw.replace(/[<>｜]/g, "").slice(0, 200);
         console.log("MISSION_RETRY", error);
         record("failure", error);
         if (mission.task && ++mission.task.failures >= 3) {
