@@ -7896,11 +7896,21 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       if (insideRoom()) await leaveRoom();
       await planHouse();
     }
+    let lastResult = "";
+    let repeats = 0;
     while (Date.now() < end && !home.halted && plannedHouse()?.status === "building") {
       s.check();
       if (dusk(b.time.timeOfDay)) throw Error("house work waits for daylight");
       if (b.food < 16) await s.eat();
-      console.log("HOUSE_WORK", await workOnHouse());
+      const result = await workOnHouse();
+      console.log("HOUSE_WORK", result);
+      if (result === lastResult) {
+        if (++repeats >= 3) throw Error("house stalled: " + result);
+      } else {
+        lastResult = result ?? "";
+        repeats = 0;
+      }
+      await delay(250);
     }
   }
 
