@@ -21,7 +21,7 @@ import {
 } from "./world.ts";
 import type { Job } from "./store.ts";
 import { hostile } from "./survival-policy.ts";
-import { openPassage, walkGoal } from "./walk.ts";
+import { farmSafeStep, openPassage, walkGoal } from "./walk.ts";
 const { goals, Movements } = pf;
 const up = new Vec3(0, 1, 0);
 const directions = [
@@ -131,7 +131,11 @@ export class Skills {
     };
     const neighbors = m.getNeighbors.bind(m);
     m.getNeighbors = (node) =>
-      neighbors(node).filter((n) => inside(z.travel, new Vec3(n.x, n.y, n.z)));
+      neighbors(node).filter(
+        (n) =>
+          inside(z.travel, new Vec3(n.x, n.y, n.z)) &&
+          farmSafeStep(b, node, n),
+      );
     b.pathfinder.setMovements(m);
   }
   check() {

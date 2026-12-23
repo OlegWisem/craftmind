@@ -97,7 +97,7 @@ import {
 } from "./land.ts";
 import { alignTo, face, walkGoal } from "./walk.ts";
 import { entityTexts } from "./graves.ts";
-import { isNight, durable } from "./survival-policy.ts";
+import { isNight, durable, hostile } from "./survival-policy.ts";
 import { safeBed } from "./defense.ts";
 import { eatOnce } from "./meal.ts";
 import { optionalFoodTripDue } from "./food-policy.ts";
@@ -1028,22 +1028,29 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   async function leaveRoom() {
     return safeTask(exitInner);
   }
-  async function closeDoorInside() {
+  async function setDoorFromInside(open: boolean) {
     const block = b.blockAt(door);
-    if (!block || String(block.getProperties?.().open) !== "true") return true;
-    // Do not call s.check() here: the night shelter path also runs from the
-    // defense resolver while the guard is intentionally paused.
+    if (!block || String(block.getProperties?.().open) === String(open))
+      return String(block?.getProperties?.().open) === String(open);
+    // Do not call s.check() here: the shelter path also runs from the defense
+    // resolver while the guard is intentionally paused.
     try {
       await alignTo(b, door.x + 0.5, door.z + 1.45, () => {}, 0.15, 4000);
     } catch {}
     const current = b.blockAt(door);
-    if (current && String(current.getProperties?.().open) === "true") {
+    if (current && String(current.getProperties?.().open) !== String(open)) {
       try {
         await b.activateBlock(current);
         await delay(450);
       } catch {}
     }
-    return String(b.blockAt(door)?.getProperties?.().open) !== "true";
+    return String(b.blockAt(door)?.getProperties?.().open) === String(open);
+  }
+  async function closeDoorInside() {
+    return await setDoorFromInside(false);
+  }
+  async function openDoorInside() {
+    return await setDoorFromInside(true);
   }
   async function shelterAtHome() {
     if (rebuilding || !home.ready() || home.halted) return false;
@@ -1055,9 +1062,15 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         return false;
       }
       await delay(200);
+      if (!insideRoom()) return false;
+      await closeDoorInside();
+      return true;
     }
-    if (!insideRoom()) return false;
-    return await closeDoorInside();
+    // Already inside: only an actually open door is a shelter change. Never
+    // report "sheltered" repeatedly while a visible mob stays outside.
+    if (String(b.blockAt(door)?.getProperties?.().open) === "true")
+      return await closeDoorInside();
+    return false;
   }
   async function craftInner(name: string) {
     refreshStations();
@@ -7966,7 +7979,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       huntAfter = journey.delays.get("hunt-check") ?? 0,
       sleepAfter = journey.delays.get("sleep-check") ?? 0,
       picksAfter = 0,
-      cave = false;
+      cave = false,
+      threatHoldSince = 0;
     const packedMeals = () => b.inventory.items().reduce(
       (n, item) => n + (food.has(item.name) ? item.count : 0), 0);
     const mealCount = () =>
@@ -7993,6 +8007,18 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       !Object.keys(cookedFrom).some((n) => s.count(n) > 0) &&
       !Object.entries(bank).some(([n, c]) => c > 0 && (food.has(n) || n === "rotten_flesh" || n in cookedFrom)) &&
       (bank.wheat ?? 0) + s.count("wheat") < 3;
+    const hostileNearBase = (radius: number) => {
+      if (rebuilding) return undefined;
+      const center = base.offset(0.5, 1, 0.5);
+      return Object.values(b.entities).find(
+        (e) =>
+          e.isValid &&
+          e !== b.entity &&
+          e.type !== "player" &&
+          hostile.test(e.name ?? "") &&
+          e.position.distanceTo(center) <= radius,
+      );
+    };
     const kitBlocked = journey.delays;
     const kitReady = (key: string) => (kitBlocked.get(key) ?? 0) <= Date.now();
     const kitDelay = (key: string, ms = 60000) =>
@@ -9443,6 +9469,19 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         watch.tick();
         s.check();
         refreshStations();
+        // /home lands on the bed, but a previous exit or interruption may
+        // have left the door open. Close it while it is safe to do so.
+        if (
+          mode === "auto" &&
+          !rebuilding &&
+          insideRoom() &&
+          !s.threat() &&
+          String(b.blockAt(door)?.getProperties?.().open) === "true"
+        ) {
+          try {
+            await closeDoorInside();
+          } catch {}
+        }
         // Night at home: sleep before choosing another action. Without this a
         // failing mine/new-mine loop can keep the bot on the surface until a
         // zombie kills it beside its own bed.
@@ -9637,6 +9676,34 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           // home tasks (forge, storage, farm) instead of idling until dawn.
           nightHold = true;
         }
+        // A creeper or other hostile waiting at the door cannot be left
+        // through the same door: stay behind the closed walls for a while
+        // instead of opening-closing it in a loop until the mob explodes.
+        if (mode === "auto" && sheltered() && !rebuilding) {
+          const threat = hostileNearBase(12);
+          if (threat) {
+            threatHoldSince ||= Date.now();
+            if (Date.now() - threatHoldSince < 15000) {
+              try {
+                await dress();
+              } catch {}
+              if (b.food < 20 && selectFood(b)) {
+                try {
+                  await s.eat();
+                  continue;
+                } catch {}
+              }
+              if (s.count("wheat") >= 3 && packedMeals() < 8) {
+                try {
+                  await craft("bread");
+                  continue;
+                } catch {}
+              }
+              await delay(500);
+              continue;
+            }
+          } else threatHoldSince = 0;
+        } else threatHoldSince = 0;
         if (priority === "pick" && diamondPick()) return;
         if (priority === "diamondGear" && !readyDiamondGear()) return;
         if (order && (!state.diamondOre || order.job.target == null)) {
@@ -11456,7 +11523,14 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     },
     () => !safeWork,
     {
-      shelter: async () => {
+      shelter: async (target: { position?: Vec3 } | undefined) => {
+        // A mob that got inside cannot be escaped by teleporting back home;
+        // open the door so the normal escape path can leave the house.
+        if (target?.position && insideRoomAt(target.position)) {
+          if (insideRoom()) await openDoorInside();
+          return false;
+        }
+        if (!dusk(b.time.timeOfDay)) return false;
         const hidden = await shelterAtHome();
         if (hidden) {
           console.log("SHELTER_HOME", xyz(b.entity.position), b.time.timeOfDay);

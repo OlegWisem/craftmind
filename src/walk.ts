@@ -41,6 +41,48 @@ function angleDiff(a: number, b: number) {
   return d;
 }
 
+/** Yaw toward the next path node. When a node is nearly directly below or
+ * above the bot the horizontal vector is too small to define a direction;
+ * keep looking along the following node instead of spinning to an arbitrary
+ * angle. */
+export function steeringYaw(
+  p: { x: number; z: number },
+  node: { x: number; z: number },
+  next?: { x: number; z: number },
+) {
+  const dx = node.x - p.x;
+  const dz = node.z - p.z;
+  if (Math.hypot(dx, dz) > 0.12) return Math.atan2(-dx, -dz);
+  if (next) {
+    const nx = next.x - p.x;
+    const nz = next.z - p.z;
+    if (Math.hypot(nx, nz) > 0.2) return Math.atan2(-nx, -nz);
+  }
+  return undefined;
+}
+
+/** Farmland is destroyed by landing on it from a jump or a fall. Same-level
+ * walking between plots is safe, so only reject vertical transitions onto or
+ * off a farmland support block. */
+export function farmSafeStep(
+  b: Bot,
+  from: { x: number; y: number; z: number },
+  to: { x: number; y: number; z: number },
+) {
+  const farmland = (n: { x: number; y: number; z: number }) =>
+    b.blockAt(
+      new Vec3(Math.floor(n.x), Math.floor(n.y) - 1, Math.floor(n.z)),
+      false,
+    )?.name === "farmland";
+  const fromFarm = farmland(from);
+  const toFarm = farmland(to);
+  if (!fromFarm && !toFarm) return true;
+  // Jumping/falling onto a plot, or jumping off one, tramples it.
+  if (toFarm && Math.abs(to.y - from.y) > 0.01) return false;
+  if (fromFarm && to.y > from.y + 0.01) return false;
+  return true;
+}
+
 // The server answers combined movement+rotation packets with position
 // corrections. Rotate only while standing still, then walk with fixed yaw so
 // every moving tick sends a plain position update.
@@ -83,6 +125,7 @@ async function walkNode(
   deadline: number,
   stop?: () => boolean,
   sprint = false,
+  next?: { x: number; y: number; z: number },
 ) {
   let best = Number.POSITIVE_INFINITY;
   let bestAt = Date.now();
@@ -106,7 +149,19 @@ async function walkNode(
     const h = Math.hypot(dx, dz);
     const dy = node.y - p.y;
     const inLadder = climbable(feet?.name) || climbable(b.blockAt(p.offset(0, 1, 0).floored())?.name);
-    if (h <= 0.38 && Math.abs(dy) <= (ladder && dy > 0 ? 0.15 : 0.75)) return;
+    const grounded = b.entity.onGround !== false;
+    const inWater = (b.entity as unknown as { isInWater?: boolean }).isInWater;
+    const water = !!inWater || feet?.name === "water";
+    // A drop is complete only after landing: returning while still falling
+    // made the next node turn the bot around in mid-air.
+    if (
+      h <= 0.38 &&
+      Math.abs(dy) <= (ladder && dy > 0 ? 0.15 : 0.75) &&
+      (dy >= -0.05 || grounded || !!ladder || water)
+    ) {
+      b.setControlState("sneak", false);
+      return;
+    }
     if (Date.now() > deadline) throw Error("path timeout");
     if (Date.now() - started > 7000) {
       throw new WalkStall("walk stalled at " + p);
@@ -120,8 +175,14 @@ async function walkNode(
       await delay(50);
       continue;
     }
-    const yaw = Math.atan2(-dx, -dz);
-    if (Math.abs(angleDiff(yaw, b.entity.yaw)) > 0.12) {
+    // Turn only with firm footing. While falling keep the current heading
+    // toward the landing spot instead of spinning mid-air.
+    const yaw = steeringYaw(p, node, next);
+    if (
+      (grounded || !!ladder || water) &&
+      yaw !== undefined &&
+      Math.abs(angleDiff(yaw, b.entity.yaw)) > 0.12
+    ) {
       b.clearControlStates();
       await delay(100);
       await b.look(yaw, 0, true);
@@ -134,15 +195,77 @@ async function walkNode(
       best = h;
       bestAt = Date.now();
     }
-    if (Date.now() - bestAt > 1400) {
+    const stall = () => {
       const ahead = p.offset(Math.sign(Math.round(dx)), 0, Math.sign(Math.round(dz))).floored();
       throw new WalkStall("walk stuck at " + p + " to " + [node.x, node.y, node.z].map((v) => Math.round(v * 100) / 100) +
         " ahead " + [0, 1, 2].map((y) => b.blockAt(ahead.offset(0, y, 0), false)?.name) + " above " + b.blockAt(p.floored().offset(0, 2, 0), false)?.name);
+    };
+    // While falling keep the current heading and let momentum carry the bot
+    // to the landing block; steering or running in mid-air overshoots the
+    // path node and causes a visible turnaround on landing.
+    if (dy < -0.5 && !grounded && !ladder && !water) {
+      b.setControlState("sneak", false);
+      b.setControlState("sprint", false);
+      b.setControlState("jump", false);
+      b.setControlState("forward", false);
+      await delay(50);
+      continue;
     }
-    const inWater = (b.entity as unknown as { isInWater?: boolean }).isInWater;
-    const water = !!inWater || feet?.name === "water";
-    const jump = water || (inLadder && dy > 0.05) || (dy > 0.5 && b.entity.onGround);
-    b.setControlState("sprint", sprint && h > 1.4 && !water && dy <= 0.5 && b.food >= 15);
+    // Descending a full block: sneak up to the edge, then take a short
+    // low-speed step off it while still facing the landing direction.
+    if (dy < -0.75 && grounded && !ladder && !water) {
+      const dirX = h > 0.12 ? dx / h : -Math.sin(b.entity.yaw);
+      const dirZ = h > 0.12 ? dz / h : -Math.cos(b.entity.yaw);
+      const ahead = new Vec3(
+        Math.floor(p.x + dirX * 0.35),
+        Math.floor(p.y - 0.05),
+        Math.floor(p.z + dirZ * 0.35),
+      );
+      const aheadBlock = b.blockAt(ahead, false);
+      const edge =
+        !aheadBlock ||
+        aheadBlock.name === "air" ||
+        aheadBlock.name === "cave_air" ||
+        aheadBlock.boundingBox === "empty";
+      if (!edge && h > 0.15) {
+        if (Date.now() - bestAt > 1400) stall();
+        b.setControlState("sneak", true);
+        b.setControlState("sprint", false);
+        b.setControlState("jump", false);
+        b.setControlState("forward", true);
+        await delay(50);
+        continue;
+      }
+      if (Date.now() - bestAt > 2500) stall();
+      b.setControlState("sneak", false);
+      b.setControlState("sprint", false);
+      b.setControlState("jump", false);
+      b.setControlState("forward", true);
+      await delay(45);
+      b.setControlState("forward", false);
+      await delay(35);
+      continue;
+    }
+    if (Date.now() - bestAt > 1400) stall();
+    const supportAt = (q: { x: number; y: number; z: number }) =>
+      b.blockAt(
+        new Vec3(Math.floor(q.x), Math.floor(q.y - 0.05), Math.floor(q.z)),
+        false,
+      )?.name;
+    // Never jump on or off farmland: jumping destroys the plot and crop.
+    const fragile =
+      supportAt(p) === "farmland" ||
+      b.blockAt(target, false)?.name === "farmland" ||
+      b.blockAt(target.offset(0, 1, 0), false)?.name === "farmland" ||
+      supportAt(node) === "farmland";
+    const jump =
+      water ||
+      (inLadder && dy > 0.05) ||
+      (dy > 0.5 && b.entity.onGround && !fragile);
+    b.setControlState(
+      "sprint",
+      sprint && h > 1.4 && !water && dy >= -0.05 && dy <= 0.5 && b.food >= 15,
+    );
     b.setControlState("jump", !!jump);
     b.setControlState("forward", true);
     await delay(50);
@@ -171,8 +294,9 @@ export function groundStep(b: Bot): NonNullable<WalkOptions["canStep"]> {
     return [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([x, z]) =>
       ![0, -1, -2, -3, -4].every((y) => open(p.offset(x, y, z))));
   };
-  return (_from, to) => {
+  return (from, to) => {
     if (to.toBreak.length || to.toPlace.length || to.parkour) return false;
+    if (!farmSafeStep(b, from, to)) return false;
     const p = new Vec3(Math.floor(to.x), Math.ceil(to.y), Math.floor(to.z)), key = String(p);
     let ok = known.get(key);
     if (ok === undefined) known.set(key, ok = safe(p));
@@ -289,8 +413,16 @@ export async function walkGoal(
           const corner = attempts ? aroundCorner(b, node) : undefined;
           const move = (p: Vec3) => ({ x: p.x, y: p.y, z: p.z, toBreak: [], toPlace: [] }) as unknown as pf.Move;
           if (corner && (!opts.canStep || opts.canStep(move(b.entity.position.floored()), move(corner.floored()))))
-            await walkNode(b, corner, check, deadline, opts.stop);
-          await walkNode(b, node, check, deadline, opts.stop, opts.sprint);
+            await walkNode(b, corner, check, deadline, opts.stop, false, node);
+          await walkNode(
+            b,
+            node,
+            check,
+            deadline,
+            opts.stop,
+            opts.sprint,
+            result.path[i + 1],
+          );
           if (goal.isEnd(b.entity.position.floored() as unknown as pf.Move)) {
             return;
           }

@@ -30,7 +30,7 @@ import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-stor
 import type { Decision } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
-import { groundStep, walkGoal } from "./walk.ts";
+import { farmSafeStep, groundStep, walkGoal } from "./walk.ts";
 import { entityTexts, isOwnGrave } from "./graves.ts";
 import type { Job } from "./store.ts";
 import type { NightPolicy } from "./night-policy.ts";
@@ -1748,6 +1748,9 @@ export class HomesteadBot {
     ];
     moves.exclusionAreasBreak = [() => 100];
     moves.exclusionAreasPlace = [() => 100];
+    const rawNeighbors = moves.getNeighbors.bind(moves);
+    moves.getNeighbors = (node) =>
+      rawNeighbors(node).filter((n) => farmSafeStep(b, node, n));
     const previous = b.pathfinder.movements;
     b.pathfinder.setMovements(moves);
     try {

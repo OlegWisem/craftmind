@@ -283,7 +283,11 @@ export function guard(
     console.log("RETREAT", b.health);
   }
   function route(goal: InstanceType<typeof goals.GoalNear>, approach: boolean) {
-    const result = b.pathfinder.getPathTo(b.pathfinder.movements, goal, 45);
+    const result = b.pathfinder.getPathTo(
+      b.pathfinder.movements,
+      goal,
+      approach ? 45 : 80,
+    );
     if (result.status !== "success" || !result.path.length) return;
     if (!safePath(result.path, approach)) return;
     const last = result.path.at(-1)!;
@@ -339,7 +343,9 @@ export function guard(
           [(dx-dz)*0.71,(dz+dx)*0.71],
           [(dx+dz)*0.71,(dz-dx)*0.71],
         ].flatMap(([x, z]) =>
-          [5, 3, 2].map((d) => origin.offset(x * d, 0, z * d)),
+          (target.name === "creeper" ? [8, 5, 3, 2] : [5, 3, 2]).map((d) =>
+            origin.offset(x * d, 0, z * d),
+          ),
         );
     const seekCover =
       !approach && (ranged.test(target.name ?? "") || target.type === "player");
@@ -371,12 +377,31 @@ export function guard(
           if (!active() || escaped || !target.isValid) throw Error("stopped");
           const distance = target.position.distanceTo(b.entity.position);
           const state = assess();
+          if (approach) {
+            if (distance <= 2.8 || state.action !== "engage")
+              throw Error("stopped");
+            return;
+          }
+          if (target.name !== "creeper") {
+            if (
+              state.target !== target ||
+              state.action === "work" ||
+              (state.action === "defend" && !b.currentWindow)
+            )
+              throw Error("stopped");
+            return;
+          }
+          // Creepers follow continuously at just under their alert radius.
+          // Keep sprinting until well outside it or behind cover instead of
+          // stopping at the first frame where the alarm drops.
+          const safeDistance = 18;
           if (
-            state.target !== target ||
-            (approach
-              ? distance <= 2.8 || state.action !== "engage"
-              : state.action === "work" ||
-                (state.action === "defend" && !b.currentWindow))
+            distance >= safeDistance ||
+            (!visibleFrom(b.entity.position, target) && distance >= 6) ||
+            (state.action === "defend" && !b.currentWindow) ||
+            (state.target &&
+              state.target !== target &&
+              state.action !== "escape")
           )
             throw Error("stopped");
         },

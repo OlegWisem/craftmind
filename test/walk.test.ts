@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
-import { walkGoal, pathStartNode, passagePosition } from "../src/walk.ts";
+import {
+  walkGoal,
+  pathStartNode,
+  passagePosition,
+  farmSafeStep,
+  steeringYaw,
+} from "../src/walk.ts";
 
 function fixture(status: string) {
   const calls = { paths: 0, movements: 0, cleared: 0 };
@@ -197,6 +203,122 @@ test("ascending a ladder holds jump instead of rotating towards a wall", async (
   };
   await walkGoal(b, new pf.goals.GoalBlock(0, 13, 0), () => {});
   assert.equal(jumps, 4);
+});
+
+test("farmland blocks jumps and falls but allows flat walking", () => {
+  const blocks = new Map([
+    [new Vec3(0, 9, 0).toString(), "farmland"],
+    [new Vec3(1, 9, 0).toString(), "dirt"],
+    [new Vec3(2, 10, 0).toString(), "farmland"],
+    [new Vec3(2, 8, 0).toString(), "farmland"],
+  ]);
+  const b = {
+    blockAt: (p: Vec3) => ({
+      name: blocks.get(p.toString()) ?? "air",
+      boundingBox: "block",
+    }),
+  } as unknown as Bot;
+  // Flat walking between a plot and normal ground is harmless.
+  assert.equal(farmSafeStep(b, { x: 0, y: 10, z: 0 }, { x: 1, y: 10, z: 0 }), true);
+  assert.equal(farmSafeStep(b, { x: 1, y: 10, z: 0 }, { x: 0, y: 10, z: 0 }), true);
+  // Jumping onto a plot, jumping off it, and dropping onto it are rejected.
+  assert.equal(farmSafeStep(b, { x: 1, y: 10, z: 0 }, { x: 2, y: 11, z: 0 }), false);
+  assert.equal(farmSafeStep(b, { x: 0, y: 10, z: 0 }, { x: 1, y: 11, z: 0 }), false);
+  assert.equal(farmSafeStep(b, { x: 1, y: 10, z: 0 }, { x: 2, y: 9, z: 0 }), false);
+  // Stepping off a plot onto lower normal ground is safe.
+  assert.equal(farmSafeStep(b, { x: 0, y: 10, z: 0 }, { x: 1, y: 9, z: 0 }), true);
+});
+
+test("a node directly below keeps the lookahead heading instead of spinning", () => {
+  const p = { x: 0.5, z: 0.5 };
+  assert.equal(steeringYaw(p, { x: 0.5, z: 0.5 }), undefined);
+  assert.ok(
+    Math.abs(
+      steeringYaw(p, { x: 0.5, z: 0.5 }, { x: 1.5, z: 0.5 })! +
+        Math.PI / 2,
+    ) < 1e-9,
+  );
+  assert.ok(
+    Math.abs(
+      steeringYaw(p, { x: 0.5, z: -0.5 })! - Math.atan2(-0, 1),
+    ) < 1e-9,
+  );
+});
+
+test("descending waits for landing and does not turn in mid-air", async () => {
+  const self = {
+    position: new Vec3(0.5, 12, 0.5),
+    yaw: -Math.PI / 2,
+    onGround: true,
+    isInWater: false,
+  };
+  let forward = false,
+    sneak = false;
+  const blocks = new Map([
+    [new Vec3(0, 11, 0).toString(), "dirt"],
+    [new Vec3(1, 10, 0).toString(), "dirt"],
+  ]);
+  const looks: number[] = [];
+  const b = {
+    entity: self,
+    pathfinder: {
+      getPathTo: () => ({
+        status: "success",
+        path: [new Vec3(1.5, 11, 0.5)],
+      }),
+    },
+    blockAt: (p: Vec3) => {
+      const name = blocks.get(p.floored().toString()) ?? "air";
+      return {
+        name,
+        type: name === "air" ? 0 : 1,
+        boundingBox: name === "air" ? "empty" : "block",
+      };
+    },
+    clearControlStates() {
+      forward = false;
+      sneak = false;
+    },
+    setControlState(key: string, on: boolean) {
+      if (key === "forward") forward = on;
+      if (key === "sneak") sneak = on;
+    },
+    look(yaw: number) {
+      looks.push(yaw);
+      self.yaw = yaw;
+      return Promise.resolve();
+    },
+  };
+  const physics = setInterval(() => {
+    const p = self.position;
+    if (self.onGround) {
+      if (!forward) return;
+      const step = sneak ? 0.02 : 0.05;
+      const nx = p.x + step;
+      const support =
+        (blocks.get(new Vec3(Math.floor(nx), Math.floor(p.y - 0.05), 0).toString()) ?? "air") !==
+        "air";
+      if (!sneak || support) p.x = nx;
+      if (!support) self.onGround = false;
+    } else {
+      if (forward) p.x += 0.005;
+      p.y = Math.max(11, p.y - 0.08);
+      if (p.y <= 11.001) self.onGround = true;
+    }
+  }, 4);
+  try {
+    await walkGoal(
+      b as unknown as Bot,
+      new pf.goals.GoalBlock(1, 11, 0),
+      () => {},
+      { timeoutMs: 5000 },
+    );
+  } finally {
+    clearInterval(physics);
+  }
+  assert.equal(self.onGround, true);
+  assert.ok(Math.abs(self.position.y - 11) < 0.01);
+  assert.deepEqual(looks, []);
 });
 
 test("open passage nodes sit on the ground instead of on a vertical plate", () => {
