@@ -109,6 +109,7 @@ import {
   mineFloorReader,
   mineFaceHazard,
   freshMinePath,
+  savedFreshStartValid,
   mineRoute,
   mineCells,
   torchNeeded,
@@ -914,6 +915,20 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     if (b.blockAt(door)?.getProperties().open !== open)
       throw Error("door did not move");
   }
+  function doorAimX() {
+    let aimX = door.x + 0.5;
+    const doorBlock = b.blockAt(door);
+    for (const shape of doorBlock?.shapes ?? []) {
+      const [x1, , , x2] = shape;
+      if (x2 - x1 < 0.99) {
+        // The open leaf occupies one side edge of the doorway; aim through
+        // the middle of the remaining free width, away from its collision.
+        const free = x1 > 0.5 ? x1 / 2 : (x2 + 1) / 2;
+        aimX = door.x + free;
+      }
+    }
+    return aimX;
+  }
   async function enterInner() {
     // A replacement has no legacy doorway. Each station and chest has its
     // own approach; a cached "inside" coordinate no longer proves shelter.
@@ -943,19 +958,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       // Aim through the middle of the free part and align tightly before
       // walking straight in; combined motion+look packets are rejected by the
       // server with position corrections, so yaw stays fixed while moving.
-      let aimX = door.x + 0.5;
-      const doorBlock = b.blockAt(door);
-      for (const shape of doorBlock?.shapes ?? []) {
-        const [x1, , z1, x2, , z2] = shape;
-        if (x2 - x1 < 0.99) {
-          const free = x1 > 0.5 ? x1 / 2 : (1 + x1) / 2;
-          aimX = door.x + free;
-        }
-        if (z2 - z1 < 0.99) {
-          const free = z1 > 0.5 ? z1 / 2 : (1 + z1) / 2;
-          aimX = door.x + free;
-        }
-      }
+      const aimX = doorAimX();
       for (let attempt = 0; attempt < 3; attempt++) {
         await alignTo(
           b,
@@ -999,19 +1002,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   async function exitInner() {
     if (!insideRoom()) return;
     if (!b.blockAt(door)?.getProperties().open) await toggle(true);
-    let aimX = door.x + 0.5;
-    const doorBlock = b.blockAt(door);
-    for (const shape of doorBlock?.shapes ?? []) {
-      const [x1, , z1, x2, , z2] = shape;
-      if (x2 - x1 < 0.99) {
-        const free = x1 > 0.5 ? x1 / 2 : (1 + x1) / 2;
-        aimX = door.x + free;
-      }
-      if (z2 - z1 < 0.99) {
-        const free = z1 > 0.5 ? z1 / 2 : (1 + z1) / 2;
-        aimX = door.x + free;
-      }
-    }
+    const aimX = doorAimX();
     for (let attempt = 0; attempt < 3 && insideRoom(); attempt++) {
       await alignTo(b, aimX, door.z + 1.6, () => s.check(), 0.075, 7000);
       if (!b.blockAt(door)?.getProperties().open) await toggle(true);
@@ -1030,11 +1021,43 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       }
       await delay(220);
     }
-    if (insideRoom()) throw Error("exit blocked");
+    if (insideRoom() || b.entity.position.z >= door.z - 0.1)
+      throw Error("exit blocked");
     if (b.blockAt(door)?.getProperties().open) await toggle(false);
   }
   async function leaveRoom() {
     return safeTask(exitInner);
+  }
+  async function closeDoorInside() {
+    const block = b.blockAt(door);
+    if (!block || String(block.getProperties?.().open) !== "true") return true;
+    // Do not call s.check() here: the night shelter path also runs from the
+    // defense resolver while the guard is intentionally paused.
+    try {
+      await alignTo(b, door.x + 0.5, door.z + 1.45, () => {}, 0.15, 4000);
+    } catch {}
+    const current = b.blockAt(door);
+    if (current && String(current.getProperties?.().open) === "true") {
+      try {
+        await b.activateBlock(current);
+        await delay(450);
+      } catch {}
+    }
+    return String(b.blockAt(door)?.getProperties?.().open) !== "true";
+  }
+  async function shelterAtHome() {
+    if (rebuilding || !home.ready() || home.halted) return false;
+    if (b.entity.position.y < base.y - 7) return false;
+    if (!insideRoom()) {
+      try {
+        await home.returnHome(state);
+      } catch {
+        return false;
+      }
+      await delay(200);
+    }
+    if (!insideRoom()) return false;
+    return await closeDoorInside();
   }
   async function craftInner(name: string) {
     refreshStations();
@@ -4247,14 +4270,14 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       const keyOf = (path: Vec3[]) => "new:" + path[0] + ":" + path[1];
       let path = state.freshMine?.tier === tier ? state.freshMine.path.map(pos) : undefined;
       const savedSurface = !!path && path.length >= 2 && path[0].y > base.y - 9;
-      const savedStartValid = !!path && path.length >= 2 &&
-        mineCells(path[1]).some((p) => natural.test(home.read(p) ?? "") ||
-          (savedSurface && home.read(p) === "grass_block")) &&
-        mineCells(path[1]).every((p) => !protectedFloor.has(p.toString()) &&
-          (pass(p) || ((natural.test(home.read(p) ?? "") ||
-            (savedSurface && home.read(p) === "grass_block")) &&
-            clearArea(areaRead, p, zones, savedSurface))) &&
-          directions.every((d) => !["water", "lava"].includes(home.read(p.plus(d)) ?? "")));
+      const savedStartValid = !!path && savedFreshStartValid(path, home.read, {
+        surface: savedSurface,
+        protectedFloor,
+        natural,
+        pass,
+        clear: (p, surface) => clearArea(areaRead, p, zones, surface),
+        directions,
+      });
       if (path && (path.length < 2 || path.some((p) => !mineBounds(p)) || !savedStartValid)) {
         // A saved staircase whose first step is now blocked (or that never
         // passed the start check) made freshWork retry the same cell forever.
@@ -7919,6 +7942,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const life = home.life;
     const advisor = home.ai;
     const lamp = base.offset(3, 1, 1);
+    const sheltered = () =>
+      insideRoom() &&
+      String(b.blockAt(door)?.getProperties?.().open) !== "true";
     const beds = [base.offset(-1, 0, -1), base.offset(5, 0, -1)];
     const garden = () =>
       beds.find(
@@ -8323,7 +8349,16 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           return true;
         }
       }
-      if (vacant.length && s.count("wheat_seeds") < 8 && !dusk(b.time.timeOfDay)) {
+      // Only forage seeds to start or minimally expand the field. Searching
+      // endlessly for a full eight seeds while several crops already grow
+      // (and a bread reserve exists) starved mining and other work.
+      if (
+        vacant.length &&
+        growing.length < 4 &&
+        s.count("wheat_seeds") < 4 &&
+        mealCount() < 6 &&
+        !dusk(b.time.timeOfDay)
+      ) {
         const grass = b.findBlocks({
           matching: ["short_grass", "tall_grass"].map((n) => b.registry.blocksByName[n]?.id).filter((id) => id != null),
           point: pos(state.site.marker), maxDistance: 14, count: 40,
@@ -9411,9 +9446,35 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         // Night at home: sleep before choosing another action. Without this a
         // failing mine/new-mine loop can keep the bot on the surface until a
         // zombie kills it beside its own bed.
-        if (mode === "auto" && b.time.timeOfDay >= 11000 && b.time.timeOfDay < 23000 &&
-            b.health >= 16 && !s.threat() && b.entity.position.distanceTo(base) <= 20) {
+        if (
+          mode === "auto" &&
+          b.time.timeOfDay >= 11000 &&
+          b.time.timeOfDay < 23000 &&
+          b.health >= 16 &&
+          b.entity.position.distanceTo(base) <= 24 &&
+          (!s.threat() || sheltered())
+        ) {
           if (await sleepThroughNight()) { record("rest", "sleep"); continue; }
+        }
+        if (
+          mode === "auto" &&
+          b.time.timeOfDay >= 11000 &&
+          b.time.timeOfDay < 23000 &&
+          !rebuilding &&
+          b.entity.position.y >= base.y - 7 &&
+          b.entity.position.distanceTo(base) > 20 &&
+          b.entity.position.distanceTo(base) <= 64 &&
+          !s.threat() &&
+          Date.now() >= (journey.delays.get("night-home") ?? 0)
+        ) {
+          journey.delays.set("night-home", Date.now() + 15000);
+          try {
+            record("safety", "night-home");
+            await home.returnHome(state);
+            continue;
+          } catch (error) {
+            console.log("NIGHT_HOME_SKIP", String(error).slice(0, 120));
+          }
         }
         if (
           mode === "auto" &&
@@ -9522,13 +9583,24 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }
         if (
           mode === "auto" &&
-          !s.threat() &&
+          (!s.threat() || insideRoom()) &&
           b.entity.position.y >= base.y - 7 &&
-          b.entity.position.distanceTo(base) <= 16 &&
+          b.entity.position.distanceTo(base) <= 20 &&
           b.time.timeOfDay >= 11000
         ) {
           // Stay at the lit base through dusk/night instead of starting a
           // dangerous evening expedition; bake/farm, then sleep at 12500.
+          if (
+            !rebuilding &&
+            insideRoom() &&
+            String(b.blockAt(door)?.getProperties?.().open) === "true"
+          ) {
+            try {
+              await closeDoorInside();
+            } catch (error) {
+              console.log("NIGHT_DOOR_SKIP", String(error).slice(0, 120));
+            }
+          }
           try {
             await dress();
           } catch {}
@@ -9555,7 +9627,11 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           }
           if(!rebuilding&&!insideRoom()&&!s.threat()&&houseReady("night-entry")){
             houseDelay("night-entry",20000);
-            await enter();
+            try {
+              await enter();
+            } catch (error) {
+              console.log("NIGHT_ENTER_SKIP", String(error).slice(0, 120));
+            }
           }
           // Without a bed the night cannot be skipped. Keep working on safe
           // home tasks (forge, storage, farm) instead of idling until dawn.
@@ -11379,6 +11455,16 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       record("threat", home.activity || "assess", JSON.stringify(info));
     },
     () => !safeWork,
+    {
+      shelter: async () => {
+        const hidden = await shelterAtHome();
+        if (hidden) {
+          console.log("SHELTER_HOME", xyz(b.entity.position), b.time.timeOfDay);
+          record("safety", "shelter");
+        }
+        return hidden;
+      },
+    },
   );
   const stopObservingDrops = observeLatePickups(b, (name) =>
     console.log("ORE_LATE_PICKUP", name));

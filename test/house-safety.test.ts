@@ -74,6 +74,11 @@ test("drowned through water and a mob near the bed prevent sleep even when playe
   watch.close();
   e.name = "zombie";
   assert.equal(safeBed(bot, bed), false);
+  // A distant ranged mob in the yard does not prevent sleeping in a shelter.
+  e.position = new Vec3(12, 0, 0);
+  assert.ok(safeBed(bot, bed));
+  e.position = new Vec3(3, -1, 0);
+  assert.equal(safeBed(bot, bed), false);
   e.isValid = false;
   assert.ok(safeBed(bot, bed));
   bot.health = 14;

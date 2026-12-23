@@ -47,7 +47,10 @@ export function safeBed(bot: Bot, bed: Vec3, menu?: Bot["currentWindow"]) {
   return bot.health >= 16 && (!bot.currentWindow || bot.currentWindow === menu) && !eating(bot) &&
     !Object.values(bot.entities).some((e) => {
       if (!e.isValid || e.type === "player" || !hostile.test(e.name ?? "")) return false;
-      const range = ranged.test(e.name ?? "") ? 20 : 13;
+      // Vanilla sleep safety only considers monsters within eight blocks of
+      // the sleeper. The old 20-block ranged margin kept a full-health player
+      // awake in a closed house whenever a skeleton roamed the yard.
+      const range = 8;
       return e.position.distanceTo(bed) < range ||
         e.position.distanceTo(bot.entity.position) < range;
     });
@@ -136,6 +139,11 @@ export function guard(
   allowed: (p: Vec3) => boolean = () => true,
   onThreat: (info: ThreatInfo) => void = () => {},
   canEat = () => true,
+  options: {
+    /** Last-resort shelter attempt for an escape decision (for example,
+     * returning to a closed house at night). Return true once sheltered. */
+    shelter?: (target: Entity) => Promise<boolean> | boolean;
+  } = {},
 ) {
   const client = b as Bot & { [combatKey]?: Combat };
   const combat: Combat = (client[combatKey] ??= {
@@ -441,6 +449,7 @@ export function guard(
   const end = Date.now() + 10000;
   let escapeMisses = 0;
   let escapeTarget: Entity | undefined;
+  let nextShelter = 0;
   while (active() && !escaped && !closed && Date.now() < end) {
     const state = inspect();
     const { action, target, meal } = state;
@@ -477,6 +486,21 @@ export function guard(
       (!item && target.type !== "player") ||
       b.currentWindow
     ) {
+      if (
+        action === "escape" &&
+        options.shelter &&
+        Date.now() >= nextShelter
+      ) {
+        nextShelter = Date.now() + 2000;
+        try {
+          if (await options.shelter(target)) {
+            escapeMisses = 0;
+            continue;
+          }
+        } catch (error) {
+          console.log("SHELTER_SKIP", String(error).slice(0, 120));
+        }
+      }
       // A failed retreat never grants permission to attack. If a distant
       // non-attacking mob sits where no escape path exists (for example a
       // creeper on the roof or a drowned below the base), calm the alarm for

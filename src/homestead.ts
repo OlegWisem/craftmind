@@ -1118,6 +1118,99 @@ export class HomesteadBot {
     console.log("QUEUED", job.id, goal);
   }
 
+  /** Place the starter front door with its broad face across the wall.
+   * A generic placement pose can stand beside the doorway, which leaves the
+   * door turned 90 degrees and its leaf blocking the one-block passage. */
+  async placeStarterDoor(door: Vec3, name: string, sk: Skills) {
+    const b = this.bot;
+    let lastError: unknown;
+    const approaches = [
+      { feet: door.offset(0, -1, -1), yaw: Math.PI }, // north side, face south
+      { feet: door.offset(0, -1, 1), yaw: 0 }, // south side, face north
+    ];
+    for (const approach of approaches) {
+      if (this.read(door) === name) return;
+      if (
+        !air(this.read(door)) ||
+        !air(this.read(door.offset(0, 1, 0)))
+      )
+        throw Error("doorway obstructed");
+      const item = b.inventory.items().find((i) => i.name === name);
+      if (!item) throw Error("missing " + name);
+      try {
+        await sk.go(
+          new goals.GoalNear(
+            approach.feet.x + 0.5,
+            approach.feet.y,
+            approach.feet.z + 0.5,
+            0.12,
+          ),
+          15000,
+          1800,
+        );
+        const support = b.blockAt(door.offset(0, -1, 0));
+        if (!support || support.boundingBox !== "block")
+          throw Error("door support missing");
+        await b.equip(item, "hand");
+        await delay(140);
+        // Looking at the top face of the floor block sets both the click face
+        // and the horizontal facing used by the server for the door block.
+        await b.lookAt(
+          new Vec3(door.x + 0.5, door.y, door.z + 0.5),
+          true,
+        );
+        await delay(120);
+        sk.check();
+        if (
+          this.read(door) !== "air" ||
+          this.read(door.offset(0, 1, 0)) !== "air" ||
+          b.heldItem?.name !== name
+        )
+          throw Error("door site changed");
+        await b.placeBlock(support, new Vec3(0, 1, 0));
+        await delay(350);
+        const placed = b.blockAt(door);
+        const facing = String(placed?.getProperties?.().facing ?? "");
+        if (
+          placed?.name === name &&
+          (facing === "north" || facing === "south") &&
+          this.read(door.offset(0, 1, 0)) === name
+        )
+          return;
+        // Wrong orientation: recover the item before trying the other side.
+        if (placed?.name === name) {
+          await b.dig(placed, true);
+          await delay(450);
+          const drop = b.nearestEntity(
+            (e) =>
+              e.name === "item" &&
+              e.getDroppedItem?.()?.name === name &&
+              e.position.distanceTo(b.entity.position) < 6,
+          );
+          if (drop) {
+            await sk
+              .go(
+                new goals.GoalNear(
+                  drop.position.x,
+                  drop.position.y,
+                  drop.position.z,
+                  0.4,
+                ),
+                8000,
+                1000,
+              )
+              .catch(() => {});
+            await delay(350);
+          }
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (this.read(door) !== name)
+      throw lastError ?? Error("door placement failed");
+  }
+
   async returnHome(home: Home) {
     const b = this.bot;
     if (!home.respawn || !this.ready() || this.halted)
@@ -1413,9 +1506,7 @@ export class HomesteadBot {
               )
                 throw Error("doorway obstructed");
               if (sk.count(name)) {
-                const front = door.offset(0, -1, -1);
-                await sk.go(new goals.GoalNear(...xyz(front), 1));
-                await sk.place(door, name);
+                await this.placeStarterDoor(door, name, sk);
               } else await sk.craft(name);
               finished = false;
             } else if (this.read(door.offset(0, 1, 0)) !== name)

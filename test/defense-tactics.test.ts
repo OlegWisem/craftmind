@@ -15,7 +15,17 @@ function enemy(name: string, x: number) {
   };
 }
 
-function fight(...enemies: ReturnType<typeof enemy>[]) {
+function fight(
+  ...args: [
+    ...enemies: ReturnType<typeof enemy>[],
+  ]
+) {
+  return fightWith(undefined, ...args);
+}
+function fightWith(
+  shelter: ((target: { isValid: boolean }) => boolean) | undefined,
+  ...enemies: ReturnType<typeof enemy>[]
+) {
   const landings: Vec3[] = [];
   let swings = 0;
   const self = Object.assign(enemy("player", 0), {
@@ -94,6 +104,18 @@ function fight(...enemies: ReturnType<typeof enemy>[]) {
     bot as unknown as Bot,
     () => true,
     () => assert.fail("teleported"),
+    undefined,
+    undefined,
+    undefined,
+    shelter
+      ? {
+          shelter: (target) => {
+            const hidden = shelter(target);
+            if (hidden) target.isValid = false;
+            return hidden;
+          },
+        }
+      : undefined,
   );
   return { watch, bot, landings, swings: () => swings };
 }
@@ -120,6 +142,24 @@ test("break line of sight to a distant archer, ignoring nearby spectators", asyn
       response(20, 20, [{ name, attacker, distance: 11 }], true, 20),
       expected,
     );
+});
+
+test("night shelter can hide from a visible threat without running away", async () => {
+  let sheltered = 0;
+  const { watch, landings, swings } = fightWith(
+    () => {
+      sheltered++;
+      return true;
+    },
+    enemy("skeleton", 12),
+  );
+  watch.tick();
+  await watch.resolve();
+  assert.equal(sheltered, 1);
+  assert.deepEqual(landings, []);
+  assert.equal(swings(), 0);
+  assert.ok(watch.ok());
+  watch.close();
 });
 
 test("several actual attackers prompt retreat, even with a weapon", async () => {

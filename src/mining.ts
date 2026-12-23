@@ -43,6 +43,40 @@ export function mineCells(p: Vec3) {
   return [p, p.offset(0, 1, 0)];
 }
 
+/** A persisted staircase remains valid after its first step has been opened.
+ * Requiring a natural block in path[1] rejected the saved route on the very
+ * next mining slice, so every freshly chosen staircase was discarded after
+ * one cut. Accept either untouched natural ground or an already passable
+ * cell, while still rejecting protected or flooded steps. */
+export function savedFreshStartValid(
+  path: Vec3[],
+  read: (p: Vec3) => string | undefined,
+  options: {
+    surface: boolean;
+    protectedFloor: Set<string>;
+    natural: RegExp;
+    pass: (p: Vec3) => boolean;
+    clear: (p: Vec3, surface: boolean) => boolean;
+    directions: Vec3[];
+  },
+) {
+  if (path.length < 2) return false;
+  const cells = mineCells(path[1]);
+  return cells.every((p) => {
+    if (options.protectedFloor.has(p.toString())) return false;
+    const name = read(p) ?? "";
+    if (!options.pass(p)) {
+      const ground =
+        options.natural.test(name) ||
+        (options.surface && name === "grass_block");
+      if (!ground || !options.clear(p, options.surface)) return false;
+    }
+    return options.directions.every(
+      (d) => !["water", "lava"].includes(read(p.plus(d)) ?? ""),
+    );
+  });
+}
+
 export type TorchSituation = {
   blockLight: number;
   skyLight: number;

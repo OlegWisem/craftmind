@@ -5,7 +5,7 @@ import type { Bot } from "mineflayer";
 import type { Skills } from "../src/skills.ts";
 import { HomesteadBot } from "../src/homestead.ts";
 import { Life, choices, type Options } from "../src/life.ts";
-import { freshMinePath } from "../src/mining.ts";
+import { freshMinePath, savedFreshStartValid } from "../src/mining.ts";
 import { shortfall, storageCapacity } from "../src/expedition.ts";
 import { tendWheat } from "../src/survival.ts";
 
@@ -93,6 +93,41 @@ test("a new shaft descends independently and never crosses its verified limits",
   const alternate = freshMinePath(start, v(-1, 0, 0), 15, allowed, 28, 0);
   assert.equal(alternate[1].y, 33);
   assert.ok(alternate.at(-1)!.x < -20);
+});
+
+test("a fresh staircase stays valid after its first step is dug", () => {
+  const path = [v(0, 64, 0), v(0, 63, 1), v(0, 62, 2)];
+  const blocks = new Map([
+    [path[1].toString(), "grass_block"],
+    [path[1].offset(0, 1, 0).toString(), "air"],
+  ]);
+  const read = (p: Vec3) => blocks.get(p.toString()) ?? "air";
+  const options = {
+    surface: true,
+    protectedFloor: new Set<string>(),
+    natural: /^(stone|dirt|deepslate)$/,
+    pass: (p: Vec3) => ["air", "short_grass"].includes(read(p)),
+    clear: () => true,
+    directions: [v(1, 0, 0), v(-1, 0, 0), v(0, 0, 1), v(0, 0, -1)],
+  };
+  assert.equal(savedFreshStartValid(path, read, options), true);
+  // The first slice cuts the grass step to air; the saved route must survive.
+  blocks.set(path[1].toString(), "air");
+  assert.equal(savedFreshStartValid(path, read, options), true);
+  // A foreign block or protected floor still invalidates the route.
+  blocks.set(path[1].toString(), "oak_planks");
+  assert.equal(savedFreshStartValid(path, read, options), false);
+  blocks.set(path[1].toString(), "air");
+  assert.equal(
+    savedFreshStartValid(path, read, {
+      ...options,
+      protectedFloor: new Set([path[1].offset(0, 1, 0).toString()]),
+    }),
+    false,
+  );
+  // Adjacent water makes the entrance unsafe to keep.
+  blocks.set(path[1].offset(1, 0, 0).toString(), "water");
+  assert.equal(savedFreshStartValid(path, read, options), false);
 });
 
 test("empty pantry does not forbid useful night mining under the owner's risk policy", () => {
