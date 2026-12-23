@@ -3,6 +3,7 @@ import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { HomesteadBot } from "../src/homestead.ts";
+import { noteDepleted } from "../src/survey-store.ts";
 import { workshop as runWorkshop } from "../src/workshop.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeFileSync, statSync, readFileSync } from "node:fs";
@@ -47,6 +48,9 @@ try {
   if (process.argv.includes("--house-probe")) {
     const { houseProbe } = await import("./house-probe.ts");
     await houseProbe(b, cmd);
+  } else if (process.argv.some((a) => a.startsWith("--design-"))) {
+    const { houseDesignLab } = await import("./house-design-lab.ts");
+    await houseDesignLab(b, home, cmd, process.argv.find((a) => a.startsWith("--design-"))!.slice(9));
   } else if (process.argv.includes("--house-runtime")) {
     const { houseRuntimeLab } = await import("./house-runtime-lab.ts");
     await houseRuntimeLab(b, home, cmd);
@@ -198,6 +202,248 @@ try {
       }
     }
     console.log("LIFE_OK", count("iron_pickaxe"), torso(), requests.length);
+  } else if (process.argv.includes("--site-survey")) {
+    // Survey two different surroundings with the real client view.
+    const landFile = "state/default/land.json";
+    const permissions = JSON.parse(readFileSync(landFile, "utf8"));
+    const overlaps = (base: number[], box: number[]) =>
+      base[0] - 2 <= box[3] && base[0] + 4 >= box[0] &&
+      base[2] - 2 <= box[5] && base[2] + 8 >= box[2];
+    await cmd(
+      [
+        "difficulty peaceful",
+        "time set noon",
+        "tp LabAtlas 20.5 -60 20.5",
+      ].join("\n"),
+    );
+    await b.waitForChunksToLoad();
+    // The flat fixture has no trees of its own here.
+    await cmd("fill 34 -60 20 34 -56 20 oak_log");
+    await b.waitForChunksToLoad();
+    await delay(1500);
+    // 1. Birch is wanted but does not grow here.
+    home.preferredWood = "birch";
+    const first = home.survey();
+    assert.ok(first.chosen, JSON.stringify(first.rejected));
+    assert.equal(first.palette.preferredUnavailable, "birch");
+    assert.notEqual(first.palette.wood, "birch");
+    assert.ok(first.palette.missing.includes("birch_log"));
+    // Granite alone must not promise cobblestone.
+    await cmd("fill 24 -60 8 24 -57 14 granite");
+    const granite = home.survey();
+    assert.ok(granite.resources.rock.count > 0);
+    assert.equal(granite.palette.stone, undefined);
+    // Protect the best site: it must be rejected and another one chosen.
+    const [x, y, z] = first.chosen.base;
+    const box = [x - 2, y - 2, z - 2, x + 6, y + 8, z + 9];
+    writeFileSync(landFile, JSON.stringify({ ...permissions, protected: [box] }));
+    const second = home.survey();
+    assert.ok((second.rejected.protected?.count ?? 0) > 0);
+    for (const c of second.candidates)
+      assert.ok(!overlaps(c.base, box), "protected site offered " + c.base);
+    // 2. Other terrain: a pond, a wall and a birch grove.
+    await cmd(
+      [
+        "fill 12 -61 24 18 -61 30 water",
+        "fill 24 -60 8 24 -57 14 stone",
+        "fill 28 -60 26 28 -56 26 birch_log",
+        "fill 30 -60 29 30 -56 29 birch_log",
+      ].join("\n"),
+    );
+    await delay(1000);
+    const third = home.survey();
+    assert.equal(third.palette.wood, "birch");
+    assert.equal(third.palette.preferredUnavailable, undefined);
+    assert.equal(third.palette.stone, "cobblestone");
+    assert.ok((third.rejected.water?.count ?? 0) > 0);
+    // The survey looks for ground under each column, so a wall top is uneven ground.
+    assert.ok((third.rejected["uneven-ground"]?.count ?? 0) > 0);
+    for (const c of third.candidates) assert.ok(!overlaps(c.base, box));
+    // 3. An acacia walled in on all sides is seen but cannot be walked to.
+    await cmd(
+      [
+        "fill 10 -60 10 14 -57 10 bricks",
+        "fill 10 -60 14 14 -57 14 bricks",
+        "fill 10 -60 11 10 -57 13 bricks",
+        "fill 14 -60 11 14 -57 13 bricks",
+        "setblock 12 -60 12 acacia_log",
+      ].join("\n"),
+    );
+    await delay(1000);
+    home.preferredWood = "acacia";
+    const active = b.pathfinder.movements,
+      stood = b.entity.position.clone(),
+      started = Date.now();
+    const walled = await home.surveyRoutes();
+    console.log("SITE_ROUTES", Date.now() - started, JSON.stringify(
+      Object.entries(walled.resources).map(([n, r]) => [n, r.count, r.reachable])));
+    assert.ok(Date.now() - started < 17000);
+    assert.equal(b.pathfinder.movements, active);
+    assert.ok(b.entity.position.distanceTo(stood) < 0.1);
+    assert.equal(walled.resources.acacia_log.count, 1);
+    assert.equal(walled.resources.acacia_log.reachable, false);
+    assert.ok(walled.palette.unreachable?.includes("acacia_log"));
+    assert.equal(walled.palette.preferredUnavailable, "acacia");
+    assert.notEqual(walled.chosen!.wood, "acacia");
+    assert.equal(walled.chosen!.reachable, true);
+    home.preferredWood = "birch";
+    const plan = await home.choose(0);
+    const saved = JSON.parse(readFileSync("state/default/survey.json", "utf8"));
+    assert.deepEqual(saved.chosen.base, plan.site.base);
+    assert.equal(plan.site.wood, "birch");
+    assert.equal(saved.resources.birch_log.reachable, true);
+    assert.equal(saved.chosen.reachable, true);
+    // An established home is never surveyed or chosen again.
+    await assert.rejects(home.choose(0), /already exists/);
+    // 4. The pond is drained: only a refresh near the centre may record it.
+    const homeFile = readFileSync("state/default/home.json", "utf8");
+    assert.ok(saved.resources.water.count > 0);
+    assert.equal(home.refreshSurvey(), false);
+    await cmd("fill 12 -61 24 18 -61 30 grass_block");
+    await delay(1000);
+    noteDepleted("dry-trip:clay", 60000);
+    assert.equal(home.refreshSurvey(), true);
+    const after = JSON.parse(readFileSync("state/default/survey.json", "utf8"));
+    assert.equal(after.resources.water.count, 0);
+    assert.ok(after.resources.water.checkedAt > saved.resources.water.checkedAt);
+    assert.ok(after.palette.missing.includes("water"));
+    assert.deepEqual(after.chosen, saved.chosen);
+    assert.deepEqual(after.candidates, saved.candidates);
+    assert.equal(after.palette.wood, saved.palette.wood);
+    assert.equal(readFileSync("state/default/home.json", "utf8"), homeFile);
+    await cmd("tp LabAtlas 120.5 -60 20.5");
+    await delay(1000);
+    assert.equal(home.refreshSurvey(true), false);
+    writeFileSync("state/default/survey.json", "{broken");
+    await cmd("tp LabAtlas 20.5 -60 20.5");
+    await b.waitForChunksToLoad();
+    await delay(1000);
+    home.load = () => JSON.parse(homeFile);
+    assert.equal(home.refreshSurvey(), true);
+    console.log("SITE_SURVEY_OK", JSON.stringify(saved.palette));
+  } else if (process.argv.includes("--plan-house")) {
+    // The ordinary campaign designs a house from the survey, then fetches,
+    // crafts and places the first of its materials.
+    const { plannedHouse, plannedNeeds } = await import("../src/house-plot.ts");
+    const permissions = JSON.parse(readFileSync("state/default/land.json", "utf8"));
+    const estate = [-40, -61, -40, 40, -44, 40];
+    writeFileSync("state/default/land.json", JSON.stringify({ ...permissions, forest: [], estate: [estate] }));
+    writeFileSync("state/default/survey.json", JSON.stringify({
+      version: 1, at: Date.now(), refreshedAt: Date.now(), center: [0, -60, 0],
+      resources: { oak_log: { count: 40 }, spruce_log: { count: 40 }, stone: { count: 9 }, sand: { count: 0 } },
+      palette: { wood: "oak" },
+    }));
+    const slots = [...Array(4).fill("oak_log 64"), ...Array(4).fill("spruce_log 64"), ...Array(6).fill("cobblestone 64"), "coal 32"]
+      .map((item, i) => `{Slot:${i}b,id:"minecraft:${item.split(" ")[0]}",count:${item.split(" ")[1]}}`);
+    await cmd([
+      "difficulty peaceful", "time set 1000", ...(process.env.PLAN_SECONDS ? ["gamerule minecraft:advance_time false"] : []), "clear LabAtlas",
+      "fill 0 -59 0 4 -55 6 air", "fill 0 -60 0 4 -60 6 jungle_planks",
+      "setblock 2 -59 0 jungle_door[half=lower]", "setblock 2 -58 0 jungle_door[half=upper]",
+      "setblock 1 -59 2 crafting_table", "setblock 1 -59 3 furnace", "setblock 3 -59 3 furnace",
+      `setblock 1 -59 5 chest{Items:[${slots.join(",")}]}`, "setblock 3 -59 5 chest",
+      "setblock 3 -59 1 torch",
+      "give LabAtlas stone_axe", "give LabAtlas iron_pickaxe 1", "give LabAtlas iron_sword", "give LabAtlas torch 16", "give LabAtlas bread 16",
+      "item replace entity LabAtlas armor.head with iron_helmet", "item replace entity LabAtlas armor.chest with iron_chestplate",
+      "item replace entity LabAtlas armor.legs with iron_leggings", "item replace entity LabAtlas armor.feet with iron_boots",
+      "tp LabAtlas 2.5 -59 1.5",
+    ].join("\n"));
+    let offered = 0;
+    home.goal = "Build a beautiful medieval survival house";
+    home.ai = {
+      design: async (data: { options: unknown[] }) => { offered = data.options.length; return { number: 1, reason: "lab" }; },
+      campaign: async () => undefined, recover: async () => undefined, status: () => ({}),
+    } as never;
+    // Several orders in a row, each resuming the last one.
+    const whole = Number(process.env.PLAN_SECONDS || 0), end = Date.now() + (whole || 100) * 1000;
+    const placed = () => { const h = plannedHouse(); return h ? plannedNeeds(h, b, { ...permissions, estate: [estate] } as never).placed : 0; };
+    do await workshop(home, ["house", whole ? "100" : "30"]);
+    while (Date.now() < end && plannedHouse()?.status === "building" && (whole || !placed()));
+    const house = plannedHouse();
+    assert.ok(house, "no house was planned");
+    assert.ok(offered > 1, "the model saw one option only");
+    assert.ok(["oak", "spruce"].includes(house.brief.wood) && !house.brief.glass);
+    assert.ok(statSync("state/default/house-design.png").size > 1000);
+    assert.ok(statSync("state/default/house-design-layers.png").size > 1000);
+    const work = plannedNeeds(house, b, { ...permissions, estate: [estate] } as never);
+    assert.ok(work.placed > 0, "nothing was placed");
+    if (Number(process.env.PLAN_SECONDS) > 600) assert.equal(house.status, "done");
+    console.log("PLAN_HOUSE_OK", house.status, house.brief.style, work.placed + "/" + work.total);
+  } else if (process.argv.includes("--night-home")) {
+    // At night without a bed the bot may do home work but must not start a
+    // mine, an exploration or another expedition away from its lit base.
+    await cmd(
+      [
+        "difficulty peaceful",
+        "time set midnight",
+        "clear LabAtlas",
+        "fill 0 -59 0 4 -55 6 air",
+        "fill 0 -60 0 4 -60 6 jungle_planks",
+        "setblock 2 -59 0 jungle_door[half=lower]",
+        "setblock 2 -58 0 jungle_door[half=upper]",
+        "setblock 1 -59 2 crafting_table",
+        "setblock 1 -59 3 furnace",
+        "setblock 3 -59 3 furnace",
+        "setblock 1 -59 5 chest",
+        "setblock 3 -59 5 chest",
+        "tp LabAtlas 2.5 -59 2.5",
+        "give LabAtlas stone_pickaxe",
+        "give LabAtlas iron_pickaxe",
+        "give LabAtlas torch 16",
+        "give LabAtlas bread 8",
+      ].join("\n"),
+    );
+    const base = new Vec3(2.5, -59, 2.5);
+    let farthest = 0,
+      lowest = b.entity.position.y;
+    const watchPos = setInterval(() => {
+      farthest = Math.max(farthest, b.entity.position.distanceTo(base));
+      lowest = Math.min(lowest, b.entity.position.y);
+    }, 100);
+    try {
+      await workshop(home, ["auto", "25"]);
+    } finally {
+      clearInterval(watchPos);
+    }
+    assert.ok(b.time.timeOfDay >= 12500, "still night");
+    assert.ok(farthest <= 16, "left the base at night: " + farthest.toFixed(1));
+    assert.ok(lowest >= -60, "went down a mine at night: " + lowest.toFixed(1));
+    console.log("NIGHT_HOME_OK", farthest.toFixed(1), lowest.toFixed(1));
+  } else if (process.argv.includes("--heal-hunt")) {
+    // A wounded bot at its base with no food item must hunt for food instead
+    // of waiting: natural regeneration needs food of at least 18.
+    await cmd(
+      [
+        "difficulty easy",
+        "time set noon",
+        "clear LabAtlas",
+        "tp LabAtlas 2.5 -59 2.5",
+        "give LabAtlas iron_sword",
+        "give LabAtlas stick 2",
+        "summon minecraft:cow 6 -59 3",
+        "summon minecraft:cow 7 -59 5",
+        "effect give LabAtlas minecraft:hunger 20 60",
+      ].join("\n"),
+    );
+    for (let i = 0; i < 300 && b.food > 16; i++) await delay(100);
+    await cmd("effect clear LabAtlas minecraft:hunger\ndamage LabAtlas 8");
+    for (let i = 0; i < 50 && b.health >= 14; i++) await delay(100);
+    assert.ok(b.food >= 12 && b.food < 18, "food " + b.food);
+    assert.ok(b.health < 14, "health " + b.health);
+    const meat = () =>
+      b.inventory
+        .items()
+        .filter((i) => /beef|porkchop/.test(i.name))
+        .reduce((sum, i) => sum + i.count, 0);
+    const stop = setInterval(() => {
+      if (meat() || b.food >= 18) home.halted = true;
+    }, 100);
+    try {
+      await workshop(home, ["auto", "60"]);
+    } finally {
+      clearInterval(stop);
+    }
+    assert.ok(meat() > 0 || b.food >= 18, "no hunt: food " + b.food);
+    console.log("HEAL_HUNT_OK", b.food, meat());
   } else if (process.argv.includes("--diamond-priority")) {
     const old = home.load();
     old.site.base = [0, -25, 0];
@@ -205,6 +451,8 @@ try {
     old.job.goal = "Starter cabin";
     home.save(old);
     home.load = HomesteadBot.prototype.load.bind(home);
+    // Diamond ore is remembered only for a profile with diamond progression.
+    home.progression = "diamond";
     const ore = new Vec3(17, -40, -2);
     const iron = new Vec3(15, -40, -2);
     const count = (name: string) => b.inventory.items()
@@ -250,11 +498,14 @@ try {
     try { await workshop(home, ["auto", "100"]); }
     finally { clearInterval(stop); }
     assert.equal(count("iron_pickaxe"), 1);
-    assert.equal(home.read(iron), "air");
-    assert.equal(home.read(new Vec3(16, -40, -3)), "air");
-    assert.equal(home.read(new Vec3(18, -40, -2)), "air");
+    // The ores must be mined. The bot may then reuse a mined cell for a
+    // field crafting table or furnace, so do not require air there.
+    const mined = (p: Vec3) => assert.doesNotMatch(home.read(p) ?? "", /_ore$/);
+    mined(iron);
+    mined(new Vec3(16, -40, -3));
+    mined(new Vec3(18, -40, -2));
     assert.equal(count("diamond"), 1);
-    assert.equal(home.read(ore), "air");
+    mined(ore);
     assert.equal(home.load().diamondOre, undefined);
     console.log("DIAMOND_RECOVERY_OK");
     await cmd("give LabAtlas diamond 12\ngive LabAtlas stick 4");
@@ -541,6 +792,9 @@ try {
         "tp LabAtlas 0.5 -40 0.5",
       ].join("\n"),
     );
+    // Under load the client can still show the terrain from before the fill.
+    for (let i = 0; i < 100 && !(b.entity.onGround && home.read(new Vec3(3, -40, -1)) === "iron_ore" &&
+      home.read(new Vec3(5, -40, 1)) === "iron_ore" && home.read(new Vec3(0, -41, 0)) === "stone"); i++) await delay(100);
     await workshop(home, ["auto", "45"]);
     const job = home.load().tasks?.[0];
     assert.equal(job?.target, 3);
@@ -653,8 +907,10 @@ try {
       "tp LabAtlas 2.5 -59 2.5\ngive LabAtlas stick 8\ngive LabAtlas iron_ingot 27\ngive LabAtlas gold_nugget 4",
     );
     if (process.argv.includes("--diamond")) {
+      // Equipment targets depend on the profile progression.
+      home.progression = "diamond";
       await cmd(
-        "give LabAtlas iron_axe\ngive LabAtlas iron_hoe\ngive LabAtlas iron_shovel\ngive LabAtlas iron_sword\ngive LabAtlas stick 22\ngive LabAtlas diamond 35\ngive LabAtlas iron_pickaxe\ngive LabAtlas iron_chestplate\ngive LabAtlas iron_boots\ngive LabAtlas iron_helmet\ngive LabAtlas iron_leggings",
+        "give LabAtlas iron_axe\ngive LabAtlas iron_hoe\ngive LabAtlas iron_shovel\ngive LabAtlas iron_sword\ngive LabAtlas stick 22\ngive LabAtlas diamond 35\ngive LabAtlas bread 8\ngive LabAtlas iron_pickaxe\ngive LabAtlas iron_chestplate\ngive LabAtlas iron_boots\ngive LabAtlas iron_helmet\ngive LabAtlas iron_leggings",
       );
       await workshop(home, ["kit", "90"]);
     } else

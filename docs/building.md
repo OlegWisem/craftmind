@@ -2,6 +2,46 @@
 
 A normal `build` task uses the procedural cabin builder. The planner selects the width, length, wood, roof shape, and a compatible site, then collects and places the blocks using checked skills. A homestead bootstraps a small base and bed before its broader survival workshop is available.
 
+## The permanent house
+
+An established homestead designs its own permanent house. No blueprint is needed:
+
+1. The site survey and the stock on hand decide which woods, stone and glass may be used.
+2. `src/house-design.ts` generates complete plans in several styles and sizes. Plans that fail a geometry or supply check are dropped.
+3. The configured model compares the remaining plans by style, materials, interior and cost, and answers with an option number. Without a model, the best review score wins.
+4. An empty, authorized plot near the home is chosen, with the entrance facing the home. Level ground wins; otherwise the bot levels natural earth and rock on the plot first.
+5. The bot withdraws, crafts or cuts what is missing and places the blocks. Every block is compared with the plan before the house counts as done.
+
+The survival campaign starts this through its `plan-house` and `build` steps. A mission can use the `house` action. An existing `estate.json` project is continued as before.
+
+Files in `state/<profile>/`:
+
+| File | Content |
+| --- | --- |
+| `house-design.json` | Chosen brief, plot, rotation, status, current stage, counters and the temporary steps still standing |
+| `house-schedule.json` | Earthwork, and for every stage its materials, temporary blocks and places to stand |
+| `house-design-build.json` | Placement journal |
+| `house-design.png` | Two isometric views and four elevations |
+| `house-design-layers.png` | Plan of each layer |
+
+Wishes go in the profile. Everything left out is decided from the survey:
+
+```json
+"house": { "style": "hall", "width": 9, "depth": 11, "wood": "spruce", "accent": "birch" }
+```
+
+Styles are `timber`, `hall` and `cottage`. A wood that was not seen nearby is not used. See [medieval design](design/medieval.md) for sizes, rules and sources.
+
+`src/house-schedule.ts` divides the work into stages: lower walls, upper walls, loft, roof, furniture, door and clearing. The builder puts up a low platform inside for the upper walls and two flights of steps beside the eaves for the roof. Both are recorded and removed again. They are cobblestone, or planks where no stone was found. Before a plan is offered, a dry run checks that every block has a reachable place to stand and a face the builder can see.
+
+Expect 10 to 16 minutes of building for one house with all materials at hand, and longer when parts have to be crafted.
+
+Levelling (`src/house-ground.ts`) digs at most two blocks above and fills at most two below the floor, up to 150 blocks in total. It covers the house and the two-block path around it. Small grown trees on the plot are felled; leaves a player placed are kept. Tall trees, ores, water, made blocks and sand beside a cut rule a plot out. Holes are filled with the dug earth, then with cobblestone.
+
+Set `"order": "layers"` under `house` to finish each layer of a stage before the next one. The default, `sections`, also works upwards but keeps to the nearest wall.
+
+Every slice of work starts by comparing the journal with the world. A block that has gone missing is laid again. A half door or bed and an unfinished placement of our own are taken out and laid again. A block the builder did not place is never dug: the rest of the house goes on around it, and the house stays unfinished until it is gone. Dug steps and earth are picked up; with a full inventory the bot stores goods before digging on.
+
 ## Imported blueprints
 
 The advanced construction engine supports a JSON blueprint of relative block coordinates, names, block-state properties, and phases (`lower`, `upper`, `roof`). It compiles a layout at a chosen origin and a 0/90/180/270-degree rotation, derives material requirements, and checks loaded blocks. The synthetic [block mechanics fixture](../test/fixtures/block-mechanics.json) illustrates the format.

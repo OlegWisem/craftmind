@@ -1,3 +1,5 @@
+import { surfaceAt } from "./survey.ts";
+import { plannedHouse } from "./house-plot.ts";
 import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -5,8 +7,15 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { NightPolicy, nightChatIntent } from "./night-policy.ts";
 import { publicMessage } from "./courtesy.ts";
+import { addressedTo, serverNotice } from "./chat-origin.ts";
 import { recentGrave } from "./graves.ts";
 import type { Point } from "./world.ts";
+import {
+  DEATH_WINDOW_MS,
+  settleDeath,
+  type Death,
+  type RecoveryOutcome,
+} from "./death-record.ts";
 import type { ServerAdapter } from "./servers/adapter.ts";
 import {
   mkdirSync,
@@ -32,12 +41,15 @@ import { vanilla } from "./servers/adapter.ts";
 import { amata } from "./servers/amata.ts";
 import { denied, land, permitted } from "./land.ts";
 import { inside, pos, xyz, type Zone, type Box } from "./world.ts";
-import type { Profile } from "./profile.ts";
+import { maxCallsPerHour, type Profile } from "./profile.ts";
 
 function privateZone(bot: mf.Bot): Zone {
-  const [x, y, z] = xyz(bot.entity.position);
+  const [x, spawnY, z] = xyz(bot.entity.position);
   const floor = (bot.game as { minY?: number }).minY ?? -64;
   const top = floor + ((bot.game as { height?: number }).height ?? 384) - 1;
+  // A player may appear on top of a tree.
+  const read = (p: Vec3) => bot.blockAt(p, false)?.name;
+  const y = surfaceAt(read, x, z, spawnY, spawnY - 48, new Set()) ?? spawnY;
   const bounds = (radius: number, lower: number, upper: number): Box => [
     x - radius,
     Math.max(floor, lower),
@@ -49,8 +61,9 @@ function privateZone(bot: mf.Bot): Zone {
   return {
     travel: bounds(1000, floor, top),
     mine: bounds(1000, floor, top),
-    build: bounds(48, y - 8, y + 30),
-    home: [x, y, z],
+    // Room to look for a home around the start, from valleys to hills.
+    build: bounds(128, y - 48, y + 64),
+    home: [x, spawnY, z],
     dimension: bot.game.dimension,
   };
 }
@@ -91,7 +104,7 @@ export async function runProfile(profile: Profile) {
   let currentHome: HomesteadBot | undefined;
   let controller: AbortController | undefined;
   let mission: Mission | undefined;
-  let death: { at: number; position: Point } | undefined;
+  let death: Death | undefined;
   const requestStop = () => {
     shutdown = true;
     paused = true;
@@ -134,7 +147,7 @@ export async function runProfile(profile: Profile) {
     configureProvider(await makeProvider(profile.ai));
     const advisor = new Advisor({
       model: profile.ai.model,
-      maxCalls: profile.maxCallsPerHour ?? Infinity,
+      maxCalls: maxCallsPerHour(profile),
     });
     const loadModule = async (path: string) =>
       (await import(pathToFileURL(resolve(path)).href)).default;
@@ -198,7 +211,7 @@ export async function runProfile(profile: Profile) {
       );
     });
     b.on("messagestr", (message, origin) => {
-      if (origin === "system" && denied(message)) {
+      if (origin === "system" && serverNotice(message, origin) && denied(message)) {
         paused = true;
         currentHome?.halt();
         controller?.abort();
@@ -295,7 +308,8 @@ export async function runProfile(profile: Profile) {
             protected: [],
             forest: [zone.mine],
             quarry: [zone.mine],
-            estate: [],
+            // The permanent house may use the owner's authorized building area.
+            estate: [zone.build],
           });
     writeFileSync(
       landFile,
@@ -315,6 +329,8 @@ export async function runProfile(profile: Profile) {
     home.ai = advisor;
     home.goal = mission.goal;
     home.priorities = profile.priorities;
+    home.preferredWood = profile.preferredWood;
+    home.houseWish = profile.house;
     home.progression = profile.progression ?? "basic";
     home.nightPolicy = new NightPolicy(runtimePath("night-skip.json"));
     death = db.get<typeof death>("death", death);
@@ -349,7 +365,8 @@ export async function runProfile(profile: Profile) {
       b.on("messagestr", (message, origin) => {
         if (origin !== "chat" && !/^\[/.test(message.trim())) return;
         const q = publicMessage(message, b.username);
-        const intent = q && nightChatIntent(q.text);
+        const intent =
+          q && addressedTo(q.text, b.username) && nightChatIntent(q.text);
         if (intent === "hold") home.nightPolicy?.requested(q!.name);
         else if (intent === "allow") home.nightPolicy?.released(q!.name);
         courtesy.message(message, active, home.activity, home.away);
@@ -378,6 +395,11 @@ export async function runProfile(profile: Profile) {
       // inventory as a completion. Recover only the latest death location.
       if (!paused && (death || b.health <= 0)) {
         busy = true;
+        // The record that this attempt covers. A death during the attempt
+        // replaces `death` and must survive it.
+        const attempted = death;
+        let outcome: RecoveryOutcome = "skipped";
+        let retryDeath = false;
         try {
           if (b.health <= 0) {
             b.respawn();
@@ -393,7 +415,7 @@ export async function runProfile(profile: Profile) {
           skills = makeSkills();
           if (
             death &&
-            Date.now() - death.at < 20 * 60000 &&
+            Date.now() - death.at < DEATH_WINDOW_MS &&
             inside(zone.travel, pos(death.position))
           ) {
             const where = pos(death.position);
@@ -410,17 +432,28 @@ export async function runProfile(profile: Profile) {
                         !permitted(permissions, p, "home"),
                     )
                   : undefined;
-              if (grave?.chest)
-                await home.recoverGrave(grave.chest, grave.sign, safe);
-              else await home.collectDropsNear(where, 8, safe);
-            }
+              if (grave?.chest) {
+                const result = await home.recoverGrave(
+                  grave.chest,
+                  grave.sign,
+                  safe,
+                );
+                outcome = result.remaining > 0 ? "failed" : "recovered";
+              } else {
+                await home.collectDropsNear(where, 8, safe);
+                outcome = "recovered";
+              }
+            } else outcome = "unsafe";
           }
         } catch (e) {
           record("recovery", String(e));
+          outcome = "failed";
           if (b.health <= 0) paused = true;
         } finally {
-          death = undefined;
-          db.set("death", null);
+          const settled = settleDeath(attempted, death, outcome, Date.now());
+          death = settled.keep;
+          retryDeath = settled.retry;
+          db.set("death", death ?? null);
           busy = false;
           if (mission.task) {
             record("replan", "Interrupted by death");
@@ -428,6 +461,8 @@ export async function runProfile(profile: Profile) {
             save();
           }
         }
+        // Give a dangerous spot time to clear before the next attempt.
+        if (retryDeath && !shutdown) await delay(5000);
       }
       if (goalChange) {
         failures = 0;
@@ -450,17 +485,14 @@ export async function runProfile(profile: Profile) {
       try {
         if (b.health < 6) throw Error("Health too low to continue safely");
         if (profile.mode === "homestead") {
-          if (!existsSync(runtimePath("home.json"))) {
-            const sites = home.sites();
-            if (!sites.length)
-              throw Error("No suitable authorized home site in loaded terrain");
-            home.choose(0);
-          }
+          // A new home is surveyed once; an established one is never moved.
+          if (!existsSync(runtimePath("home.json"))) await home.choose(0);
           let state = home.load();
           if (!state.claimed) {
             await home.claim();
             state = home.load();
           }
+          home.refreshSurvey();
           if (state.job.status === "blocked")
             throw Error("Home construction blocked; inspect home state");
           if (state.job.status !== "done" || !state.respawn) {
@@ -470,7 +502,7 @@ export async function runProfile(profile: Profile) {
         }
         if (!mission.task) {
           mission.calls = mission.calls.filter((t) => Date.now() - t < 3600000);
-          if (mission.calls.length >= (profile.maxCallsPerHour ?? Infinity)) {
+          if (mission.calls.length >= maxCallsPerHour(profile)) {
             await delay(1000);
             continue;
           }
@@ -491,7 +523,7 @@ export async function runProfile(profile: Profile) {
               home: existsSync(runtimePath("home.json")) ? home.load() : null,
               project: existsSync(projectFile)
                 ? JSON.parse(readFileSync(projectFile, "utf8"))
-                : null,
+                : (plannedHouse() ?? null),
             },
             profile.ai.model,
             profile.mode === "homestead",

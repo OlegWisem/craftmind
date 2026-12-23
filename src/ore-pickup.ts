@@ -62,8 +62,8 @@ export function pickupStands(from: Vec3, drop: Vec3, safe: Safe) {
         if (
           !feet.equals(from) &&
           feet.distanceTo(from) <= 3.5 &&
-          Math.abs(feet.x + 0.5 - drop.x) <= 1.15 &&
-          Math.abs(feet.z + 0.5 - drop.z) <= 1.15 &&
+          Math.abs(feet.x + 0.5 - drop.x) <= 1.4 &&
+          Math.abs(feet.z + 0.5 - drop.z) <= 1.4 &&
           safe(feet)
         )
           candidates.push(feet);

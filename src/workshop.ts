@@ -3,6 +3,7 @@ import {
   session, materialReadiness, cargoItems, deliveredCargo, purpose, destination,
   horizontal, waypoints, observe, dusk, radius, type Resource,
 } from "./scouting.ts";
+import { depletedMarks, noteDepleted } from "./survey-store.ts";
 import { collectOre, observeLatePickups, orePath } from "./ore-pickup.ts";
 import { routeOre, RouteOre, oreForPick } from "./route-ore.ts";
 import { miningOrder, observeOrder, orderFailure } from "./mining-order.ts";
@@ -50,12 +51,19 @@ import { extendAccess, removeScaffold } from "./house-access.ts";
 import { deckOpenings, removableSupport, scaffoldBook, temporaryCell } from "./house-scaffold.ts";
 import { inspectKiln,readKiln,saveKiln,type Kiln } from "./house-furnace.ts";
 import { productionPlan,productionStock,sameRecipe,type Operation,type Batch } from "./house-production.ts";
+import { describeOptions, designOptions, supplyFrom } from "./house-brief.ts";
+import { groundWork, grown } from "./house-ground.ts";
+import { dryRun } from "./house-schedule.ts";
+import { badPlots, buildPlannedHouse, choosePlot, designLayout, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
+import { png, renderHouse, sheet } from "./house-preview.ts";
+import { houseRecipes, nextBatch, productionBill } from "./house-production.ts";
+import type { Box } from "./world.ts";
 import { constructionQueue, constructionSite, houseRemainder, houseRetries, inConstruction, insideClaim, requiresClaim } from "./house-site.ts";
 import { clearSite, nearHouse } from "./house-clearance.ts";
 import { migrateBuildJournal, previousSurvivalLayout, survivalLayout } from "./house-survival.ts";
 import { basinInReach, fetchWater } from "./irrigation.ts";
 import { tendWheat, pickup } from "./survival.ts";
-import { stationSites, type HomesteadBot } from "./homestead.ts";
+import { homeArea, stationSites, type HomesteadBot } from "./homestead.ts";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { setTimeout as delay } from "node:timers/promises";
@@ -177,6 +185,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   const memory = getMemory();
   const houseProjectFile = runtimePath("house-project.json");
   const journey = session(home.life, Number(memory.getKV("scout-round") ?? 0));
+  for (const [key, { until }] of Object.entries(depletedMarks()))
+    journey.delays.set(key, Math.max(until, journey.delays.get(key) ?? 0));
   for (const [key, expiry] of journey.delays)
     if (expiry <= Date.now()) journey.delays.delete(key);
   const houseSkipped = journey.delays;
@@ -1986,6 +1996,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     }
   }
   let heldNoticeAt = 0;
+  // Actions that stay at the lit base and are safe to continue at night.
+  const nightHomeActions = new Set(["forge", "bench", "spare", "lights", "store", "audit", "farm", "bake"]);
   async function sleepThroughNight() {
     try {
       const before = b.time.timeOfDay;
@@ -3305,6 +3317,21 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       }
       return false;
     };
+    const digFace = (p: Vec3) => {
+      const eye = b.entity.position.offset(0, 1.62, 0);
+      const center = p.offset(0.5, 0.5, 0.5);
+      for (const axis of ["y", "x", "z"] as const) {
+        const d = eye[axis] - center[axis];
+        if (Math.abs(d) <= 0.5) continue;
+        const face = new Vec3(0, 0, 0);
+        face[axis] = Math.sign(d);
+        const delta = center.plus(face.scaled(0.5)).minus(eye);
+        const range = delta.norm() + 0.05;
+        const hit = b.world.raycast(eye, delta.normalize(), range) as unknown as { position?: Vec3 } | null;
+        if (hit?.position?.equals(p)) return face;
+      }
+      throw Error("Block not in view");
+    };
     const torchIds = [
       b.registry.blocksByName.torch?.id,
       b.registry.blocksByName.wall_torch?.id,
@@ -3526,7 +3553,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       const loot = (roofMine()===block.name?roofDrop(block.name):undefined) ??
         oreDrop[block.name.replace(/^deepslate_/, "").replace(/_ore$/, "")];
       const before = loot ? s.count(loot) : 0;
-      await b.dig(oreForPick(block, b.heldItem ?? undefined), true, "raycast");
+      await b.dig(oreForPick(block, b.heldItem ?? undefined), true, digFace(v));
       await delay(200);
       if (!pass(v)) throw Error("dig rejected " + v);
       if (state.diamondOre && v.equals(pos(state.diamondOre.ore))) clearDiamond();
@@ -7641,6 +7668,137 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     }
     return safeTask(() => withdrawInner(name, quantity, index, optional));
   }
+  /** Design the permanent house from the survey, then record plot and preview. */
+  async function planHouse() {
+    let seen;
+    try { seen = JSON.parse(readFileSync(runtimePath("survey.json"), "utf8")); } catch {}
+    const stock = { ...bank };
+    for (const [name, n] of Object.entries(inventory(b))) stock[name] = (stock[name] ?? 0) + n;
+    const supply = supplyFrom(seen, stock, zones.quarry.length > 0);
+    if (!supply.woods.length) supply.woods.push(wood);
+    const options = designOptions(supply, home.houseWish ?? {}, b.registry as never);
+    if (!options.length) throw Error("no house design fits the known materials");
+    const picked = options.length > 1
+      ? await home.ai?.design({ goal: home.goal, priorities: home.priorities, options: describeOptions(options) })
+      : undefined;
+    s.check();
+    const { design, raw } = options[picked?.number ?? 0];
+    const avoid: Box[] = [homeArea(base), ...badPlots()];
+    for (const at of [...(state.farm ?? []), ...(state.storage ?? [])]) avoid.push([...at, ...at] as Box);
+    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid, stock.dirt ?? 0, (p) => grown(b, p));
+    const views = (["iso", "iso-back", "north", "east", "south", "west"] as const).map((v) => renderHouse(design.blueprint, v, 16));
+    const plans = Array.from({ length: design.blueprint.bounds.size[1] }, (_, y) => renderHouse(design.blueprint, "plan", 8, y + 1));
+    writeFileSync(runtimePath("house-design.png"), png(sheet(views, 2)), { mode: 0o600 });
+    writeFileSync(runtimePath("house-design-layers.png"), png(sheet(plans, 4)), { mode: 0o600 });
+    const order = home.houseWish?.order ?? "sections";
+    const schedule = dryRun(design, designLayout(design, plot.origin, plot.rotation), { order });
+    writeFileSync(runtimePath("house-schedule.json"), JSON.stringify({ order, ground: plot.ground, ...schedule }) + "\n", { mode: 0o600 });
+    const earth = groundWork(plot.ground);
+    savePlannedHouse({
+      version: 1, id: "house-" + Date.now(), brief: design.brief, origin: plot.origin,
+      rotation: plot.rotation, status: "building", temporary: [], order, ...(earth ? { ground: plot.ground } : {}),
+    });
+    console.log("HOUSE_SCHEDULE", JSON.stringify({ order, earth, stages: schedule.stages.map(({ stands, items, ...stage }) => ({ ...stage, stands: stands.length })) }));
+    console.log("HOUSE_DESIGN", JSON.stringify({ brief: design.brief, roles: design.roles, raw, options: options.length, reason: picked?.reason ?? "best review", rejected: plot.rejected }));
+  }
+
+  /** One bounded piece of work on the planned house: place, fetch or craft. */
+  async function workOnHouse(): Promise<string | undefined> {
+    const house = plannedHouse();
+    if (!house || house.status !== "building") return;
+    const halted = () => home.halted || !home.ready() || dusk(b.time.timeOfDay);
+    if (b.entity.position.distanceTo(pos(house.origin)) > 48 || b.entity.position.y < Math.min(base.y, house.origin[1]) - 2)
+      await home.returnHome(state);
+    const { now: items } = plannedNeeds(house, b, zones);
+    const carried = Object.entries(items).reduce((n, [item, k]) => n + Math.min(k, s.count(item)), 0);
+    const left = Object.values(items).reduce((n, k) => n + k, 0);
+    // A new order goes on with what is already carried.
+    houseLoading ??= carried < Math.min(24, left);
+    if (!houseLoading || !left) {
+      if (insideRoom()) await home.returnHome(state);
+      const result = await safeTask(() => buildPlannedHouse(house, { bot: b, skills: s, land: zones, halted }, 60));
+      console.log("HOUSE_BUILD", JSON.stringify(result).slice(0, 400));
+      if (result.status === "complete") return "complete";
+      if ("full" in result && result.full) {
+        const free = b.inventory.emptySlotCount();
+        await storeGoods(false);
+        if (b.inventory.emptySlotCount() <= free) throw Error("no room for house materials");
+        return "stored goods";
+      }
+      // Stock up again only when the builder ran out of something.
+      houseLoading = !!result.item;
+      if (result.progress) return "placed " + result.progress;
+      if (!result.item) throw Error("house: " + (result.failure ?? result.error ?? "no reachable block"));
+    }
+    // A full load saves a walk home for every kind of block.
+    if (b.inventory.emptySlotCount() < 5) {
+      if (carried >= 24) {
+        houseLoading = false;
+        return "loaded " + carried;
+      }
+      await storeGoods(false);
+      if (b.inventory.emptySlotCount() < 5) throw Error("no room for house materials");
+    }
+    for (const [item, k] of Object.entries(items)) {
+      if (s.count(item) >= Math.min(k, 64) || !(bank[item] ?? 0)) continue;
+      const before = s.count(item);
+      if (await withdraw(item, Math.min(k, 64) - before, undefined, true) && s.count(item) > before) {
+        return "fetched " + item;
+      }
+    }
+    const recipes = houseRecipes(house.brief.wood, house.brief.accent);
+    const carry = inventory(b);
+    const total = { ...bank };
+    for (const [item, n] of Object.entries(carry)) total[item] = (total[item] ?? 0) + n;
+    const batch = nextBatch(items, total, recipes);
+    if (batch) {
+      const runs = Math.min(batch.batches, 8);
+      for (const [item, k] of Object.entries(batch.ingredients))
+        if (s.count(item) < k * runs) await withdraw(item, k * runs - s.count(item), undefined, true);
+      const possible = Math.min(runs, ...Object.entries(batch.ingredients).map(([item, k]) => Math.floor(s.count(item) / k)));
+      if (possible < 1) throw Error("house ingredients missing for " + batch.item);
+      if (batch.kind === "smelt") {
+        await enter();
+        s.furnaceSite = furnaces[1];
+        await s.smelt(batch.item, Object.keys(batch.ingredients)[0]);
+      } else await safeTask(() => craftBatch(batch.item, possible, batch));
+      return "made " + batch.item;
+    }
+    if (carried) {
+      houseLoading = false;
+      return "loaded " + carried;
+    }
+    const { raw } = productionBill(items, total, recipes);
+    const log = Object.keys(raw).find((name) => name.endsWith("_log"));
+    if (log) {
+      if (insideRoom()) await home.returnHome(state);
+      await harvestTree(log.slice(0, -4));
+      return "cut " + log;
+    }
+    if (raw.sand && zones.quarry.length) {
+      await collectSand(8);
+      return "dug sand";
+    }
+    throw Error("house needs " + Object.entries(raw).map(([name, n]) => n + " " + name).join(", "));
+  }
+  let houseLoading: boolean | undefined;
+
+  /** Direct order: design the house if needed, then work on it until time is up. */
+  async function houseOrder(seconds: number) {
+    const end = Date.now() + seconds * 1000;
+    if (!home.life.inventoryKnown) await storeGoods(false);
+    if (!plannedHouse()) {
+      if (insideRoom()) await home.returnHome(state);
+      await planHouse();
+    }
+    while (Date.now() < end && !home.halted && plannedHouse()?.status === "building") {
+      s.check();
+      if (dusk(b.time.timeOfDay)) throw Error("house work waits for daylight");
+      if (b.food < 16) await s.eat();
+      console.log("HOUSE_WORK", await workOnHouse());
+    }
+  }
+
   async function campaign(priority: "normal" | "pick" | "diamondGear" = "normal") {
     const until = deadline;
     const life = home.life;
@@ -8110,6 +8268,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const houseReady = (key: string) => (houseBlocked.get(key) ?? 0) <= Date.now();
     const houseDelay = (key: string, ms = 120000) =>
       houseBlocked.set(key, Date.now() + ms);
+    const markDepleted = (key: string, ms: number) => {
+      houseDelay(key, ms);
+      noteDepleted(key, ms);
+    };
     const houseStock = combinedHouseStock;
     async function prepareSections() {
       const project = readHouse();
@@ -8353,7 +8515,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         if (hunting) journey.nextFood = Date.now() + (gained > 0 ? 30000 : 180000);
         else {
           journey.next = Date.now() + 120000;
-          if(gained<=0)houseDelay("dry-trip:"+t.goal,20*60000);
+          if(gained<=0)markDepleted("dry-trip:"+t.goal,20*60000);
         }
         record("scout-return", t.goal, gained);
         if (t.goal !== "food" && gained > 0) {
@@ -8512,7 +8674,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       const from = b.entity.position.clone();
       if (horizontal(from, t.dest) < 8) {
         // An old sighting can be depleted. Suppress the whole patch.
-        houseDelay("patch:" + patchKey(t.dest), 1800000);
+        markDepleted("patch:" + patchKey(t.dest), 1800000);
         t.dest = destination(base, journey.round - 1, 980, []);
         t.best = Infinity;
         if (horizontal(from, t.dest) < 8) {
@@ -9124,6 +9286,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     while (!home.halted && home.ready() && Date.now() < until) {
       let action = "assess";
       let extra: string | undefined;
+      // Set at a lit base during the night when no bed is available: only
+      // safe work at home may proceed, never an expedition.
+      let nightHold = false;
       try {
         watch.tick();
         s.check();
@@ -9180,6 +9345,28 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 continue;
               } catch (error) {
                 console.log("HEAL_BAKE_SKIP", String(error).slice(0, 120));
+              }
+            }
+            // No food item, no ripe field and no wheat: natural regeneration
+            // needs food >= 18, so waiting cannot heal. Hunt, bounded by the
+            // same cooldown as the other hunting paths.
+            if (
+              !isNight(b.time.timeOfDay) &&
+              bestWeapon() &&
+              b.health >= emergencyHuntHealth() &&
+              Date.now() >= huntAfter &&
+              !s.threat()
+            ) {
+              home.activity = "hunt";
+              try {
+                await huntAnimals(2, false, emergencyHuntHealth());
+                deferHunt(0);
+                record("supply", "hunt");
+                continue;
+              } catch (error) {
+                if (/stopped|outside zone/.test(String(error))) throw error;
+                deferHunt(120000);
+                console.log("HEAL_HUNT_SKIP", String(error).slice(0, 120));
               }
             }
           }
@@ -9255,8 +9442,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             houseDelay("night-entry",20000);
             await enter();
           }
-          await delay(1000);
-          continue;
+          // Without a bed the night cannot be skipped. Keep working on safe
+          // home tasks (forge, storage, farm) instead of idling until dawn.
+          nightHold = true;
         }
         if (priority === "pick" && diamondPick()) return;
         if (priority === "diamondGear" && !readyDiamondGear()) return;
@@ -9271,12 +9459,12 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           await home.returnHome(state);
           continue;
         }
-        if(mode==="auto" && journey.roof){
+        if(mode==="auto" && journey.roof && !nightHold){
           action=home.activity="roof-mine";
           await roofTripStep();
           continue;
         }
-        if (mode==="auto" && journey.trip) {
+        if (mode==="auto" && journey.trip && !nightHold) {
           action=home.activity="scout-"+journey.trip.goal;
           await scoutStep();
           continue;
@@ -9609,6 +9797,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }
         if (
           mode === "auto" &&
+          !nightHold &&
           replacesCabin &&
           !deep &&
           !s.threat() &&
@@ -9673,7 +9862,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             if (await tryRecover("house-access", error)) continue;
           }
         }
-        if(mode==="auto" && inConstruction(houseProject) && !deep &&
+        if(mode==="auto" && !nightHold && inConstruction(houseProject) && !deep &&
             !s.threat() && !order && !urgentGear && !equipFirst && life.inventoryKnown &&
             b.health>=16 && b.food>=14 && houseReady("house-production")){
           try {
@@ -10033,7 +10222,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             flowers: !!flower && !!garden(),
             field: fieldWork,
             land: !replacesCabin && zones.estate.length > 0,
-            estate: !replacesCabin && existsSync(runtimePath("estate.json")),
+            estate: !replacesCabin && (existsSync(runtimePath("estate.json")) || !!plannedHouse()),
             forest: zones.forest.length > 0,
             health: b.health,
             food: b.food,
@@ -10105,7 +10294,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 .some((i) => expeditionPick(i, true)),
               armor,
               rebuilt: !!state.rebuilt,
-              building: situation.estate && Date.now() >= building,
+              building: situation.estate && Date.now() >= building && plannedHouse()?.status !== "done",
             },
             JSON.stringify([
               Object.entries(stock).sort(),
@@ -10205,6 +10394,13 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             if (fresh) await delay(900);
             continue;
           }
+          // At night without a bed only home work may start: no new mine,
+          // exploration or expedition kit check (which would throw and ask
+          // for a recovery plan every second).
+          if (nightHold && !nightHomeActions.has(action)) {
+            await delay(1000);
+            continue;
+          }
           if (action !== required)
             console.log("LIFE_CHOICE", required, "->", action);
           extra = action !== required ? action : undefined;
@@ -10232,8 +10428,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           }
           if (action === "plan-house") {
             if (replacesCabin) throw Error("legacy estate superseded");
-            const site = chooseEntry(base, home.read, zones, s.z.travel);
-            estate(s, zones, wood, site);
+            if (insideRoom()) await home.returnHome(state);
+            await planHouse();
             record("initiative", "plan-house");
             continue;
           }
@@ -10257,6 +10453,18 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             record("supply", "audit");
             continue;
           }
+        }
+        if (action === "build" && !replacesCabin && !deep && plannedHouse()?.status === "building" && Date.now() >= building) {
+          try {
+            record("build", (await workOnHouse()) ?? "idle");
+          } catch (error) {
+            s.check();
+            // Other work, such as mining the stone, goes on in the meantime.
+            building = Date.now() + 120000;
+            record("blocked", "build", String(error));
+            life.failed(action, String(error));
+          }
+          continue;
         }
         if (
           action === "build" &&
@@ -10536,6 +10744,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           }
           if (deficit === "light") action = "lights";
           if (deficit === "tool") throw Error("no durable pick for expedition");
+        }
+        if (nightHold && !nightHomeActions.has(action)) {
+          await delay(1000);
+          continue;
         }
         const stamp = JSON.stringify([
           action,
@@ -11151,6 +11363,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     if (!inside(s.z.travel, b.entity.position)) {
       await home.returnHome(state);
       refreshStations();
+    }
+    if (mode === "house") {
+      if (replacesCabin) throw Error("a configured house project is already selected");
+      return await houseOrder(seconds);
     }
     if (mode === "estate" || mode === "smithy") {
       if (insideRoom()) await home.returnHome(state);

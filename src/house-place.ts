@@ -280,6 +280,8 @@ export async function placeHouseCell(
         check();
         const arrived=bot.entity.position.floored();
         tried.add(arrived.toString());
+        // On a slab or bed the path node is the cell above the feet.
+        if (bot.entity.position.y > arrived.y+0.01) tried.add(arrived.offset(0,1,0).toString());
         index = faces.findIndex(f=>f.usable(bot.entity.position));
         if(index<0) index = faces.findIndex(f=>f.loose(bot.entity.position));
         if(index<0 && stands.has(arrived.toString())){

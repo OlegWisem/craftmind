@@ -7,6 +7,7 @@ import {
   type Recovery,
   type Decision,
   type Usage,
+  pickDesign,
   recover as askRecovery,
 } from "./brain.ts";
 
@@ -128,6 +129,10 @@ export class Advisor {
       const { advice, usage } = await askRecovery(context, this.model, signal);
       return { value: advice, usage };
     });
+  }
+
+  async design(data: Parameters<typeof pickDesign>[0]) {
+    return this.call("design", (signal) => pickDesign(data, this.model, signal));
   }
 
   async reply(message: string, context: Record<string, unknown>) {

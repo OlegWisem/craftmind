@@ -132,11 +132,26 @@ export function recipient(text: string, names: string[]) {
 // «выполни/выполнить/выполните» is an instruction marker.
 export const chatUnsafe =
   /[\/\\@§\p{C}]|https?|www\.|команд|коорд|парол|секрет|токен|промпт|инструкц|игнорируй|(?<![\p{L}])выполни(?:ть|те)?(?![\p{L}])|prompt|ignore|password|(?<![a-z_\d])\d{4,}(?![a-z_\d])|-?\d+[, :]+-?\d+[, :]+-?\d+/iu;
+// A queued message stays answerable for this long after it was received.
+export const REPLY_WINDOW_MS = 25000;
+// Time kept in reserve so that the message is still valid when it is sent.
+const SEND_MARGIN_MS = 1000;
 export function replyDelayMs(answer: string, rng = Math.random) {
   // Pace replies and prevent chat spam while longer messages are pending.
   return Math.round(
     2 * (900 + rng() * 700 + answer.length * (155 + rng() * 85)),
   );
+}
+// The paced delay, shortened so that typing finishes inside the window the
+// message is valid for. A sixty character answer would otherwise need longer
+// than the window and be dropped unsent while the bot stood still.
+export function typingDelayMs(
+  answer: string,
+  ageMs: number,
+  rng = Math.random,
+) {
+  const left = REPLY_WINDOW_MS - SEND_MARGIN_MS - ageMs;
+  return Math.max(0, Math.min(replyDelayMs(answer, rng), left));
 }
 function eyeHeight(e: Entity) {
   return (e as Entity & { eyeHeight?: number }).eyeHeight ?? 1.62;
@@ -588,7 +603,7 @@ export class Courtesy {
       !q.superseded &&
       q.enabled() &&
       q.generation === this.generation &&
-      Date.now() - q.at < 25000 &&
+      Date.now() - q.at < REPLY_WINDOW_MS &&
       (!q.player || this.writerNear(q.name))
     );
   }
@@ -645,7 +660,7 @@ export class Courtesy {
       this.safe() &&
       this.valid(q) &&
       b.entity.position.distanceTo(origin) < 0.08;
-    const wait = replyDelayMs(decision.reply);
+    const wait = typingDelayMs(decision.reply, Date.now() - q.at);
     for (let ms = 0; ms < wait; ms += 100) {
       if (!still()) return "paused";
       if (q.player)
@@ -706,7 +721,7 @@ export class Courtesy {
           if (!this.valid(o.input)) {
             console.log(
               "CHAT_DROP",
-              now - o.input.at >= 25000 ? "expired" : "cancelled",
+              now - o.input.at >= REPLY_WINDOW_MS ? "expired" : "cancelled",
             );
             return false;
           }

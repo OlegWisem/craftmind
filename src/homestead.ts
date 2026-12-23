@@ -1,3 +1,9 @@
+import { groundSurvey, grown, levelGround, type Ground } from "./house-ground.ts";
+import { designHouse } from "./house-design.ts";
+import { choosePlot } from "./house-plot.ts";
+import { placeHouseCell } from "./house-place.ts";
+import { climbDown } from "./climb-down.ts";
+import type { CompiledCell } from "./house.ts";
 import { vanilla, type ServerAdapter } from "./servers/adapter.ts";
 import { runtimePath } from "./runtime-state.ts";
 import { nearHouse } from "./house-clearance.ts";
@@ -7,13 +13,24 @@ import { land, permitted, clearArea, trunk, soil } from "./land.ts";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { localPlan } from "./brain.ts";
+import { serverNotice } from "./chat-origin.ts";
+import {
+  refreshResources,
+  surveySite,
+  surveyWithRoutes,
+  type SiteSurvey,
+  type SurveyInput,
+} from "./survey.ts";
+import { pathProver } from "./site-routes.ts";
+import type { Wish } from "./house-brief.ts";
+import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-store.ts";
 import type { Decision } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
-import { walkGoal } from "./walk.ts";
+import { groundStep, walkGoal } from "./walk.ts";
 import { entityTexts, isOwnGrave } from "./graves.ts";
 import type { Job } from "./store.ts";
 import type { NightPolicy } from "./night-policy.ts";
@@ -28,15 +45,26 @@ import {
   pos,
   stairs,
   xyz,
+  type Box,
   type Point,
   type Zone,
 } from "./world.ts";
 
+const badSiteFile = () => runtimePath("home-avoid.json");
+/** Sites whose ground could not be made ready. */
+const badSites = (): Point[] => existsSync(badSiteFile()) ? JSON.parse(readFileSync(badSiteFile(), "utf8")) : [];
+/** Kept free of the permanent house: the cabin with its strips. */
+export const homeArea = (base: Vec3): Box => [base.x - 6, base.y - 12, base.z - 6, base.x + 10, base.y + 12, base.z + 14];
+
 const stateFile = runtimePath("home.json");
+const woods = ["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"];
 const { goals, Movements } = pf;
 const groundNames =
-  /^(grass_block|dirt|stone|sand|red_sand|(\w+_)?terracotta)$/;
+  /^(grass_block|dirt|coarse_dirt|podzol|rooted_dirt|stone|andesite|diorite|granite|sand|red_sand|(\w+_)?terracotta)$/;
 const plants = new Set([
+  "snow", "leaf_litter", "wildflowers", "pink_petals", "bush", "firefly_bush", "short_dry_grass", "tall_dry_grass",
+  "azure_bluet", "oxeye_daisy", "cornflower", "allium", "blue_orchid", "lily_of_the_valley", "brown_mushroom", "red_mushroom",
+  "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "sunflower", "lilac", "rose_bush", "peony",
   "short_grass",
   "tall_grass",
   "large_fern",
@@ -48,7 +76,7 @@ const plants = new Set([
 const width = 5,
   length = 7;
 
-type Site = { base: Point; marker: Point; wood: string; score: number };
+type Site = { base: Point; marker: Point; wood: string; score: number; /** Work before building; gone once done. */ ground?: Ground; failures?: number };
 type Home = {
   site: Site;
   timber?: boolean;
@@ -109,6 +137,8 @@ export class HomesteadBot {
   activity = "";
   life = new Life();
   greet?: () => Promise<void>;
+  preferredWood?: string;
+  houseWish?: Wish;
   ai?: Advisor;
   nightPolicy?: NightPolicy;
 
@@ -138,93 +168,159 @@ export class HomesteadBot {
   read = (p: Vec3) => this.bot.blockAt(p, false)?.name;
   free = (p: Vec3) => air(this.read(p)) || plants.has(this.read(p) ?? "");
 
-  sites(): Site[] {
+  // Read-only look at the loaded terrain around the player.
+  survey(): SiteSurvey {
+    return surveySite(this.siteInput());
+  }
+
+  // The same, with routes to resources and sites checked by the pathfinder.
+  surveyRoutes() {
+    return surveyWithRoutes(this.siteInput(), pathProver(this.bot));
+  }
+
+  /** The search for a home: a wide look that follows the ground and also takes
+   * spots that need a little digging, filling or felling first. */
+  siteInput(): SurveyInput {
+    const input = this.surveyInput(undefined, 72);
+    const permissions = land(), { read } = input;
+    const travel = this.allowedZone?.travel ?? ([input.center.x - 160, input.center.y - 64, input.center.z - 160, input.center.x + 160, input.center.y + 64, input.center.z + 160] as Box);
+    const wild = (p: Vec3) => grown(this.bot, p);
+    // By hand and with nothing in stock: no rock, and no more filling than was dug.
+    const level = groundSurvey(read, permissions, travel, [], { apron: 0, limit: 40, rock: false, use: "home", grown: wild });
+    const house = designHouse({ style: "cottage", width: 7, depth: 9, wood: "oak", stone: true, glass: false, bed: false });
+    return {
+      ...input,
+      height: 48,
+      prepare: ({ x, y, z }) => {
+        const ground = level([x - 2, y, z - 2, x + width - 1, y + 5, z + length + 1]);
+        return typeof ground === "string" || ground.fill.length > ground.cut.length * 0.7 ? undefined : ground;
+      },
+      spacious: (base) => {
+        try {
+          choosePlot(house, base, read, permissions, travel, [homeArea(base)], 0, wild);
+          return true;
+        } catch { return false; }
+      },
+    };
+  }
+
+  surveyInput(center = this.bot.entity.position.floored(), radius = 26): SurveyInput {
     const b = this.bot,
-      center = b.entity.position.floored();
-
-    const availableWood = [
-      "oak",
-      "jungle",
-      "acacia",
-      "birch",
-      "spruce",
-      "dark_oak",
-    ]
-      .map((wood) => ({
-        wood,
-        occurrences: b.findBlocks({
-          matching: b.registry.blocksByName[wood + "_log"].id,
-          maxDistance: 52,
-          count: 32,
-          useExtraInfo: (block) =>
-            [
-              "dirt",
-              "grass_block",
-              "podzol",
-              "coarse_dirt",
-              "rooted_dirt",
-            ].includes(this.read(block.position.offset(0, -1, 0)) ?? ""),
-        }),
-      }))
-      .filter((entry) => entry.occurrences.length);
-
-    if (!availableWood.length) return [];
-    const result: Site[] = [];
+      cap = 256;
     const memo = new Map<string, string | undefined>();
-    const block = (p: Vec3) => {
+    const read = (p: Vec3) => {
       const key = p.toString();
       if (!memo.has(key)) memo.set(key, this.read(p));
       return memo.get(key);
     };
-    for (let x = center.x - 26; x <= center.x + 26; x += 2)
-      for (let z = center.z - 26; z <= center.z + 26; z += 2) {
-        for (let y = center.y - 7; y <= center.y + 5; y++) {
-          const origin = new Vec3(x, y, z);
-          const pads = [origin.offset(-2, 0, 2), origin.offset(2, 0, -2)];
-          let valid = pads.every(
-            (p) =>
-              groundNames.test(block(p.offset(0, -1, 0)) ?? "") &&
-              (air(block(p)) || plants.has(block(p) ?? "")),
-          );
-          for (let dx = 0; valid && dx < width; dx++)
-            for (let dz = 0; valid && dz <= length + 1; dz++) {
-              const p = origin.offset(dx, 0, dz);
-              if (!groundNames.test(block(p.offset(0, -1, 0)) ?? "")) {
-                valid = false;
-                break;
-              }
-              for (let dy = 0; dy <= 5; dy++) {
-                const name = block(p.offset(0, dy, 0));
-                if (!air(name) && !(dy === 0 && plants.has(name ?? ""))) {
-                  valid = false;
-                  break;
-                }
-              }
-            }
-          if (!valid || (this.allowedZone && ![origin.offset(-8,-4,-8),origin.offset(8,12,8),pads[0]].every(p => inside(this.allowedZone!.build,p)))) continue;
-          const nearby = availableWood
-            .map(({ wood, occurrences }) => ({
-              wood,
-              count: occurrences.filter((p) => p.distanceTo(origin) < 24)
-                .length,
-              distance: Math.min(
-                ...occurrences.map((p) => p.distanceTo(origin)),
-              ),
-            }))
-            .sort((a, c) => c.count - a.count || a.distance - c.distance)[0];
-          if (nearby.distance > 35) continue;
-          result.push({
-            base: xyz(origin),
-            marker: xyz(pads[0]),
-            wood: nearby.wood,
-            score:
-              nearby.count * 0.9 -
-              nearby.distance -
-              origin.distanceTo(center) * 0.45,
-          });
-        }
-      }
-    return result.sort((a, b) => b.score - a.score).slice(0, 8);
+    const find = (
+      match: RegExp,
+      useExtraInfo?: (block: { position: Vec3 }) => boolean,
+      maxDistance = 52,
+      count = cap,
+    ) => {
+      const matching = Object.values(b.registry.blocksByName)
+        .filter((block) => match.test(block.name))
+        .map((block) => block.id);
+      return b.findBlocks({ point: center, matching, maxDistance, count, useExtraInfo });
+    };
+    // Buried blocks are not promised: only those touching air count.
+    const exposed = (block: { position: Vec3 }) =>
+      [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+      ].some(([x, y, z]) => air(read(block.position.offset(x, y, z))));
+    const trees = woods.map((wood) => ({
+      wood,
+      positions: find(new RegExp("^" + wood + "_log$"), (block) =>
+        soil.test(read(block.position.offset(0, -1, 0)) ?? ""),
+        // Sites far out need the trees around them too.
+        Math.max(52, radius + 24),
+        radius > 26 ? 4 * cap : cap,
+      ),
+    }));
+    const animals = Object.values(b.entities)
+      .filter(
+        (e) =>
+          /^(cow|pig|sheep|chicken)$/.test(e.name ?? "") &&
+          e.position.distanceTo(center) <= 52,
+      )
+      .map((e) => e.position);
+    const permissions = land();
+    return {
+      center,
+      radius,
+      read,
+      rules: { width, length, ground: groundNames, plants },
+      allowed: (p) => permitted(permissions, p, "home"),
+      zone: this.allowedZone,
+      trees,
+      finds: {
+        // Only these drop cobblestone; the variants are separate materials.
+        stone: find(/^(stone|cobblestone)$/, exposed),
+        rock: find(/^(andesite|diorite|granite|deepslate|tuff)$/, exposed),
+        sand: find(/^sand$/, exposed),
+        clay: find(/^clay$/, exposed),
+        water: find(/^water$/, exposed),
+        crops: find(/^(wheat|carrots|potatoes|beetroots|sugar_cane|pumpkin|melon)$/),
+        animals,
+        structures: find(
+          /(_planks|_door|_bed|_fence|_wall_sign|glass|glass_pane)$|^(crafting_table|chest|furnace|farmland)$/,
+        ),
+      },
+      cap,
+      preferredWood: this.preferredWood,
+      now: Date.now(),
+    };
+  }
+
+  // Recount resources around an established home when the saved survey is old
+  // or a trip has since found something depleted. The home is never moved.
+  refreshSurvey(force = false) {
+    try {
+      if (!existsSync(stateFile)) return false;
+      const saved = readSurvey();
+      const center = new Vec3(...(saved?.center ?? this.load().site.base));
+      const here = this.bot.entity.position;
+      const away = Math.hypot(here.x - center.x, here.z - center.z);
+      // From far off, unloaded terrain would look like missing resources.
+      if (away > 40 || (!force && !surveyDue(saved, depletedMarks()))) return false;
+      for (const x of [-26, 0, 26])
+        for (const z of [-26, 0, 26])
+          if (this.read(center.offset(x, 0, z)) === undefined) return false;
+      const input = this.surveyInput(center);
+      // Animals are only visible from nearby.
+      if (away > 16) delete input.finds.animals;
+      const empty: SiteSurvey = {
+        version: 1,
+        at: input.now,
+        center: xyz(center),
+        radius: input.radius,
+        coverage: { sampled: 0, unknown: 0 },
+        resources: {},
+        candidates: [],
+        rejected: {},
+        palette: { sand: false, clay: false, missing: [] },
+      };
+      writeSurvey(refreshResources(saved ?? empty, input));
+      return true;
+    } catch (error) {
+      console.log("SURVEY_REFRESH_SKIP", String(error).slice(0, 100));
+      return false;
+    }
+  }
+
+  sites(): Site[] {
+    return this.survey().candidates.map(({ base, marker, wood, score }) => ({
+      base,
+      marker,
+      wood,
+      score,
+    }));
   }
 
   load(): Home {
@@ -240,10 +336,104 @@ export class HomesteadBot {
     renameSync(temporary, stateFile);
   }
 
-  choose(index: number) {
+  /** Survey from here and, if nothing fits, from a few places farther on. */
+  async findSite(index: number) {
+    const b = this.bot;
+    await climbDown(b, () => this.ready() && !this.halted);
+    const start = b.entity.position.clone();
+    const skipped = badSites();
+    const look = async () => {
+      const found = await this.surveyRoutes();
+      found.candidates = found.candidates.filter((c) => !skipped.some((p) => pos(p).distanceTo(pos(c.base)) < 8));
+      return found;
+    };
+    // One lonely tree does not make a cabin; look farther before taking that.
+    const good = (s: SiteSurvey) => (s.candidates[index]?.parts.trunks ?? 0) >= 4;
+    let survey = await look(), died = false;
+    if (good(survey) || !this.allowedZone) return survey;
+    const fell = () => { died = true; };
+    b.once("death", fell);
+    try {
+      return await this.scoutSites(start, survey, look, good, () => died);
+    } finally {
+      b.off("death", fell);
+    }
+  }
+
+  private async scoutSites(start: Vec3, survey: SiteSurvey, look: () => Promise<SiteSurvey>, good: (s: SiteSurvey) => boolean, died: () => boolean) {
+    const b = this.bot;
+    const zone = this.allowedZone!;
+    for (const [dx, dz] of [[1, 0], [0, 1], [-1, 0], [0, -1]]) {
+      if (died()) throw Error("died while looking for a home site");
+      if (!this.ready() || this.halted || b.health < 14 || b.time.timeOfDay > 11000) break;
+      const goal = start.offset(dx * 56, 0, dz * 56);
+      if (!inside(zone.travel, new Vec3(goal.x, start.y, goal.z)) || !inside(zone.build, new Vec3(goal.x, start.y, goal.z))) continue;
+      try {
+        await walkGoal(b, new goals.GoalNearXZ(goal.x, goal.z, 6), () => {
+          if (!this.ready() || this.halted || died()) throw Error("site search stopped");
+        }, { timeoutMs: 60000, searchMs: 8000, canStep: groundStep(b) });
+      } catch (error) {
+        console.log("SITE_SCOUT_SKIP", dx, dz, String(error).slice(0, 120));
+      }
+      if (b.entity.position.distanceTo(start) < 24) continue;
+      await b.waitForChunksToLoad();
+      const next = await look();
+      console.log("SITE_SCOUT", dx, dz, next.candidates.length);
+      if (good(next)) return next;
+      if (next.candidates.length && !survey.candidates.length) { survey = next; continue; }
+      if (!survey.candidates.length && next.coverage.unknown < survey.coverage.unknown) survey = next;
+    }
+    return survey;
+  }
+
+  /** Make the chosen spot fit before anything is claimed or built on it. */
+  async prepareSite(home: Home, sk: Skills) {
+    const { ground, base } = home.site;
+    if (!ground) return;
+    const b = this.bot, [x, y, z] = base, area: Box = [x - 4, y - 4, z - 4, x + width + 2, y + 8, z + length + 4];
+    if (!inside(area, b.entity.position.floored())) await sk.go(new goals.GoalNear(x + 2, y, z + 4, 4));
+    const until = Date.now() + 240000, stopped = () => !this.ready() || this.halted;
+    const cell = (at: Point, name: string): CompiledCell => ({ at, local: at, name, state: {}, phase: "temporary" });
+    const result = await levelGround(ground, {
+      bot: b, skills: sk, floor: y, halted: stopped, over: () => Date.now() > until,
+      stand: (p) => inside(area, p.floored()) && sk.canChange?.(p.floored()) !== false,
+      filling: () => "dirt",
+      place: (at, item, from) => placeHouseCell(b, sk, cell(at, item), item, undefined, undefined, from, stopped),
+      gather: async () => { await this.collectDropsNear(new Vec3(x + 1, y, z + 3), 8, () => !stopped()); },
+    });
+    if (result) throw Error("home site not ready: " + (result.error ?? "more to do"));
+    delete home.site.ground;
+    this.save(home);
+    console.log("SITE_READY", base);
+  }
+
+  async choose(index: number) {
     if (existsSync(stateFile)) throw Error("a home plan already exists");
-    const site = this.sites()[index];
-    if (!site) throw Error("no flat site near wood in the loaded area");
+    const survey = await this.findSite(index);
+    if (existsSync(stateFile)) throw Error("a home plan already exists");
+    const picked = survey.candidates[index];
+    // Kept even when nothing fits, so the owner can see why.
+    survey.chosen = picked;
+    survey.palette.wood = picked?.wood;
+    writeSurvey(survey);
+    console.log(
+      "SITE_SURVEY",
+      JSON.stringify({
+        chosen: picked?.base,
+        palette: survey.palette,
+        rejected: survey.rejected,
+        coverage: survey.coverage,
+      }),
+    );
+    if (!picked)
+      throw Error(
+        "No suitable authorized home site in loaded terrain: " +
+          (Object.entries(survey.rejected)
+            .map(([reason, r]) => reason + " " + r.count)
+            .join(", ") || "nothing surveyed"),
+      );
+    const { base, marker, wood, score, ground } = picked;
+    const site = { base, marker, wood, score, ...(ground ? { ground } : {}) };
     const plan: Decision = {
       action: "build",
       item: "none",
@@ -554,6 +744,20 @@ export class HomesteadBot {
     const b = this.bot,
       sk = this.skills(home),
       marker = pos(home.site.marker);
+    try {
+      await this.prepareSite(home, sk);
+    } catch (error) {
+      // Nothing is claimed or built yet, so another site costs little.
+      home.site.failures = (home.site.failures ?? 0) + 1;
+      if (home.site.failures < 3 || !this.ready() || this.halted) {
+        this.save(home);
+        throw error;
+      }
+      writeFileSync(badSiteFile(), JSON.stringify([...badSites(), home.site.base]) + "\n", { mode: 0o600 });
+      rmSync(stateFile, { force: true });
+      console.log("SITE_GIVEN_UP", home.site.base, String(error).slice(0, 200));
+      throw Error("home site given up, choose another: " + String(error).slice(0, 200));
+    }
     if (plants.has(this.read(marker) ?? "")) await this.removePlant(marker, sk);
     if (!air(this.read(marker)))
       throw Error("reserved claim position is occupied");
@@ -567,7 +771,7 @@ export class HomesteadBot {
       throw Error("claim block absent");
     let feedback = "";
     const seen = (message: string, origin: string) => {
-      if (origin !== "chat" && this.server.claimFeedback?.(message, b.username)) feedback = message;
+      if (serverNotice(message, origin) && this.server.claimFeedback?.(message, b.username)) feedback = message;
     };
     b.on("messagestr", seen);
     try {
@@ -870,12 +1074,22 @@ export class HomesteadBot {
           }
           if (
             !home.respawn &&
+            Date.now() > this.bedRetry &&
             cells
               .filter((c) => c.at[1] === home.site.base[1])
               .every((c) => this.read(pos(c.at)) === c.name)
           ) {
             this.save(home);
-            await this.bed();
+            try {
+              await this.bed();
+            } catch (error) {
+              if (!/No sheep found/.test(String(error)) || retreat || this.halted) throw error;
+              await this.seekSheep(home, sk);
+              // The walls need not wait for a sheep.
+              if (diff(cells, this.read).todo.length) this.bedRetry = Date.now() + 120000;
+              else throw error;
+              continue;
+            }
             return;
           }
           if (home.timber) {
@@ -989,6 +1203,22 @@ export class HomesteadBot {
         home.job.progress,
         JSON.stringify(inventory(b)),
       );
+    }
+  }
+
+  bedRetry = 0;
+  sheepSearch = 0;
+  /** Look for sheep in another direction each time. */
+  async seekSheep(home: Home, sk: Skills) {
+    const b = this.bot, [x, , z] = home.site.marker;
+    const [dx, dz] = [[1, 0], [0, 1], [-1, 0], [0, -1]][this.sheepSearch++ % 4];
+    const seen = () => Object.values(b.entities).some((e) => e.name === "sheep" && e.isValid && inside(sk.z.mine, e.position));
+    try {
+      await walkGoal(b, new goals.GoalNearXZ(x + dx * 36, z + dz * 36, 5), () => sk.check(),
+        { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: seen });
+    } catch (error) {
+      if (!this.ready() || this.halted) throw error;
+      console.log("SHEEP_SEARCH", dx, dz, seen(), String(error).slice(0, 100));
     }
   }
 
@@ -1363,7 +1593,7 @@ export class HomesteadBot {
     let message = "";
     const listener = (text: string, origin: string) => {
       if (
-        origin !== "chat" &&
+        serverNotice(text, origin) &&
         /теперь это твой дом|точка возрождения|точка появления|respawn point set|(?:дом|кровать).{0,35}(?:установлен|сохранен|привязан)/i.test(
           text,
         )

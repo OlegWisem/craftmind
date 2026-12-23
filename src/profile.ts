@@ -1,3 +1,4 @@
+import { checkWish, type Wish } from "./house-brief.ts";
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AIConfig } from "./ai-provider.ts";
@@ -32,7 +33,16 @@ export type Profile = {
   land?: Land;
   privateWorld?: boolean;
   maxCallsPerHour?: number;
+  // Wishes for the permanent house; anything left out is chosen from the survey.
+  house?: Wish;
+  // Wood the owner would like for the home, if it grows nearby.
+  preferredWood?: "oak" | "jungle" | "acacia" | "birch" | "spruce" | "dark_oak";
 };
+// Without an explicit limit a chatty server could drive unlimited AI spend.
+export const DEFAULT_MAX_CALLS_PER_HOUR = 120;
+export function maxCallsPerHour(p: Pick<Profile, "maxCallsPerHour">) {
+  return p.maxCallsPerHour ?? DEFAULT_MAX_CALLS_PER_HOUR;
+}
 export function profilePath(name: string) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name))
     throw Error("Invalid profile name");
@@ -74,14 +84,37 @@ export function validateProfile(p: Profile) {
     throw Error("A goal, persona and priorities are required");
   if (
     !p.ai?.model ||
+    typeof p.ai.model !== "string" ||
     !["openai-compatible", "command", "module", "opencode"].includes(p.ai.kind)
   )
     throw Error("Configure an AI model and provider");
+  if (
+    p.preferredWood !== undefined &&
+    !["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"].includes(
+      p.preferredWood,
+    )
+  )
+    throw Error("Unknown preferred wood");
+  if (p.house !== undefined) checkWish(p.house);
+  for (const [name, value] of [
+    ["privateWorld", p.privateWorld],
+    ["autoRespawn", p.autoRespawn],
+    ["server.register", p.server.register],
+    ["server.acceptResourcePack", p.server.acceptResourcePack],
+  ] as const)
+    if (value !== undefined && typeof value !== "boolean")
+      throw Error(name + " must be true or false");
   if (
     p.ai.kind === "openai-compatible" &&
     (typeof p.ai.endpoint !== "string" || !p.ai.endpoint)
   )
     throw Error("AI endpoint required");
+  if (p.ai.kind === "openai-compatible")
+    try {
+      new URL(p.ai.endpoint);
+    } catch {
+      throw Error("AI endpoint must be a valid URL");
+    }
   if (
     p.ai.kind === "command" &&
     (!p.ai.executable ||

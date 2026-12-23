@@ -127,6 +127,7 @@ export function placementMeta(cell: CompiledCell): Omit<CellMeta, "secondary" | 
   if (name.endsWith("_wall_banner"))
     return { item: name.replace("_wall_banner", "_banner") };
   if (name === "sweet_berry_bush") return { item: "sweet_berries" };
+  if (name === "wall_torch") return { item: "torch" };
   if (RAW_STRIPPED.test(name))
     return { item: name.replace(/^stripped_/, ""), finish: "strip" };
   if (name === "lever" && state.powered === "true")
@@ -333,7 +334,7 @@ export function cellHasSupport(
     east: [-1, 0, 0],
   };
   const wallSupported =
-    /_(wall_sign|wall_banner)$/.test(cell.name) ||
+    /_(wall_sign|wall_banner)$|^(wall_torch|ladder)$/.test(cell.name) ||
     ((/_button$/.test(cell.name) || cell.name === "lever" || cell.name === "grindstone") &&
       face === "wall");
   if (wallSupported && facing && opposite[facing]) {
@@ -724,6 +725,34 @@ export function recoverEmptyCells(plan:BuildPlan,journal:BuildJournal,
   if(retry)delete journal.pending;
   if(lost.length)journal.verified=journal.verified.filter(i=>!lost.includes(i));
   return {lost,retry};
+}
+
+/** Compare the journal with the world after a break. A block that is gone is
+ * simply due again. `redo` are our own halves or misplaced blocks to take out
+ * first; `conflicts` hold somebody else's block and are left alone. */
+export function settleJournal(plan: BuildPlan, journal: BuildJournal, io: Pick<HouseBuildIO, "read" | "allowed" | "count">) {
+  const before = journal.verified.length, pending = journal.pending;
+  const own = new Set(journal.verified);
+  const { lost, retry } = recoverEmptyCells(plan, journal, io);
+  const redo: number[] = [], conflicts: number[] = [];
+  plan.cells.forEach((cell, i) => {
+    if (plan.meta[i].secondary) return;
+    const other = plan.pairPrimary.get(i), pair = other === undefined ? [i] : [i, other];
+    const seen = pair.map((n) => io.read(plan.cells[n]));
+    if (seen.some((s) => !s)) throw Error("house volume not loaded");
+    if (seen.every((s) => air(s!.name))) return;
+    if (pair.every((n, k) => seen[k]!.name === plan.cells[n].name && matchesBuildState(plan.cells[n], seen[k]!.name, seen[k]!.state))) return;
+    // Only names we would have put there ourselves can be ours.
+    const ours = pair.every((n, k) => air(seen[k]!.name) || seen[k]!.name === plan.cells[n].name);
+    const placed = pending?.index === i && pending.step === "place" && io.count(pending.item) === pending.before - 1;
+    if (pending?.index === i && pending.step !== "place") return;
+    if (ours && placed && plan.meta[i].finish) return;
+    if (ours && (placed || pair.length > 1 && pair.some((n) => own.has(n)))) redo.push(i);
+    else conflicts.push(i);
+    if (pending?.index === i) delete journal.pending;
+    journal.verified = journal.verified.filter((n) => !pair.includes(n));
+  });
+  return { lost, retry, redo, conflicts, changed: retry || journal.verified.length !== before || journal.pending !== pending };
 }
 
 /** A confirmed, self-placed block was removed but its drop was lost. */
