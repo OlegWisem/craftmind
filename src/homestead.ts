@@ -561,14 +561,35 @@ export class HomesteadBot {
     const planks = species + "_planks";
     const origin = pos(h.site.marker);
     const zones = land();
+    const basePoint = h.site.base;
+    const design: Decision = h.job.plan ?? {
+      action: "build",
+      item: "none",
+      count: 1,
+      wood: species,
+      width: 5,
+      length: 7,
+      roof: "stepped",
+      site: 0,
+      radius: 28,
+      reason: "Starter cabin",
+      proposal: "",
+      message: "",
+    };
+    const cabin = new Set(
+      [
+        ...house(basePoint, design, !!h.timber),
+        ...stairs(basePoint, design, !!h.timber),
+      ].map((c) => pos(c.at).toString()),
+    );
     const plan = (p: Vec3) =>
       trunk(
         p,
         name,
         this.read,
         (v) =>
-          inside(sk.z.mine, v) &&
-          !inside(sk.z.build, v) &&
+          inside(sk.z.travel, v) &&
+          !cabin.has(v.toString()) &&
           permitted(zones, v, "forest") &&
           clearArea(this.read, v, zones, true),
         (v) => this.naturalTrunk(v, name),
@@ -576,11 +597,12 @@ export class HomesteadBot {
     const logs = b.findBlocks({
       point: origin,
       matching: b.registry.blocksByName[name].id,
-      maxDistance: 48,
-      count: 50,
+      maxDistance: 180,
+      count: 256,
       useExtraInfo: (block) => {
         const p = block.position;
         return (
+          inside(sk.z.travel, p) &&
           permitted(zones, p, "forest") &&
           soil.test(this.read(p.offset(0, -1, 0)) ?? "") &&
           (sk.skipped.get(p.toString()) ?? 0) <= Date.now()
@@ -599,7 +621,7 @@ export class HomesteadBot {
         console.log("TREE_SKIP", xyz(root), "plan");
         continue;
       }
-      if (await sk.reachable(new goals.GoalNear(...xyz(root), 1), true)) {
+      if (await sk.reachable(new goals.GoalNear(...xyz(root), 1), true, 8000)) {
         p = root;
         break;
       }

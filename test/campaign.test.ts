@@ -195,7 +195,7 @@ test("protection wins over reviewed areas, unloaded and built surroundings veto 
 });
 test("tree must have soil, leaves and no diagonal branches, harvest crown first", () => {
   const tree = (p: Vec3) =>
-    p.x === 0 && p.z === 0 && p.y >= 0 && p.y < 5 ? "jungle_log" : world(p);
+    p.x === 0 && p.z === 0 && p.y >= 0 && p.y < 6 ? "jungle_log" : world(p);
   const plan = (read: typeof tree, leaves = true) =>
     trunk(
       zero,
@@ -206,7 +206,7 @@ test("tree must have soil, leaves and no diagonal branches, harvest crown first"
     );
   assert.deepEqual(
     plan(tree).map((v) => v.y),
-    [4, 3, 2, 1, 0],
+    [5, 4, 3, 2, 1, 0],
   );
   assert.equal(plan(tree, false).length, 0);
   assert.equal(
@@ -214,7 +214,7 @@ test("tree must have soil, leaves and no diagonal branches, harvest crown first"
     0,
   );
   assert.equal(
-    plan((p) => (p.equals(new Vec3(0, 5, 0)) ? "jungle_log" : tree(p))).length,
+    plan((p) => (p.equals(new Vec3(0, 6, 0)) ? "jungle_log" : tree(p))).length,
     0,
   );
 });
@@ -222,6 +222,7 @@ test("natural leaf litter does not make an otherwise authorized forest look buil
   const land = {forest:[],estate:[],quarry:[],protected:[]};
   const read = (p: Vec3) => p.equals(new Vec3(1,0,0)) ? "leaf_litter" : "air";
   assert.equal(clearArea(read,zero,land,true),true);
+  assert.equal(clearArea((p) => p.equals(new Vec3(1,0,0)) ? "orange_terracotta" : "air",zero,land,true),true);
   assert.equal(clearArea(read,zero,land),false);
   assert.equal(clearArea(read,zero,{...land,protected:[[1,0,0,1,0,0]]},true),false);
 });
