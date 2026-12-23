@@ -113,6 +113,7 @@ import {
   mineRoute,
   mineCells,
   torchNeeded,
+  torchPlacements,
   torchClearance,
   torchLightThreshold,
   type MinePlan,
@@ -492,6 +493,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
 
   const furnaces = [base.offset(1, 1, 3), base.offset(3, 1, 3)];
   if(rebuilding && state.kilnAt)furnaces[0]=pos(state.kilnAt);
+  const homeFurnace = () =>
+    furnaces.find((p) => home.read(p) === "furnace") ??
+    furnaces.find((p) => air(home.read(p))) ??
+    furnaces[0];
   const wood = state.site.wood;
   let safeWork = 0;
   let manualGuardOff = false;
@@ -2282,9 +2287,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     await enter();
     if(!rebuilding)await walk(base.offset(2, 1, 3));
     await emptyHand();
-    s.furnaceSite = furnaces[1];
-    if (home.read(furnaces[1]) !== "furnace")
-      throw Error("missing furnace");
+    s.furnaceSite = homeFurnace();
     let cooked = 0;
     for (const raw of kinds) {
       for(let attempts=0; s.count(raw)>0 && cooked<6 && attempts<10; attempts++) {
@@ -2787,6 +2790,14 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }
       }
       const anchor = new Vec3(baseLog.x, standY, baseLog.z);
+      const reachableTop = Math.max(...comp.map((v) => v.y)) + 0.5;
+      // One boost block raises the eye by at most one block. Isolated canopy
+      // logs high above the ground are leftovers of earlier cuts, not trees.
+      if (reachableTop - (anchor.y + 1.62) > 5.3) {
+        for (const v of comp) skipped.set(v.toString(), Date.now() + 600000);
+        console.log("TREE_SKIP", xyz(anchor), "too high");
+        continue;
+      }
       let ok = true;
       for (const v of comp) {
         if (
@@ -3329,8 +3340,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   const areaRead = (p: Vec3) => {
     const n = floorRead(p);
     if ((n === "crafting_table" || n === "furnace") && isOwnStation(p)) return "stone";
-    // Only the confirmed floor torches placed on this shaft are ours.
-    return n === "torch" &&
+    // Only torches placed by this shaft are treated as clear passages.
+    return (n === "torch" || n === "wall_torch") &&
       state.freshMine?.lights?.some((v) => pos(v).equals(p))
       ? "air"
       : n;
@@ -3475,11 +3486,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       b.registry.blocksByName.torch?.id,
       b.registry.blocksByName.wall_torch?.id,
     ].filter((id): id is number => id != null);
-    async function torchCheck(behind: Vec3) {
+    async function torchCheck(behind: Vec3, avoid: Vec3[] = []) {
       if (
         !air(home.read(behind)) ||
-        !air(home.read(behind.offset(0, 1, 0))) ||
-        !floorSolid(behind.offset(0, -1, 0))
+        !air(home.read(behind.offset(0, 1, 0)))
       )
         return;
       const block = b.blockAt(behind);
@@ -3504,12 +3514,29 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           })
         : [];
       if (near.length) lastTorch = near[0];
+      const freshPath = state.freshMine?.path.map(pos) ?? [];
+      const reserved = (q: Vec3) =>
+        routeCells.has(q.toString()) ||
+        freshPath.some((v) => v.equals(q)) ||
+        avoid.some((v) => v.equals(q));
+      const placements = torchPlacements(behind, {
+        isOpen: (q) => air(home.read(q)),
+        isFloorSolid: (q) => floorSolid(q),
+        isSupport: (q) => {
+          const support = b.blockAt(q);
+          return !!support &&
+            support.boundingBox === "block" &&
+            !["water", "lava"].includes(support.name) &&
+            !desirable(q);
+        },
+        reserved,
+      });
       const needed = torchNeeded({
         blockLight: block?.light ?? 0,
         skyLight: block?.skyLight ?? 0,
         night: isNight(b.time.timeOfDay),
         nearestTorch: near.length ? behind.distanceTo(near[0]) : null,
-        floorSolid: true,
+        floorSolid: placements.length > 0,
         alreadyTorch: ["torch", "wall_torch"].includes(home.read(behind) ?? ""),
       });
       if (!needed) return;
@@ -3517,31 +3544,51 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         darkSteps++;
         return;
       }
-      try {
-        await b.equip(b.registry.itemsByName.torch.id, "hand");
-        s.check();
-        await b.placeBlock(
-          b.blockAt(behind.offset(0, -1, 0))!,
-          new Vec3(0, 1, 0),
-        );
-        await delay(250);
-        if (!["torch", "wall_torch"].includes(home.read(behind) ?? ""))
-          throw Error("torch unconfirmed");
-        if (
-          state.freshMine &&
-          home.read(behind) === "torch" &&
-          state.freshMine.path.some((v) => pos(v).equals(behind))
-        ) {
-          (state.freshMine.lights ??= []).push(xyz(behind));
+      let placed: (typeof placements)[number] | undefined;
+      for (const spot of placements) {
+        try {
+          const support = b.blockAt(spot.support);
+          if (!support || !air(home.read(spot.cell)))
+            throw Error("torch site changed");
+          await b.equip(b.registry.itemsByName.torch.id, "hand");
+          s.check();
+          await b.placeBlock(support, spot.face);
+          await delay(250);
+          const placedName = home.read(spot.cell);
+          if (!["torch", "wall_torch"].includes(placedName ?? ""))
+            throw Error("torch unconfirmed");
+          if (spot.wall && placedName !== "wall_torch")
+            throw Error("wall torch unconfirmed");
+          if (!spot.wall && placedName !== "torch")
+            throw Error("floor torch unconfirmed");
+          placed = spot;
+          break;
+        } catch (error) {
+          if (!watch.ok() || home.halted) throw error;
+          console.log(
+            "TORCH_SKIP",
+            xyz(spot.cell),
+            xyz(spot.support),
+            String(error),
+          );
+        }
+      }
+      if (!placed) return;
+      if (state.freshMine) {
+        const lights = (state.freshMine.lights ??= []);
+        if (!lights.some((v) => pos(v).equals(placed.cell))) {
+          lights.push(xyz(placed.cell));
           home.save(state);
         }
-        lastTorch = behind;
-        darkSteps = 0;
-        console.log("TORCH", xyz(behind));
-      } catch (error) {
-        if (!watch.ok() || home.halted) throw error;
-        console.log("TORCH_SKIP", xyz(behind), String(error));
       }
+      lastTorch = placed.cell;
+      darkSteps = 0;
+      console.log(
+        "TORCH",
+        xyz(placed.cell),
+        placed.wall ? "wall" : "floor",
+        xyz(placed.support),
+      );
     }
     async function lightAround() {
       if (!s.count("torch")) return false;
@@ -3659,7 +3706,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         behind && air(home.read(behind)) && floorSolid(behind.offset(0, -1, 0))
           ? behind
           : stand;
-      await torchCheck(torchSpot);
+      await torchCheck(torchSpot, [v]);
       if (darkSteps > 4 && !s.count("torch")) throw Error("replenish torches");
       const soft = ["dirt", "gravel", "grass_block"].includes(block.name);
       const tool = soft
@@ -4864,9 +4911,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await enter();
       if(!rebuilding)await walk(base.offset(2, 1, 3));
       await emptyHand();
-      s.furnaceSite = furnaces[0];
-      if (home.read(s.furnaceSite) !== "furnace")
-        throw Error("missing furnace");
+      s.furnaceSite = homeFurnace();
       await s.smelt("iron_ingot", "raw_iron");
       return false;
     }
@@ -7549,8 +7594,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await enter();
       if(!rebuilding)await walk(base.offset(2, 1, 3));
       await emptyHand();
-      s.furnaceSite = furnaces[1];
-      if (home.read(furnaces[1]) !== "furnace") throw Error("missing furnace");
+      s.furnaceSite = homeFurnace();
       await s.smelt("glass", "sand");
     }
     console.log("GLASS", s.count("glass"));
@@ -7622,18 +7666,17 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await enter();
       if(!rebuilding)await walk(base.offset(2, 1, 3));
       await emptyHand();
-      s.furnaceSite = furnaces[1];
+      s.furnaceSite = homeFurnace();
       if (!s.count("coal") && !s.count("charcoal")) {
         const logSp = logSpecies();
-        if (!logSp || home.read(furnaces[1]) !== "furnace")
-          throw Error("bring wood");
+        if (!logSp) throw Error("bring wood");
         if (anyPlanks() < 1) {
           if (s.count(logSp + "_log") < 2) throw Error("bring wood");
           s.wood = logSp;
           await s.craft(logSp + "_planks");
         }
         await emptyHand();
-        s.furnaceSite = furnaces[1];
+        s.furnaceSite = homeFurnace();
         await s.smelt("charcoal", logSp + "_log");
       }
       console.log("FUEL", inventory(b));
@@ -7900,7 +7943,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       if (possible < 1) throw Error("house ingredients missing for " + batch.item);
       if (batch.kind === "smelt") {
         await enter();
-        s.furnaceSite = furnaces[1];
+        s.furnaceSite = homeFurnace();
         await s.smelt(batch.item, Object.keys(batch.ingredients)[0]);
       } else await safeTask(() => craftBatch(batch.item, possible, batch));
       return "made " + batch.item;
@@ -8502,7 +8545,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     });
     function materialGoal(stock:Record<string,number>) {
       if(!inConstruction(houseProject))
-        return purpose(stock,houseProject.procurementTargets??{},journey.round,selectedHouseWood);
+        return houseProject
+          ? purpose(stock,houseProject.procurementTargets??{},journey.round,selectedHouseWood)
+          : undefined;
       if(!life.inventoryKnown || horizontal(base,b.entity.position)>20)return;
       const raw={...houseDemand().raw};
       for(const name of Object.keys(raw))
@@ -10231,7 +10276,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           if(s.count("raw_iron") && (s.count("coal") || s.count("charcoal") || anyPlanks()) && houseReady("night-smelt")) {
             houseDelay("night-smelt",15000);
             await enter();
-            s.furnaceSite=furnaces[0];
+            s.furnaceSite=homeFurnace();
             await s.smelt("iron_ingot","raw_iron",true);
             record("supply","night-smelt");
             continue;
@@ -10780,7 +10825,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 await home.returnHome(state);
               await enter();
               if(!rebuilding)await walk(base.offset(2, 1, 3));
-              s.furnaceSite = furnaces[1];
+              s.furnaceSite = homeFurnace();
               await s.smelt("glass", "sand");
             } else {
               record("missing", next.name);
@@ -11247,9 +11292,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 await enter();
                 if(!rebuilding)await walk(base.offset(2, 1, 3));
                 await emptyHand();
-                s.furnaceSite = furnaces[1];
-                if (home.read(furnaces[1]) !== "furnace")
-                  throw Error("missing furnace");
+                s.furnaceSite = homeFurnace();
                 await s.smelt("glass", "sand");
                 record("supply", "glass");
                 continue;
@@ -11548,7 +11591,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const stations = stationSites(pos(state.site.marker), home.read);
     const known=state.workbenchAt && pos(state.workbenchAt);
     s.workbench = known && home.read(known)==="crafting_table" ? known : home.read(benchSite)==="crafting_table" ? benchSite : stations.bench;
-    s.furnaceSite = state.kilnAt ? pos(state.kilnAt) : stations.furnace;
+    s.furnaceSite = state.kilnAt ? pos(state.kilnAt) : homeFurnace();
     if(rebuilding && home.read(furnaces[1])!=="furnace" && home.read(furnaces[0])==="furnace")
       furnaces[1]=furnaces[0];
   };
@@ -11776,9 +11819,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await enter();
       if(!rebuilding)await walk(base.offset(2, 1, 3));
       await emptyHand();
-      s.furnaceSite = furnaces[1];
-      if (!s.count("raw_copper") || home.read(furnaces[1]) !== "furnace")
-        throw Error("need copper and furnace");
+      s.furnaceSite = homeFurnace();
+      if (!s.count("raw_copper"))
+        throw Error("need copper for smelting");
       await s.smelt("copper_ingot", "raw_copper");
       return;
     }

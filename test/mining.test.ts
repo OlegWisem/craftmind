@@ -9,6 +9,7 @@ import {
   minePlan,
   mineRoute,
   torchNeeded,
+  torchPlacements,
 } from "../src/mining.ts";
 
 import { clearArea } from "../src/land.ts";
@@ -32,6 +33,55 @@ test("torches are only placed in darkness and not next to another torch", () => 
   assert.equal(torchNeeded({ ...base, alreadyTorch: true }), false);
   assert.equal(torchNeeded({ ...base, skyLight: 15 }), false);
   assert.equal(torchNeeded({ ...base, skyLight: 15, night: true }), true);
+});
+
+test("stair torches prefer side walls and never sit on a reserved next step", () => {
+  const feet = new Vec3(75, 93, -437);
+  const nextStep = feet.offset(0, -1, 0);
+  const open = new Set([
+    feet.toString(),
+    feet.offset(0, 1, 0).toString(),
+  ]);
+  const supports = new Set([
+    feet.offset(0, 0, 1).toString(),
+    feet.offset(0, 1, 0).offset(0, 0, 1).toString(),
+  ]);
+  const options = {
+    isOpen: (p: Vec3) => open.has(p.toString()),
+    isFloorSolid: (p: Vec3) => p.equals(nextStep),
+    isSupport: (p: Vec3) => supports.has(p.toString()),
+    reserved: (p: Vec3) => p.equals(nextStep),
+  };
+  const placements = torchPlacements(feet, options);
+  assert.equal(placements.length, 2);
+  assert.ok(placements.every((p) => p.wall));
+  assert.ok(placements.every((p) => !p.support.equals(nextStep)));
+  assert.ok(placements[0].cell.equals(feet.offset(0, 1, 0)));
+  assert.ok(placements[0].support.equals(placements[0].cell.offset(0, 0, 1)));
+  assert.ok(placements[0].face.equals(new Vec3(0, 0, -1)));
+  // A floor torch is only a fallback, and is withheld when its support block
+  // is scheduled to be mined by the route.
+  const floorOnly = {
+    ...options,
+    isSupport: () => false,
+    reserved: () => false,
+  };
+  const fallback = torchPlacements(feet, floorOnly);
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].wall, false);
+  assert.ok(fallback[0].support.equals(nextStep));
+  assert.equal(
+    torchPlacements(feet, { ...floorOnly, reserved: options.reserved }).length,
+    0,
+  );
+  // A wall face reserved by the route is skipped as well.
+  assert.equal(
+    torchPlacements(feet, {
+      ...options,
+      reserved: (p) => p.equals(feet.offset(0, 1, 0).offset(0, 0, 1)),
+    }).filter((p) => p.wall).length,
+    1,
+  );
 });
 
 test("iron mine uses a local two-high branch grid", () => {

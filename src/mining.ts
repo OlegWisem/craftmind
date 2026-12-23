@@ -93,6 +93,57 @@ export function torchNeeded(x: TorchSituation) {
   return light < torchLightThreshold;
 }
 
+export type TorchPlacement = {
+  cell: Vec3;
+  support: Vec3;
+  face: Vec3;
+  wall: boolean;
+};
+
+/** Pick safe places for a tunnel torch. Wall torches come first, at head
+ * height before feet height, so a descending staircase never mounts a torch
+ * on the floor block it is about to mine. A floor torch is offered only as a
+ * fallback on a support that is not reserved by the mining route. */
+export function torchPlacements(
+  feet: Vec3,
+  options: {
+    isOpen: (p: Vec3) => boolean;
+    isFloorSolid: (p: Vec3) => boolean;
+    isSupport: (p: Vec3) => boolean;
+    reserved: (p: Vec3) => boolean;
+  },
+): TorchPlacement[] {
+  const out: TorchPlacement[] = [];
+  const sides = [
+    new Vec3(1, 0, 0),
+    new Vec3(-1, 0, 0),
+    new Vec3(0, 0, 1),
+    new Vec3(0, 0, -1),
+  ];
+  for (const dy of [1, 0]) {
+    const cell = feet.offset(0, dy, 0);
+    if (!options.isOpen(cell)) continue;
+    for (const side of sides) {
+      const support = cell.plus(side);
+      if (options.reserved(support) || !options.isSupport(support)) continue;
+      out.push({ cell, support, face: cell.minus(support), wall: true });
+    }
+  }
+  const floor = feet.offset(0, -1, 0);
+  if (
+    options.isOpen(feet) &&
+    options.isFloorSolid(floor) &&
+    !options.reserved(floor)
+  )
+    out.push({
+      cell: feet,
+      support: floor,
+      face: new Vec3(0, 1, 0),
+      wall: false,
+    });
+  return out;
+}
+
 export function legacyMinePath(base: Vec3) {
   const entrance = base.offset(5, 0, -1);
   const path = [entrance];
