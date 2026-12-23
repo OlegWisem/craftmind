@@ -446,6 +446,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       for (let dz = 1; dz <= 5; dz++) {
         const p = base.offset(dx, 1, dz);
         if (
+          // Keep the doorway and the central aisle from the door clear.
+          !(dx === 2 && dz <= 3) &&
           air(home.read(p)) && air(home.read(p.offset(0, 1, 0))) &&
           b.blockAt(p.offset(0, -1, 0))?.boundingBox === "block" &&
           !p.equals(benchSite) &&
