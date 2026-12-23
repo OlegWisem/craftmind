@@ -7,7 +7,7 @@ import { checkBrief, designHouse, houseWoods, sizes, styles, type Brief } from "
 import { designProblems, rawMaterials, reviewDesign, totalScore } from "../src/house-review.ts";
 import { png, renderHouse } from "../src/house-preview.ts";
 import { groundSurvey } from "../src/house-ground.ts";
-import { choosePlot, designLayout } from "../src/house-plot.ts";
+import { choosePlot, designLayout, reconcileTemporaryPlacement, type PlannedHouse } from "../src/house-plot.ts";
 import { buildPlan, settleJournal } from "../src/house-build.ts";
 import { buildingSteps, buildStages, dryRun, late, scheduleProblems } from "../src/house-schedule.ts";
 import { designOptions, parseDesignChoice, supplyFrom } from "../src/house-brief.ts";
@@ -17,6 +17,26 @@ const registry = createRequire(import.meta.url)("prismarine-registry")("26.1");
 const brief = (change: Partial<Brief> = {}): Brief => ({
   style: "timber", width: 9, depth: 11, wood: "spruce", accent: "birch",
   stone: true, glass: true, bed: true, ...change,
+});
+
+test("only a confirmed temporary placement enters the cleanup ledger", () => {
+  const pending = (): PlannedHouse => ({
+    version:1,id:"test",brief:brief(),origin:[0,0,0],rotation:0,status:"building",temporary:[],
+    temporaryPending:{at:[1,1,1],before:5},
+  });
+  const success = pending();
+  assert.equal(reconcileTemporaryPlacement(success,"cobblestone",4),true);
+  assert.deepEqual(success.temporary,[[1,1,1]]);
+  assert.equal(success.temporaryPending,undefined);
+  const absent = pending();
+  assert.equal(reconcileTemporaryPlacement(absent,"air",5),false);
+  assert.deepEqual(absent.temporary,[]);
+  for (const [actual,count] of [["cobblestone",5],["gold_block",4],[undefined,4]] as const) {
+    const house = pending();
+    assert.throws(()=>reconcileTemporaryPlacement(house,actual,count),/reconciliation|conflict|not loaded/);
+    assert.deepEqual(house.temporary,[]);
+    assert.ok(house.temporaryPending);
+  }
 });
 
 test("every offered style, size and material choice gives a valid house", () => {

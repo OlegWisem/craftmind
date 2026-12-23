@@ -1291,7 +1291,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       if(!menu)return;
       let accepted=false;
       const ack=(text:string,origin:string)=>{
-        if(origin==="system" && /теперь это твой дом: сюда вернёшься после смерти/i.test(text))accepted=true;
+        if(origin==="system" && /теперь это твой дом: сюда вернёшься после смерти|ты и так здесь живёшь/i.test(text))accepted=true;
       };
       try{
         if(menu.inventoryStart!==9 || menu.slots[1]?.name!=="white_bed" ||
@@ -1320,9 +1320,13 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     checkBuilder(s,halted);
     const stripReady=(q:Vec3)=>site.allowed(q)&&!site.protectedAccess(q) &&
       directions.some(d=>dryStand(b,q.plus(d),site.allowed));
-    const p=serviceSpots().find(stripReady) ??
-      serviceSpots(true).filter(stripReady)
-        .sort((a,c)=>a.distanceTo(b.entity.position)-c.distanceTo(b.entity.position))[0];
+    const sideSupport=(q:Vec3)=>directions.some(d=>{
+      const block=b.blockAt(q.plus(d));
+      return !!block && block.boundingBox==="block" && isSupportName(block.name);
+    });
+    const p=serviceSpots(true).filter(stripReady)
+      .sort((a,c)=>Number(sideSupport(c))-Number(sideSupport(a)) ||
+        a.distanceTo(b.entity.position)-c.distanceTo(b.entity.position))[0];
     if(!p){
       const normal=serviceSpots();
       const under=serviceSpots(true);
@@ -1351,7 +1355,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     if(!stripped || stripped.name!==item || !b.canDigBlock(stripped))throw Error("timber strip unconfirmed");
     await b.dig(stripped,true);
     await delay(400);
-    if(s.count(item)===before)await pickup(s,item,p);
+    if(s.count(item)===before)
+      await collectOre(s,p,item,before,q=>dryStand(b,q,site.stand));
     if(!air(home.read(p))||s.count(item)!==before+1)throw Error("shelf timber pickup unconfirmed");
     return "strip:"+item;
   }
@@ -1678,7 +1683,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         const below=xyz(pos(c.at).offset(0,-1,0));
         return planned.has(below.join()) && book.role(below)==="deck";
       },
-      cooling:c=>retries.active(c),here:()=>b.entity.position,count,
+      cooling:c=>retries.active(c),here:()=>b.entity.position,
+      count:name=>count(name)+(b.inventory.emptySlotCount()>=2?(bank[name]??0):0),
       relocated:()=>false,scaffold:owned,
       pending:()=>journal.pending && plan.cells[journal.pending.index],
     });
@@ -7714,6 +7720,9 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const left = Object.values(items).reduce((n, k) => n + k, 0);
     // A new order goes on with what is already carried.
     houseLoading ??= carried < Math.min(24, left);
+    // Reconcile the interrupted scaffold placement before a withdrawal
+    // changes the inventory count recorded with the placement intent.
+    if (house.temporaryPending) houseLoading = false;
     if (!houseLoading || !left) {
       if (insideRoom()) await home.returnHome(state);
       const result = await safeTask(() => buildPlannedHouse(house, { bot: b, skills: s, land: zones, halted }, 60));

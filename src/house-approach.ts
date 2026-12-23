@@ -2,24 +2,37 @@ import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
 import { air } from "./world.ts";
-import { alignTo, walkGoal } from "./walk.ts";
+import { alignTo, openPassage, walkGoal } from "./walk.ts";
 import type { Skills } from "./skills.ts";
 
 export type StandFilter = (feet: Vec3) => boolean;
 const unsafe = /^(water|lava|bubble_column|powder_snow|magma_block|cactus|.*fire|.*campfire|sweet_berry_bush|.*_fence|.*_wall|.*_fence_gate)$/;
 
-export function dryStand(bot: Bot, feet: Vec3, allowed?: StandFilter) {
+export function dryStand(bot: Bot, feet: Vec3, allowed?: StandFilter, climb = false) {
   if (allowed && !allowed(feet)) return false;
+  const climbable = (name?: string) => name === "ladder" || name === "vine";
   const clear = (p: Vec3) => {
     const b = bot.blockAt(p, false);
     if (!b || unsafe.test(b.name)) return false;
     return air(b.name) || b.boundingBox === "empty" ||
-      (b.name.endsWith("_door") && String(b.getProperties().open) === "true");
+      openPassage(b) ||
+      (climb && climbable(b.name));
   };
   if (!clear(feet) || !clear(feet.offset(0, 1, 0))) return false;
+  if (climb && climbable(bot.blockAt(feet, false)?.name)) return true;
   const floor = bot.blockAt(feet.offset(0,-1,0), false);
+  if (climb && climbable(floor?.name)) return true;
   return !!floor && floor.boundingBox === "block" && !unsafe.test(floor.name) &&
-    !floor.name.endsWith("_door") && String(floor.getProperties().open) !== "true";
+    !floor.name.endsWith("_door") && !climbable(floor.name) && String(floor.getProperties().open) !== "true";
+}
+
+/** Physical feet position at the centre of an integer path stand. */
+export function standPosition(bot: Bot, feet: Vec3) {
+  const floor = bot.blockAt(feet.offset(0, -1, 0), false);
+  const tops = floor?.shapes?.filter(([x0, , z0, x1, , z1]) =>
+    x0 <= 0.5 && x1 >= 0.5 && z0 <= 0.5 && z1 >= 0.5);
+  const height = tops?.length ? Math.max(...tops.map((shape) => shape[4])) : 1;
+  return feet.offset(0.5, height - 1, 0.5);
 }
 
 export function checkBuilder(s: Skills, halted?: () => boolean,minFood=14) {
@@ -49,7 +62,7 @@ export async function walkHouse(s: Skills, stands: Vec3[], allowed?: StandFilter
   // A* uses integer block coordinates, then pathfinder snaps each node to
   // the top of the actual collision shape (including beds and half slabs).
   const dry = (m: pf.Move) => !m.parkour && !m.toBreak.length && !m.toPlace.length &&
-    dryStand(b, new Vec3(Math.floor(m.x), Math.ceil(m.y), Math.floor(m.z)),allowed);
+    dryStand(b, new Vec3(Math.floor(m.x), Math.ceil(m.y), Math.floor(m.z)),allowed,true);
   await walkGoal(b,goals,check,{
     // Climbing temporary scaffolds around a 15-block facade needs a wider
     // search than open ground; a 1.8s budget produced endless path timeouts.
@@ -125,20 +138,18 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
   for (let x = -4; x<=4; x++) for(let y=-5;y<=3;y++) for(let z=-4;z<=4;z++) {
     if (!x && !z && y >= -1) continue;
     const feet = target.offset(x,y,z);
-    const eye = feet.offset(0.5,1.62,0.5);
+    const actual = standPosition(b, feet);
+    const eye = actual.offset(0,1.62,0);
     const reach = eye.distanceTo(target.offset(0.5,0.5,0.5));
     // Corner cells of the 9x9x9 box can be 6+ blocks away; relaxed mode has
     // no sight() call to enforce the 4.35 reach limit, so check it here.
     if (reach < 0.35 || reach > 4.35) continue;
-    // On stairs and slabs the eye is really half a block lower.
-    if (/_(slab|stairs)$/.test(b.blockAt(feet.offset(0,-1,0),false)?.name ?? "") &&
-        eye.offset(0,-0.5,0).distanceTo(target.offset(0.5,0.5,0.5)) > 4.35) continue;
-    if (canUse(feet.offset(0.5,0,0.5)) && dryStand(b,feet,allowed) &&
+    if (canUse(actual) && dryStand(b,feet,allowed) &&
         (relaxed || sight(b,eye,target,target.offset(0.5,0.5,0.5))))
       stands.push(feet);
   }
   // A stand at the very limit of reach fails when the walk ends a little off.
-  const near = stands.filter((p) => p.offset(0.5,1.62,0.5).distanceTo(target.offset(0.5,0.5,0.5)) <= 4.1);
+  const near = stands.filter((p) => standPosition(b,p).offset(0,1.62,0).distanceTo(target.offset(0.5,0.5,0.5)) <= 4.1);
   if (near.length) stands.splice(0, stands.length, ...near);
   try {
     await walkHouse(s,stands,allowed,35000,halted);
@@ -152,7 +163,7 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
     await walkHouseFallback(s, stands, allowed, 25000, halted);
   }
   if(!visible()){
-    const stand=stands.find(p=>p.equals(b.entity.position.floored()));
+    const stand=stands.find(p=>standPosition(b,p).floored().equals(b.entity.position.floored()));
     if(stand)await alignTo(b,stand.x+0.5,stand.z+0.5,()=>checkBuilder(s,halted),0.09,1800);
   }
   if (!visible()) throw Error("house target out of reach");

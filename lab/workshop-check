@@ -80,3 +80,6 @@ for scenario in --provisions --route --field-smelt --iron --diamond --field --ca
   fi
  timeout "${LAB_TIMEOUT:-165}" node test/workshop-lab.ts "$d" "$scenario"
 done
+if [[ " ${only[*]} " == *" --house-navigation "* ]]; then
+  timeout "${LAB_TIMEOUT:-165}" node test/workshop-lab.ts "$d" --house-navigation
+fi

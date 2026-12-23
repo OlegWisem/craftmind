@@ -21,6 +21,19 @@ export type WalkOptions = {
   log?: (message: string, ...args: unknown[]) => void;
 };
 
+export function openPassage(block: ReturnType<Bot["blockAt"]>) {
+  return !!block && /_(door|trapdoor)$/.test(block.name) &&
+    String(block.getProperties?.().open) === "true";
+}
+
+/** Pathfinder snaps a path onto the top of an open door's vertical plate,
+ * even though its movement search considers the passage traversable. */
+export function passagePosition(b: Bot, node: pf.Move): pf.Move {
+  const p = new Vec3(node.x, node.y, node.z).floored();
+  if (node.y !== p.y || !openPassage(b.blockAt(p.offset(0, -1, 0), false))) return node;
+  return { ...node, x: p.x + 0.5, y: p.y - 1, z: p.z + 0.5 };
+}
+
 function angleDiff(a: number, b: number) {
   let d = (a - b) % (Math.PI * 2);
   if (d > Math.PI) d -= Math.PI * 2;
@@ -78,14 +91,34 @@ async function walkNode(
     check();
     if (stop?.()) throw Error("walk stopped");
     const p = b.entity.position;
-    const dx = node.x - p.x;
-    const dz = node.z - p.z;
+    const climbable = (name?: string) => name === "ladder" || name === "vine";
+    const feet = b.blockAt(p.floored());
+    const target = new Vec3(node.x, node.y, node.z).floored();
+    const ladder = [b.blockAt(target), b.blockAt(target.offset(0, -1, 0))]
+      .find((block) => climbable(block?.name));
+    // Pathfinder may centre a node on the thin ladder collision shape.
+    // Aim into the cell, away from the supporting wall.
+    const facing = String(ladder?.getProperties?.().facing ?? "");
+    const tx = ladder ? target.x + (facing === "east" ? 0.64 : facing === "west" ? 0.36 : 0.5) : node.x;
+    const tz = ladder ? target.z + (facing === "south" ? 0.64 : facing === "north" ? 0.36 : 0.5) : node.z;
+    const dx = tx - p.x;
+    const dz = tz - p.z;
     const h = Math.hypot(dx, dz);
     const dy = node.y - p.y;
-    if (h <= 0.38 && Math.abs(dy) <= 0.75) return;
+    const inLadder = climbable(feet?.name) || climbable(b.blockAt(p.offset(0, 1, 0).floored())?.name);
+    if (h <= 0.38 && Math.abs(dy) <= (ladder && dy > 0 ? 0.15 : 0.75)) return;
     if (Date.now() > deadline) throw Error("path timeout");
     if (Date.now() - started > 7000) {
       throw new WalkStall("walk stalled at " + p);
+    }
+    // Hold jump continuously while ascending in the same column. Repeated
+    // yaw corrections at almost zero horizontal distance cancel the climb.
+    if (inLadder && dy > 0.05 && h <= 0.45) {
+      b.setControlState("sprint", false);
+      b.setControlState("forward", false);
+      b.setControlState("jump", true);
+      await delay(50);
+      continue;
     }
     const yaw = Math.atan2(-dx, -dz);
     if (Math.abs(angleDiff(yaw, b.entity.yaw)) > 0.12) {
@@ -106,10 +139,9 @@ async function walkNode(
       throw new WalkStall("walk stuck at " + p + " to " + [node.x, node.y, node.z].map((v) => Math.round(v * 100) / 100) +
         " ahead " + [0, 1, 2].map((y) => b.blockAt(ahead.offset(0, y, 0), false)?.name) + " above " + b.blockAt(p.floored().offset(0, 2, 0), false)?.name);
     }
-    const feet = b.blockAt(p.floored());
     const inWater = (b.entity as unknown as { isInWater?: boolean }).isInWater;
     const water = !!inWater || feet?.name === "water";
-    const jump = (dy > 0.5 || water) && (b.entity.onGround || water);
+    const jump = water || (inLadder && dy > 0.05) || (dy > 0.5 && b.entity.onGround);
     b.setControlState("sprint", sprint && h > 1.4 && !water && dy <= 0.5 && b.food >= 15);
     b.setControlState("jump", !!jump);
     b.setControlState("forward", true);
@@ -222,6 +254,7 @@ export async function walkGoal(
         if (result.status === "success" && atGoal()) return;
         throw Error("path " + result.status);
       }
+      result.path = result.path.map((node) => passagePosition(b, node));
       if (opts.acceptPath && !opts.acceptPath(result.path)) throw Error("path rejected");
       try {
         for (let i = 0; i < result.path.length; i++) {

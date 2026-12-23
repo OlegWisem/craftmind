@@ -84,6 +84,18 @@ test("route checks stop at the time budget", async () => {
   assert.ok(s.chosen);
 });
 
+test("terrain evaluation leaves a fresh budget for checking candidate routes", async () => {
+  let now=0;
+  let siteProbes=0;
+  const s = await surveyWithRoutes(input({spacious:()=>{now+=20000;return true;}}),
+    async (_at,kind)=>{
+      if (kind==="site") siteProbes++;
+      return true;
+    }, {clock:()=>now});
+  assert.ok(siteProbes>0);
+  assert.equal(s.chosen?.reachable,true);
+});
+
 test("one refused spot does not rule out a resource seen at many", async () => {
   const sand = [0, 1, 2, 3, 4, 5].map((x) => new Vec3(x, -1, -9));
   const s = await surveyWithRoutes(

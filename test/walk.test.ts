@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
-import { walkGoal, pathStartNode } from "../src/walk.ts";
+import { walkGoal, pathStartNode, passagePosition } from "../src/walk.ts";
 
 function fixture(status: string) {
   const calls = { paths: 0, movements: 0, cleared: 0 };
@@ -175,4 +175,39 @@ test("ordinary farm walks finish an empty first slice and never follow a timeout
     assert.equal(slices, 2);
     assert.equal(calls.movements, final === "success" ? 1 : 0);
   }
+});
+
+test("ascending a ladder holds jump instead of rotating towards a wall", async () => {
+  const { b } = fixture("success");
+  b.entity.position = new Vec3(0.5, 12, 0.5);
+  b.blockAt = (p) => ({
+    name: p.x === 0 && p.z === 0 && p.y >= 12 ? "ladder" : "air",
+    getProperties: () => ({ facing: "east" }),
+  }) as never;
+  Object.assign(b.pathfinder, {
+    getPathTo: () => ({ status: "success", path: [new Vec3(0.3, 13, 0.5)] }),
+  });
+  let jumps = 0;
+  b.look = async () => { assert.fail("rotated while climbing"); };
+  b.setControlState = (key, enabled) => {
+    if (key === "jump" && enabled) {
+      jumps++;
+      b.entity.position.y += 0.25;
+    }
+  };
+  await walkGoal(b, new pf.goals.GoalBlock(0, 13, 0), () => {});
+  assert.equal(jumps, 4);
+});
+
+test("open passage nodes sit on the ground instead of on a vertical plate", () => {
+  const { b } = fixture("success");
+  let open = true;
+  b.blockAt = (p) => ({
+    name: p.y === 12 ? "oak_trapdoor" : "air",
+    getProperties: () => ({ open }),
+  }) as never;
+  const node = { x: 1.5, y: 13, z: 0.7 } as pf.Move;
+  assert.deepEqual(passagePosition(b, node), { x: 1.5, y: 12, z: 0.5 });
+  open = false;
+  assert.equal(passagePosition(b, node), node);
 });

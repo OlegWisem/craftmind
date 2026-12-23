@@ -27,6 +27,8 @@ export type PlannedHouse = {
   status: "building" | "done";
   /** Steps and decking we placed ourselves and must take away again. */
   temporary: Point[];
+  /** Intent for a step that has not yet been confirmed in the world. */
+  temporaryPending?: { at: Point; before: number };
   /** Earth to move before building; kept until the plot is level. */
   ground?: Ground;
   /** Attempts in a row that moved nothing on the plot. */
@@ -136,6 +138,20 @@ export function openPlannedHouse(house: PlannedHouse, bot: Bot, land: Land) {
 /** Without stone nearby the steps are planks. */
 const stepBlock = (house: PlannedHouse) => house.brief.stone ? "cobblestone" : house.brief.wood + "_planks";
 
+/** Reconcile a saved placement intent without claiming an unconfirmed block. */
+export function reconcileTemporaryPlacement(house: PlannedHouse, actual: string | undefined, count: number) {
+  const pending = house.temporaryPending;
+  if (!pending) return false;
+  if (!actual) throw Error("pending house step not loaded");
+  const placed = actual === stepBlock(house);
+  if (placed) {
+    if (count !== pending.before - 1) throw Error("house step inventory needs reconciliation");
+    if (!house.temporary.some(p=>p.join()===pending.at.join())) house.temporary.push(pending.at);
+  } else if (!air(actual)) throw Error("house step placement conflict");
+  delete house.temporaryPending;
+  return placed;
+}
+
 /** Items still to be placed, including steps that are not up yet. */
 export function plannedNeeds(house: PlannedHouse, bot: Bot, land: Land) {
   const { design, layout, plan, reader } = openPlannedHouse(house, bot, land);
@@ -201,6 +217,13 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   const [x0, y0, z0, x1, y1, z1] = layout.bounds;
   const around = (p: Vec3) => p.x >= x0 - APRON - 1 && p.x <= x1 + APRON + 2 && p.z >= z0 - APRON - 1 && p.z <= z1 + APRON + 2;
   const stand = (p: Vec3) => around(p) && p.y >= y0 - 1 && p.y <= y1 + 2 && permitted(land, p.floored(), "home");
+  const mayEdit = (at: Point) => inside(skills.z.travel, pos(at)) && permitted(land, pos(at), "home");
+  const stages = buildStages(design, layout);
+  if ([...plan.cells.map(c=>c.at), ...stages.flatMap(stage=>stage.up),
+      ...house.temporary, ...(house.ground?.cut ?? []), ...(house.ground?.fill ?? []),
+      ...(house.ground?.logs ?? []), ...(house.ground?.leaves ?? [])].some(at=>!mayEdit(at))) {
+    throw Error("house plot permissions changed");
+  }
   const until = Date.now() + seconds * 1000;
   const check = () => checkBuilder(skills, halted);
   const over = () => Date.now() > until || halted();
@@ -233,11 +256,14 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   /** Clear plants, snow and the leaves of a neighbouring tree from a cell. One that cannot be reached now is left for later. */
   const weed = async (at: Point) => {
     const p = pos(at), block = bot.blockAt(p);
-    if (!block || !(weeds.test(block.name) || grown(bot, p))) return false;
+    if (!mayEdit(at) || !block || !(weeds.test(block.name) || grown(bot, p))) return false;
     check();
     try {
       await reachHouseBlock(skills, p, stand, halted, () => true, true, true);
-      await bot.dig(block, true);
+      const current = bot.blockAt(p);
+      if (!current || current.name !== block.name || !(weeds.test(current.name) || grown(bot,p))) return false;
+      check();
+      await bot.dig(current, true);
       await delay(100);
     } catch (error) {
       check();
@@ -270,6 +296,19 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
 
   const journal = loadBuildJournal(plan, journalFile());
   const step = stepBlock(house);
+  const reconcileStep = () => {
+    const pending = house.temporaryPending;
+    if (!pending) return;
+    const at = pending.at, key = at.join();
+    if (!mayEdit(at) || !stages.some(stage=>stage.up.some(p=>p.join()===key)))
+      throw Error("unapproved pending house step");
+    if (reconcileTemporaryPlacement(house,bot.blockAt(pos(at),false)?.name,skills.count(step))) {
+      stats.temporaryPeak = Math.max(stats.temporaryPeak, house.temporary.length);
+      stats.temporaryPlaced++;
+    }
+    savePlannedHouse(house);
+  };
+  reconcileStep();
   const temporary = new Set(house.temporary.map(String));
   // The platform stands where furniture will go. That is neither a conflict nor furniture.
   const now = settleJournal(plan, journal, {
@@ -301,7 +340,7 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   }
 
   const furnished = !house.temporary.length && plan.cells.some((c) => late(c.name) && reader.read(c)?.name === c.name);
-  for (const stage of buildStages(design, layout)) {
+  for (const stage of stages) {
     const allowed = (p: Vec3) => stand(p) && stage.stand(p);
     let taken = 0;
     // Only blocks we recorded are dug.
@@ -317,7 +356,10 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
         if (!room(bot, step)) return { status: "waiting" as const, stage: stage.name, error: "inventory full", full: true, progress };
         await reachHouseBlock(skills, pos(at), (p) => stand(p) && !p.floored().equals(pos(at).offset(0, 1, 0)), halted, stage.dig ?? stage.stand, true, true);
         if (dig) await bot.equip(dig, "hand");
-        await bot.dig(block, true);
+        check();
+        const current = bot.blockAt(pos(at),false);
+        if (!current || current.name!==step) throw Error("house step changed before removal");
+        await bot.dig(current, true);
         await delay(150);
         if (!air(bot.blockAt(pos(at))?.name)) throw Error("step removal unconfirmed");
         progress++;
@@ -373,14 +415,14 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
           if (!air(bot.blockAt(pos(at))?.name)) continue;
           if (!skills.count(step)) return { status: "waiting" as const, stage: stage.name, error: "house stock missing", item: step, progress };
           check();
-          if (!house.temporary.some((p) => p.join() === at.join())) {
-            house.temporary.push(at);
-            stats.temporaryPeak = Math.max(stats.temporaryPeak, house.temporary.length);
-            savePlannedHouse(house);
+          house.temporaryPending = { at, before: skills.count(step) };
+          savePlannedHouse(house);
+          try {
+            await placeHouseCell(bot, skills, temporaryCell(layout, at, step), step, undefined, undefined, allowed, halted);
+          } finally {
+            reconcileStep();
           }
-          await placeHouseCell(bot, skills, temporaryCell(layout, at, step), step, undefined, undefined, allowed, halted);
           progress++;
-          stats.temporaryPlaced++;
         }
       missing = failure = undefined;
       result = await work();
@@ -393,10 +435,12 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   // The last pieces are worth a few seconds more.
   await gather(stand, Math.max(until, Date.now() + 20000));
   const verification = verifyHouse(layout, reader, plan);
-  if (verification.complete) {
+  const complete = verification.complete && !house.temporary.length && !house.temporaryPending;
+  if (complete) {
     house.status = "done";
     stats.finished = Date.now();
     delete stats.stage;
   }
-  return { status: verification.complete ? "complete" as const : "waiting" as const, error: verification.firstIssue, conflicts: [...foreign], progress, verification };
+  return { status: complete ? "complete" as const : "waiting" as const,
+    error: verification.firstIssue ?? (complete ? undefined : "temporary house steps remain"), conflicts: [...foreign], progress, verification };
 }

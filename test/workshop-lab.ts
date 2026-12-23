@@ -45,7 +45,36 @@ try {
   await b.waitForChunksToLoad();
   const provisions = process.argv.includes("--provisions");
   const nightStock = process.argv.includes("--night-stock");
-  if (process.argv.includes("--house-probe")) {
+  if (process.argv.includes("--house-navigation")) {
+    const { Skills } = await import("../src/skills.ts");
+    const { walkHouse } = await import("../src/house-approach.ts");
+    await cmd([
+      "fill 14 -61 -1 28 -61 1 stone",
+      "fill 14 -60 -1 28 -54 1 air",
+      "fill 14 -60 -1 22 -57 -1 stone",
+      "fill 14 -60 1 22 -57 1 stone",
+      "setblock 17 -60 0 oak_door[facing=east,open=true,half=lower] strict",
+      "setblock 17 -59 0 oak_door[facing=east,open=true,half=upper] strict",
+      "setblock 19 -60 0 oak_trapdoor[facing=north,open=true] strict",
+      "fill 25 -60 -1 25 -55 -1 stone",
+      "fill 25 -60 0 25 -55 0 ladder[facing=south]",
+      "setblock 26 -56 0 stone",
+      "tp LabAtlas 15.5 -60 0.5",
+    ].join("\n"));
+    const corridor = [14,-61,0,22,-56,1] as const;
+    const skills = new Skills(b,{home:[15,-60,0],build:[...corridor],mine:[...corridor],
+      travel:[...corridor],dimension:b.game.dimension},()=>true);
+    await skills.go(new pf.goals.GoalBlock(21,-60,0));
+    assert.deepEqual(b.entity.position.floored().toArray(),[21,-60,0]);
+    console.log("OPEN_PASSAGE_OK");
+    await cmd("tp LabAtlas 25.5 -60 0.5");
+    const area = [24,-61,-2,28,-52,2] as const;
+    const climbing = new Skills(b,{home:[25,-60,0],build:[...area],mine:[...area],
+      travel:[...area],dimension:b.game.dimension},()=>true);
+    await walkHouse(climbing,[new Vec3(26,-55,0)],undefined,20000);
+    assert.deepEqual(b.entity.position.floored().toArray(),[26,-55,0]);
+    console.log("LADDER_OK");
+  } else if (process.argv.includes("--house-probe")) {
     const { houseProbe } = await import("./house-probe.ts");
     await houseProbe(b, cmd);
   } else if (process.argv.some((a) => a.startsWith("--design-"))) {

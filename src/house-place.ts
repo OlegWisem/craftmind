@@ -4,7 +4,7 @@ import type { Bot } from "mineflayer";
 import { air, inside, pos, type Point } from "./world.ts";
 import { permitted, type Land } from "./land.ts";
 import type { Skills } from "./skills.ts";
-import { checkBuilder, dryStand, reachHouseBlock, sight, walkHouse, walkHouseFallback, type StandFilter } from "./house-approach.ts";
+import { checkBuilder, dryStand, reachHouseBlock, sight, standPosition, walkHouse, walkHouseFallback, type StandFilter } from "./house-approach.ts";
 import { alignTo } from "./walk.ts";
 import {
   matchesHouseState,
@@ -65,14 +65,14 @@ function standCandidates(
 ) {
   const out: { feet: Vec3; distance: number }[] = [];
   const anchor = target.minus(dir);
-  for (let dy = -5; dy <= 2; dy++)
+  for (let dy = -5; dy <= 3; dy++)
     for (let dx = -3; dx <= 3; dx++)
       for (let dz = -3; dz <= 3; dz++) {
         if (dx === 0 && dz === 0 && dy >= -1) continue;
         if (Math.hypot(dx, dz) > 3.6) continue;
         const feet = new Vec3(target.x + dx, target.y + dy, target.z + dz);
         if (feet.equals(target) || feet.equals(anchor)) continue;
-        const eye = feet.offset(0.5, 1.27, 0.5);
+        const eye = standPosition(bot,feet).offset(0, 1.27, 0);
         const delta = facePoint.minus(eye);
         const dist = delta.norm();
         if (dist > 4.35 || dist < 0.45) continue;
@@ -235,8 +235,10 @@ export async function placeHouseCell(
         const stands = new Map<string,Vec3>();
         for (const f of faces) for (const {feet} of standCandidates(bot,target,f.pose.dir,f.point,f.pose)) {
           const key = feet.toString();
-          if (tried.has(key) || stands.has(key) || !dryStand(bot,feet,allowedStand)) continue;
-          if((strict?f.usable:f.loose)(feet.offset(0.5,0,0.5))) stands.set(key,feet);
+          const actual=standPosition(bot,feet);
+          if (tried.has(key) || tried.has(actual.floored().toString()) ||
+              stands.has(key) || !dryStand(bot,feet,allowedStand)) continue;
+          if((strict?f.usable:f.loose)(actual)) stands.set(key,feet);
         }
         return stands;
       };
@@ -249,9 +251,9 @@ export async function placeHouseCell(
       // considers the block reached without centring the body, while the
       // placement clearance check still sees a tiny overlap with the target.
       const hereKey = bot.entity.position.floored().toString();
-      const hereStand = stands.get(hereKey);
+      const hereStand = [...stands.values()].find(feet=>standPosition(bot,feet).floored().toString()===hereKey);
       if (hereStand) {
-        stands.delete(hereKey);
+        stands.delete(hereStand.toString());
         try {
           await alignTo(bot,hereStand.x+0.5,hereStand.z+0.5,check,0.08,1800);
         } catch {}
@@ -263,17 +265,34 @@ export async function placeHouseCell(
       if (index < 0) {
         if (!stands.size || tried.size >= 4) break;
         try {
-          await walkHouse(skills,[...stands.values()],allowedStand,Math.min(40000,until-Date.now()),halted);
+          await walkHouse(skills,[...stands.values()],allowedStand,Math.min(18000,until-Date.now()),halted);
         } catch(error) {
           check();
           if (!/path |walk stuck|walk stalled|no dry stand/.test(String(error))) throw error;
           lastError = String(error);
           try {
-            await walkHouseFallback(skills,[...stands.values()],allowedStand,Math.min(25000,Math.max(1500,until-Date.now())),halted);
+            await walkHouseFallback(skills,[...stands.values()],allowedStand,Math.min(12000,Math.max(1500,until-Date.now())),halted);
           } catch (fallbackError) {
             check();
             lastError = String(fallbackError);
-            break;
+            // A composite search can time out on one obstructed stand.
+            // Try a few nearby individual goals under the same site filter.
+            let reached = false;
+            const alternatives = /path noPath/.test(lastError) ? [] :
+              [...stands.values()].sort((a,c)=>a.distanceTo(bot.entity.position)-c.distanceTo(bot.entity.position)).slice(0,3);
+            for (const feet of alternatives) {
+              const time = Math.min(3500,until-Date.now());
+              if (time<1200) break;
+              try {
+                await walkHouseFallback(skills,[feet],allowedStand,time,halted);
+                reached = true;
+                break;
+              } catch (error) {
+                check();
+                lastError = String(error);
+              }
+            }
+            if (!reached) break;
           }
         }
         await delay(100);
@@ -284,7 +303,7 @@ export async function placeHouseCell(
         if (bot.entity.position.y > arrived.y+0.01) tried.add(arrived.offset(0,1,0).toString());
         index = faces.findIndex(f=>f.usable(bot.entity.position));
         if(index<0) index = faces.findIndex(f=>f.loose(bot.entity.position));
-        if(index<0 && stands.has(arrived.toString())){
+          if(index<0 && [...stands.values()].some(feet=>standPosition(bot,feet).floored().equals(arrived))){
           try {await alignTo(bot,arrived.x+0.5,arrived.z+0.5,check,0.08,1800);} catch {check();}
           index=faces.findIndex(f=>f.usable(bot.entity.position));
           if(index<0) index=faces.findIndex(f=>f.loose(bot.entity.position));

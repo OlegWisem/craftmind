@@ -8,6 +8,7 @@ import type {HouseReader,Site} from "./house-site.ts";
 import {accessRoute,removableSupport,temporaryCell,type ScaffoldBook} from "./house-scaffold.ts";
 import {checkBuilder,dryStand,reachHouseBlock,sight,walkHouse} from "./house-approach.ts";
 import {placeHouseCell} from "./house-place.ts";
+import {alignTo} from "./walk.ts";
 
 export type AccessWork = {
   s:Skills;reader:HouseReader;site:Site;book:ScaffoldBook;layout:HouseLayout;halted:()=>boolean;
@@ -17,7 +18,8 @@ export async function removeScaffold(work:AccessWork,at:Point) {
   const {s,site,reader,book,halted}=work;
   const p=pos(at),b=s.b;
   const allowed=(feet:Vec3)=> site.stand(feet) &&
-    !(feet.x===p.x && feet.z===p.z && feet.y===p.y+1);
+    !(feet.x===p.x && feet.z===p.z && feet.y===p.y+1) &&
+    ![feet,feet.offset(0,-1,0)].some(q=>/^(ladder|vine)$/.test(b.blockAt(q)?.name??""));
   if(!book.role(at)||!site.allowed(p)||site.protectedAccess(p))return false;
   const safe=()=>removableSupport(p,reader.readAt,[b.entity.position,...Object.values(b.entities)
     .filter(e=>e.isValid && (e.type==="player" || e.type==="mob")).map(e=>e.position)]);
@@ -69,11 +71,13 @@ export async function removeScaffold(work:AccessWork,at:Point) {
  * block. No jump, sprint, digging, or water movement. */
 async function extendFromEdge(work:AccessWork,p:Vec3) {
   const {s,site,halted,book}=work,b=s.b;
-  const anchor=directions.map(d=>p.minus(d)).find(q=>book.role(xyz(q)) &&
-    b.blockAt(q)?.name==="cobblestone" && dryStand(b,q.offset(0,1,0),site.stand));
+  const anchor=directions.map(d=>p.minus(d)).filter(q=>book.role(xyz(q)) &&
+    b.blockAt(q)?.name==="cobblestone" && dryStand(b,q.offset(0,1,0),site.stand))
+    .sort((a,c)=>a.distanceTo(b.entity.position)-c.distanceTo(b.entity.position))[0];
   if(!anchor)throw Error("no legal placement for extension");
   const dir=p.minus(anchor),stand=anchor.offset(0,1,0);
   await walkHouse(s,[stand],site.stand,22000,halted);
+  await alignTo(b,stand.x+0.5,stand.z+0.5,()=>checkBuilder(s,halted),0.08,1800);
   const item=b.inventory.items().find(i=>i.name==="cobblestone");
   if(!item)throw Error("no scaffold stock");
   await b.equip(item,"hand");

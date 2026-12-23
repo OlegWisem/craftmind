@@ -110,7 +110,8 @@ export function removableSupport(p:Vec3,read:Reader,actors:Vec3[]){
       if(block.name!=="lever" || block.state.face!=="wall" ||
         !block.state.facing || block.state.facing===outward)return false;
     }
-    if(d.y===-1 && /lantern$|hanging_sign$|_button$|^lever$/.test(block.name))return false;
+    if(d.y===-1 && (/hanging_sign$|_button$|^lever$/.test(block.name) ||
+      (/lantern$/.test(block.name) && String(block.state.hanging)!=="false")))return false;
   }
   return true;
 }

@@ -21,7 +21,7 @@ import {
 } from "./world.ts";
 import type { Job } from "./store.ts";
 import { hostile } from "./survival-policy.ts";
-import { walkGoal } from "./walk.ts";
+import { openPassage, walkGoal } from "./walk.ts";
 const { goals, Movements } = pf;
 const up = new Vec3(0, 1, 0);
 const directions = [
@@ -115,6 +115,20 @@ export class Skills {
     m.exclusionAreasPlace = [() => 100];
     m.maxDropDown = 3; // Includes the ground block. Allow a two-block descent.
     m.infiniteLiquidDropdownDistance = false;
+    // Open doors and trapdoors have a thin collision plate, but the
+    // pathfinder classifies their entire cell as a solid obstacle.
+    // Set this on the actual movement instance so zone filtering and all
+    // derived walk searches use the same classification.
+    const getBlock = m.getBlock.bind(m);
+    m.getBlock = (p, dx, dy, dz) => {
+      const block = getBlock(p, dx, dy, dz);
+      if (p && openPassage(block)) {
+        block.safe = true;
+        block.physical = false;
+        block.height = p.y + dy;
+      }
+      return block;
+    };
     const neighbors = m.getNeighbors.bind(m);
     m.getNeighbors = (node) =>
       neighbors(node).filter((n) => inside(z.travel, new Vec3(n.x, n.y, n.z)));

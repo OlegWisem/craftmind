@@ -302,7 +302,8 @@ export async function surveyWithRoutes(
     clock = Date.now,
   } = {},
 ): Promise<SiteSurvey> {
-  const deadline = clock() + budgetMs;
+  const siteBudget = Math.min(siteMs,budgetMs);
+  const resourceDeadline = clock() + Math.max(0,budgetMs-siteBudget);
   const check = async (at: Vec3, kind: "block" | "site", until: number) => {
     const left = Math.min(probeMs, until - clock());
     return left > 0 ? prove(at, kind, left) : ("unknown" as const);
@@ -321,23 +322,40 @@ export async function surveyWithRoutes(
       if (!list[i]) continue;
       // Trees are all checked: a site must not count an enclosed one.
       if (!name.endsWith("_log") && checked.some((v) => v.reachable === true)) continue;
-      checked.push({ at: list[i], reachable: await check(list[i], "block", deadline - siteMs) });
+      checked.push({ at: list[i], reachable: await check(list[i], "block", resourceDeadline) });
     }
   const survey = await surveySiteSlowly({ ...input, verdicts, keep: Infinity });
   const ranked = await roomFirst(survey.candidates, input.spacious);
-  const open: Candidate[] = [];
+  // Terrain and footprint evaluation have their own cost on a natural
+  // world; do not let them consume the reserved path-check budget.
+  const deadline = clock() + siteBudget;
+  const probed = new Set<Candidate>();
   let proven: Candidate | undefined;
-  for (const site of ranked) {
-    site.reachable = proven ? "unknown" : await check(new Vec3(...site.base), site.ground ? "block" : "site", deadline);
+  const probe = async (site: Candidate, until: number) => {
+    site.reachable = await check(new Vec3(...site.base), site.ground ? "block" : "site", until);
+    probed.add(site);
     if (site.reachable === false) {
       const entry = (survey.rejected.unreachable ??= { count: 0, example: site.base });
       entry.count++;
-      continue;
     }
     if (site.reachable === true) proven = site;
-    else open.push(site);
-    if (proven && open.length >= 7) break;
+  };
+  // Try the highest scores first, leaving time for a nearby reachable
+  // alternative when several distant candidates exhaust their searches.
+  const rankedDeadline = deadline-Math.min(probeMs,siteBudget/2);
+  for (const site of ranked) {
+    if (proven || clock()>=rankedDeadline) break;
+    await probe(site,rankedDeadline);
   }
+  if (!proven) {
+    const near=ranked.filter(site=>!probed.has(site)).sort((a,b)=>a.parts.travel-b.parts.travel);
+    for (const site of near) {
+      if (proven || clock()>=deadline) break;
+      await probe(site,deadline);
+    }
+  }
+  const open=ranked.filter(site=>site!==proven && site.reachable!==false);
+  for (const site of open) site.reachable="unknown";
   survey.candidates = [...(proven ? [proven] : []), ...open].slice(0, 8);
   survey.chosen = survey.candidates[0];
   survey.palette.wood = survey.chosen?.wood;

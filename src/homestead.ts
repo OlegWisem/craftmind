@@ -339,7 +339,9 @@ export class HomesteadBot {
   /** Survey from here and, if nothing fits, from a few places farther on. */
   async findSite(index: number) {
     const b = this.bot;
-    await climbDown(b, () => this.ready() && !this.halted);
+    const permissions = land();
+    await climbDown(b, () => this.ready() && !this.halted, p =>
+      permitted(permissions,p,"home") && (!this.allowedZone || inside(this.allowedZone.build,p)));
     const start = b.entity.position.clone();
     const skipped = badSites();
     const look = async () => {
@@ -348,7 +350,8 @@ export class HomesteadBot {
       return found;
     };
     // One lonely tree does not make a cabin; look farther before taking that.
-    const good = (s: SiteSurvey) => (s.candidates[index]?.parts.trunks ?? 0) >= 4;
+    const good = (s: SiteSurvey) => s.candidates[index]?.reachable===true &&
+      (s.candidates[index]?.parts.trunks ?? 0) >= 4;
     let survey = await look(), died = false;
     if (good(survey) || !this.allowedZone) return survey;
     const fell = () => { died = true; };
@@ -380,6 +383,7 @@ export class HomesteadBot {
       const next = await look();
       console.log("SITE_SCOUT", dx, dz, next.candidates.length);
       if (good(next)) return next;
+      if (next.chosen?.reachable===true && survey.chosen?.reachable!==true) { survey=next; continue; }
       if (next.candidates.length && !survey.candidates.length) { survey = next; continue; }
       if (!survey.candidates.length && next.coverage.unknown < survey.coverage.unknown) survey = next;
     }
