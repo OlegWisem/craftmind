@@ -48,7 +48,7 @@ export function permitted(
   );
 }
 export const rock =
-  /^(stone|tuff|deepslate|granite|diorite|andesite|calcite|dirt|gravel|dripstone_block|ancient_debris|basalt|smooth_basalt|blackstone|(?:deepslate_)?(?:iron|coal|copper|diamond|gold|lapis|redstone|emerald)_ore)$/;
+  /^(stone|tuff|deepslate|granite|diorite|andesite|calcite|dirt|gravel|dripstone_block|ancient_debris|basalt|smooth_basalt|blackstone|clay|mud|(\w+_)?terracotta|(\w+_)?sandstone|(?:deepslate_)?(?:iron|coal|copper|diamond|gold|lapis|redstone|emerald)_ore)$/;
 export const soil =
   /^(grass_block|dirt|podzol|rooted_dirt|coarse_dirt|mycelium)$/;
 const wild =

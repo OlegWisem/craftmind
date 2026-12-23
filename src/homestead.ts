@@ -555,7 +555,108 @@ export class HomesteadBot {
     );
   }
 
-  async timber(sk: Skills, h: Home, species = h.site.wood) {
+  async openTreeStand(sk: Skills, root: Vec3, name: string) {
+    const b = this.bot;
+    const leaf = (n?: string) => !!n && n.endsWith("_leaves");
+    const stages: Vec3[] = [];
+    for (let dx = -5; dx <= 5; dx++)
+      for (let dz = -5; dz <= 5; dz++) {
+        const ring = Math.max(Math.abs(dx), Math.abs(dz));
+        if (ring < 3 || ring > 5) continue;
+        const feet = root.offset(dx, 0, dz);
+        const head = feet.offset(0, 1, 0);
+        if (feet.distanceTo(root) > 5.9) continue;
+        const ground = b.blockAt(feet.offset(0, -1, 0));
+        if (!ground || ground.boundingBox !== "block") continue;
+        if (["water", "lava", "fire", "magma_block"].includes(ground.name))
+          continue;
+        const fn = this.read(feet);
+        const hn = this.read(head);
+        if (
+          fn === undefined ||
+          hn === undefined ||
+          !air(fn) ||
+          !air(hn)
+        )
+          continue;
+        stages.push(feet);
+      }
+    stages.sort(
+      (a, c) =>
+        a.distanceTo(root) - c.distanceTo(root) ||
+        a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position),
+    );
+    let reached = false;
+    for (const stage of stages.slice(0, 8)) {
+      try {
+        await walkGoal(
+          b,
+          new goals.GoalNear(stage.x + 0.5, stage.y, stage.z + 0.5, 0.6),
+          () => sk.check(),
+          {
+            timeoutMs: 30000,
+            searchMs: 8000,
+            canStep: groundStep(b),
+          },
+        );
+        reached = true;
+        break;
+      } catch (error) {
+        console.log("TREE_STAGE_SKIP", xyz(stage), String(error).slice(0, 80));
+      }
+    }
+    if (!reached) return false;
+    const goal = new goals.GoalNear(
+      root.x + 0.5,
+      root.y,
+      root.z + 0.5,
+      1.1,
+    );
+    for (let round = 0; round < 12; round++) {
+      sk.check();
+      if (
+        round > 0 &&
+        (await sk.reachable(goal, true, 6000))
+      )
+        return true;
+      let target: Vec3 | undefined;
+      let best = Infinity;
+      const eye = b.entity.position.offset(0, 1.62, 0);
+      for (let dx = -2; dx <= 2; dx++)
+        for (let dz = -2; dz <= 2; dz++)
+          for (let dy = 0; dy <= 3; dy++) {
+            const p = root.offset(dx, dy, dz);
+            if (!leaf(this.read(p))) continue;
+            const distance = eye.distanceTo(p.offset(0.5, 0.5, 0.5));
+            if (distance <= 4.4 && distance < best) {
+              best = distance;
+              target = p;
+            }
+          }
+      if (!target) break;
+      try {
+        await b.lookAt(target.offset(0.5, 0.5, 0.5), true);
+        await delay(150);
+        let hit = b.blockAtCursor(4.5);
+        if (!hit || !leaf(hit.name) || !b.canDigBlock(hit))
+          hit = b.blockAt(target);
+        if (!hit || !leaf(hit.name) || !b.canDigBlock(hit)) break;
+        await b.dig(hit, true, "raycast");
+        await delay(250);
+        console.log("TREE_CLEAR", xyz(hit.position));
+      } catch (error) {
+        console.log("TREE_CLEAR_SKIP", xyz(target), String(error).slice(0, 80));
+        break;
+      }
+    }
+    try {
+      return await sk.reachable(goal, true, 8000);
+    } catch {
+      return false;
+    }
+  }
+
+  async timber(sk: Skills, h: Home, species = h.site.wood, scout = 0): Promise<void> {
     const b = this.bot;
     const name = species + "_log";
     const planks = species + "_planks";
@@ -590,18 +691,18 @@ export class HomesteadBot {
         (v) =>
           inside(sk.z.travel, v) &&
           !cabin.has(v.toString()) &&
-          permitted(zones, v, "forest") &&
-          clearArea(this.read, v, zones, true),
+          permitted(zones, v, "forest"),
         (v) => this.naturalTrunk(v, name),
       );
     const logs = b.findBlocks({
       point: origin,
       matching: b.registry.blocksByName[name].id,
-      maxDistance: 180,
-      count: 256,
+      maxDistance: 256,
+      count: 512,
       useExtraInfo: (block) => {
         const p = block.position;
         return (
+          p.y >= h.site.base[1] - 25 &&
           inside(sk.z.travel, p) &&
           permitted(zones, p, "forest") &&
           soil.test(this.read(p.offset(0, -1, 0)) ?? "") &&
@@ -621,15 +722,71 @@ export class HomesteadBot {
         console.log("TREE_SKIP", xyz(root), "plan");
         continue;
       }
-      if (await sk.reachable(new goals.GoalNear(...xyz(root), 1), true, 8000)) {
+      const goal = new goals.GoalNear(
+        root.x + 0.5,
+        root.y,
+        root.z + 0.5,
+        1.1,
+      );
+      if (await sk.reachable(goal, true, 25000)) {
         p = root;
         break;
       }
+      if (await this.openTreeStand(sk, root, name)) {
+        if (await sk.reachable(goal, true, 25000)) {
+          p = root;
+          break;
+        }
+      }
       console.log("TREE_SKIP", xyz(root), "path");
+    }
+    if (!p && scout < 4) {
+      const dirs = [
+        [1, 0],
+        [0, 1],
+        [1, 1],
+        [1, -1],
+        [0, -1],
+        [-1, 0],
+        [-1, -1],
+        [-1, 1],
+      ];
+      const tried = new Set<string>();
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const [dx, dz] = dirs[this.woodScout++ % dirs.length];
+        const target = origin.offset(dx * 64, 0, dz * 64);
+        if (!inside(sk.z.travel, target)) continue;
+        const key = [Math.floor(target.x / 32), Math.floor(target.z / 32)].join();
+        if (tried.has(key)) continue;
+        tried.add(key);
+        console.log("WOOD_SCOUT", xyz(target));
+        try {
+          await walkGoal(
+            b,
+            new goals.GoalNearXZ(target.x, target.z, 8),
+            () => sk.check(),
+            {
+              timeoutMs: 45000,
+              searchMs: 8000,
+              canStep: ((step) => (from, to) =>
+                to.y >= origin.y - 8 && step(from, to))(groundStep(b)),
+            },
+          );
+          await b.waitForChunksToLoad();
+          await delay(500);
+          return this.timber(sk, h, species, scout + 1);
+        } catch (error) {
+          console.log("WOOD_SCOUT_SKIP", String(error).slice(0, 120));
+        }
+      }
     }
     if (!p) throw Error("no isolated reachable tree in reviewed forest");
     try {
-      await sk.go(new goals.GoalNear(...xyz(p), 1), 90000);
+      await sk.go(
+        new goals.GoalNear(p.x + 0.5, p.y, p.z + 0.5, 1.1),
+        90000,
+        30000,
+      );
       sk.check();
       const aim = (v: Vec3) => {
         const eye = b.entity.position.offset(0, 1.62, 0),
@@ -657,7 +814,8 @@ export class HomesteadBot {
         const log = b.blockAt(v);
         if (
           log?.name !== name ||
-          !clearArea(this.read, v, zones, true) ||
+          !permitted(zones, v, "forest") ||
+          cabin.has(v.toString()) ||
           (!air(this.read(v.offset(0, 1, 0))) && v.y !== column[0].y) ||
           !b.canDigBlock(log)
         )
@@ -726,6 +884,74 @@ export class HomesteadBot {
         if (log.x === p.x && log.z === p.z)
           sk.skipped.set(log.toString(), Date.now() + 120000);
       throw e;
+    }
+  }
+
+  async sleep(home: Home) {
+    const b = this.bot;
+    if (!home.bed || !home.respawn || !this.ready() || this.halted)
+      return false;
+    const bed = pos(home.bed);
+    const block = b.blockAt(bed);
+    if (!block?.name.endsWith("_bed")) return false;
+    if (b.entity.position.distanceTo(bed) > 3.5) {
+      await this.returnHome(home);
+      await delay(300);
+    }
+    if (
+      Math.hypot(b.entity.position.x - bed.x, b.entity.position.z - bed.z) >
+      3.5
+    )
+      return false;
+    if (
+      b.nearestEntity(
+        (e) =>
+          /^(zombie|zombie_villager|husk|skeleton|stray|drowned|creeper|spider|cave_spider|witch|pillager|vindicator)$/.test(
+            e.name ?? "",
+          ) &&
+          e.isValid &&
+          e.position.distanceTo(b.entity.position) < 8,
+      )
+    )
+      return false;
+    try {
+      await b.activateBlock(block);
+      for (let i = 0; i < 30 && !b.currentWindow; i++) await delay(100);
+      const w = b.currentWindow;
+      if (!w) {
+        // Vanilla beds put the player to sleep directly without a menu.
+        for (let i = 0; i < 60; i++) {
+          if (!this.ready() || this.halted) return false;
+          if (b.time.timeOfDay < 12000) return true;
+          await delay(250);
+        }
+        return false;
+      }
+      try {
+        if (w.inventoryStart !== 9) return false;
+        const slot = w.slots.findIndex(
+          (item) => item?.name === "white_bed" || item?.name === "red_bed",
+        );
+        if (slot < 0) return false;
+        await b.clickWindow(slot, 0, 0);
+        await delay(500);
+        for (let i = 0; i < 80; i++) {
+          if (!this.ready() || this.halted) return false;
+          if (b.time.timeOfDay < 12000) {
+            if (b.isSleeping) await b.wake().catch(() => {});
+            console.log("SLEEP_OK", b.time.timeOfDay);
+            return true;
+          }
+          await delay(250);
+        }
+        if (b.isSleeping) await b.wake().catch(() => {});
+        return false;
+      } finally {
+        if (b.currentWindow === w) b.closeWindow(w);
+      }
+    } catch (error) {
+      console.log("SLEEP_SKIP", String(error).slice(0, 120));
+      return false;
     }
   }
 
@@ -978,6 +1204,13 @@ export class HomesteadBot {
     this.halted = false;
     const home = this.load();
     if (!home.claimed) throw Error("claim is not confirmed");
+    if (
+      home.respawn &&
+      this.ready() &&
+      !this.halted &&
+      this.bot.entity.position.distanceTo(pos(home.site.marker)) > 16
+    )
+      await this.returnHome(home);
     const b = this.bot,
       sk = this.skills(home),
       plan = home.job.plan!;
@@ -1026,6 +1259,23 @@ export class HomesteadBot {
         if (!sk.threat()) await this.greet?.();
         sk.check();
         if (b.food < 9) throw Error("food reserve depleted");
+        if (
+          b.time.timeOfDay >= 12500 &&
+          b.time.timeOfDay < 23000 &&
+          home.respawn &&
+          !sk.threat()
+        ) {
+          if (await this.sleep(home)) continue;
+          if (
+            b.entity.position.distanceTo(pos(home.site.marker)) > 16
+          ) {
+            await this.returnHome(home);
+            continue;
+          }
+          console.log("NIGHT_WAIT", b.time.timeOfDay);
+          await delay(2000);
+          continue;
+        }
         try {
           sk.wood = plan.wood;
           if (
@@ -1209,6 +1459,18 @@ export class HomesteadBot {
             this.save(home);
             throw e;
           }
+          if (
+            home.respawn &&
+            this.ready() &&
+            !this.halted &&
+            b.entity.position.distanceTo(pos(home.site.marker)) > 16
+          ) {
+            try {
+              await this.returnHome(home);
+            } catch (returnError) {
+              console.log("HOME_RETURN_FAILED", String(returnError).slice(0, 120));
+            }
+          }
           if (failures >= 6) throw Error("house progress stalled");
           await delay(1300);
         }
@@ -1233,6 +1495,7 @@ export class HomesteadBot {
   }
 
   bedRetry = 0;
+  woodScout = 0;
   sheepSearch = 0;
   /** Look for sheep in another direction each time. */
   async seekSheep(home: Home, sk: Skills) {

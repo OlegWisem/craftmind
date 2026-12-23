@@ -327,7 +327,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         air(home.read(q.offset(0, 1, 0)))) ?? base.offset(2, 1, 4);
       await walk(stand);
     } else {
-      if (insideRoom() || b.entity.position.distanceTo(base) > 16)
+      if (insideRoom()) await leaveRoom();
+      else if (b.entity.position.distanceTo(base) > 16)
         await home.returnHome(state);
       // GoalLookAtBlock can time out around a half-built shell. Walk to a
       // clear adjacent stand instead and open the chest from there.
@@ -421,9 +422,44 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     return available;
   }
   async function expandStorage(){
-    const available=serviceSpots();
+    if (home.read(benchSite) !== "crafting_table") {
+      if (!s.count("crafting_table")) {
+        if (!(await ensurePlanks(4))) return;
+        await s.craft("crafting_table");
+      }
+      if (s.count("crafting_table")) {
+        try {
+          if (!air(home.read(benchSite.offset(0, -1, 0)))) {
+            await s.place(benchSite, "crafting_table");
+            console.log("BASE_BENCH", xyz(benchSite));
+            refreshStations();
+          }
+        } catch (error) {
+          console.log("BASE_BENCH_SKIP", String(error).slice(0, 100));
+        }
+      }
+    }
+    const available: Vec3[] = [];
+    for (let dx = 1; dx <= 3; dx++)
+      for (let dz = 1; dz <= 5; dz++) {
+        const p = base.offset(dx, 1, dz);
+        if (
+          air(home.read(p)) && air(home.read(p.offset(0, 1, 0))) &&
+          b.blockAt(p.offset(0, -1, 0))?.boundingBox === "block" &&
+          !p.equals(benchSite) &&
+          !available.some((v) => v.equals(p)) &&
+          inside(s.z.build, p) && permitted(zones, p, "home") &&
+          !(state.bed && horizontal(pos(state.bed), p) < 2) &&
+          !home.field(state, s).some((v) => v.x === p.x && v.z === p.z && (home.read(v) === "wheat" || home.read(v.offset(0, -1, 0)) === "farmland"))
+        ) available.push(p);
+      }
+    for (const p of serviceSpots()) {
+      if (!available.some((v) => v.equals(p))) available.push(p);
+    }
+    console.log("STORAGE_CANDIDATES", available.length);
     for (const p of available.slice(0, 12)) {
       if (!s.count("chest")) {
+        if (home.read(benchSite) !== "crafting_table") return;
         if (!(await ensurePlanks(8))) {
           const available = spendable();
           const stock = logSpecies(available) ?? plankSpecies(available);
@@ -435,7 +471,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         await craft("chest");
       }
       try {
-        if (insideRoom()) await home.returnHome(state);
+        const interior = p.x >= base.x && p.x <= base.x + 4 &&
+          p.z >= base.z && p.z <= base.z + 6;
+        if (interior) await enter();
+        else if (insideRoom()) await leaveRoom();
         await s.place(p, "chest");
         if (home.read(p) !== "chest") throw Error("storage placement unconfirmed");
         (state.storage ??= []).push(xyz(p));
@@ -482,7 +521,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   }
   s.go = robustWalk;
   const walk = async (p: Vec3, r = 0) =>
-    s.go(new pf.goals.GoalNear(...xyz(p), r));
+    s.go(new pf.goals.GoalNear(p.x + 0.5, p.y, p.z + 0.5, r));
   const insideRoom = () => {
     if(rebuilding)return false;
     const p = b.entity.position.floored().minus(base);
@@ -883,6 +922,20 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       return;
     }
     if (!insideRoom()) {
+      const rel = b.entity.position.floored().minus(base);
+      if (rel.y === 1 && rel.z === 0 && rel.x >= 1 && rel.x <= 3) {
+        // Already standing in the doorway: step straight into the room.
+        await face(b, Math.PI);
+        b.setControlState("forward", true);
+        try {
+          for (let i = 0; i < 12 && !insideRoom(); i++) await delay(45);
+        } finally {
+          b.clearControlStates();
+        }
+        await delay(150);
+      }
+    }
+    if (!insideRoom()) {
       await walk(door.offset(0, -1, -1));
       if (b.blockAt(door)?.getProperties().open) await toggle(false);
       await toggle(true);
@@ -943,6 +996,46 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   async function enter() {
     return safeTask(enterInner);
   }
+  async function exitInner() {
+    if (!insideRoom()) return;
+    if (!b.blockAt(door)?.getProperties().open) await toggle(true);
+    let aimX = door.x + 0.5;
+    const doorBlock = b.blockAt(door);
+    for (const shape of doorBlock?.shapes ?? []) {
+      const [x1, , z1, x2, , z2] = shape;
+      if (x2 - x1 < 0.99) {
+        const free = x1 > 0.5 ? x1 / 2 : (1 + x1) / 2;
+        aimX = door.x + free;
+      }
+      if (z2 - z1 < 0.99) {
+        const free = z1 > 0.5 ? z1 / 2 : (1 + z1) / 2;
+        aimX = door.x + free;
+      }
+    }
+    for (let attempt = 0; attempt < 3 && insideRoom(); attempt++) {
+      await alignTo(b, aimX, door.z + 1.6, () => s.check(), 0.075, 7000);
+      if (!b.blockAt(door)?.getProperties().open) await toggle(true);
+      await face(b, 0);
+      try {
+        const until = Date.now() + 3200;
+        while (Date.now() < until) {
+          s.check();
+          const p = b.entity.position;
+          if (!insideRoom() && p.z < door.z - 0.1) break;
+          b.setControlState("forward", true);
+          await delay(45);
+        }
+      } finally {
+        b.clearControlStates();
+      }
+      await delay(220);
+    }
+    if (insideRoom()) throw Error("exit blocked");
+    if (b.blockAt(door)?.getProperties().open) await toggle(false);
+  }
+  async function leaveRoom() {
+    return safeTask(exitInner);
+  }
   async function craftInner(name: string) {
     refreshStations();
     const indoor = !rebuilding && hasBench();
@@ -950,7 +1043,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await enter();
       await walk(benchSite.offset(1, 0, 0));
     } else {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       if (s.workbench) {
         if(rebuilding)await s.approach(s.workbench,3.4);
         else await walk(s.workbench.offset(-1, -1, 0));
@@ -1038,7 +1131,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await enter();
       await walk(benchSite.offset(1, 0, 0));
     } else {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       if (s.workbench) {
         if(rebuilding)await s.approach(s.workbench,3.4);
         else await walk(s.workbench.offset(-1, -1, 0));
@@ -1480,7 +1573,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     if(!insideRoom() && b.entity.position.distanceTo(base)>8) await home.returnHome(state);
     await pullHouseItem(item,Math.max(1,Math.min(want,bank[item]??0,32)));
     if(s.count(item)<1) houseUnavailableItems.add(item);
-    if(insideRoom()) await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
     return s.count(item)>0;
   }
 
@@ -1669,7 +1762,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       await storeGoodsInner(false);
     }
     if(!home.life.inventoryKnown)throw Error("house stocktake incomplete");
-    if(insideRoom())await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
     await dress();
     checkBuilder(s,halted);
     const owned=(c:typeof plan.cells[number])=>!!book.role(c.at);
@@ -1868,7 +1961,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       (stock[c.name]??0)>0);
     if(!high || !site.stand(b.entity.position))return;
     if(!s.count("cobblestone") && !await houseEnsureItem("cobblestone",32))return;
-    if(insideRoom())await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
     if(await extendAccess(work))return "extend:roof";
   }
   const houseRefreshBank = async () => {
@@ -1918,7 +2011,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   async function gatherHomeWheat(limit:number,radius=24,maxSeconds=35){
     if(!state.farm?.length||b.health<16||s.threat()||dusk(b.time.timeOfDay))return;
     if(!s.count("wheat_seeds") && bank.wheat_seeds) await pullHouseItem("wheat_seeds",Math.min(bank.wheat_seeds,16));
-    if(insideRoom() || b.entity.position.distanceTo(base)>15)await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
+    else if (b.entity.position.distanceTo(base) > 15) await home.returnHome(state);
     const house=inConstruction(houseProject)?currentHouse():undefined;
     const allowed=(p:Vec3)=>inside(farmSkills.z.build,p)&&permitted(zones,p,"home");
     const result=await harvestHomeWheat({
@@ -2183,8 +2277,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         throw Error("unsafe hunt");
     };
     huntCheck();
-    if (!local && (insideRoom() || b.entity.position.y < base.y))
-      await home.returnHome(state);
+    if (!local) {
+      if (insideRoom()) await leaveRoom();
+      else if (b.entity.position.y < base.y) await home.returnHome(state);
+    }
     const weapon = bestWeapon();
     if (!weapon && !local && b.health < 16) throw Error("no weapon to hunt");
     const huntable = /^(cow|pig|sheep|chicken|rabbit|mooshroom)$/;
@@ -2380,8 +2476,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     return gained;
   }
   async function collectSand(target = 8) {
-    if (insideRoom() || b.entity.position.y < base.y - 5)
-      await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
+    else if (b.entity.position.y < base.y - 5) await home.returnHome(state);
     const before = s.count("sand");
     const oldHarvest = s.canHarvestAt;
     const oldRadius = s.radius;
@@ -2418,8 +2514,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     range = 48,
     origin: Vec3 = pos(state.site.marker),
   ) {
-    if (insideRoom() || (!journey.trip && b.entity.position.y < base.y - 5))
-      await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
+    else if (!journey.trip && b.entity.position.y < base.y - 5) await home.returnHome(state);
     const count = () =>
       b.inventory
         .items()
@@ -2548,8 +2644,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   }
 
   async function harvestTree(preferred?: string, wild = false) {
-    if (insideRoom() || (!wild && b.entity.position.y < base.y))
-      await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
+    else if (!wild && b.entity.position.y < base.y) await home.returnHome(state);
     const skipped = s.skipped;
     const roots: { root: Vec3; species: string }[] = [];
     for (const species of preferred ? [preferred] : woodSpecies) {
@@ -2940,8 +3036,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             }
           } catch {}
         }
-        if (insideRoom() || (!wild && b.entity.position.y < base.y))
-          await home.returnHome(state);
+        if (insideRoom()) await leaveRoom();
+        else if (!wild && b.entity.position.y < base.y) await home.returnHome(state);
       }
     }
     throw lastError instanceof Error
@@ -3045,7 +3141,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     // Full chests must not deadlock storage when one of the old chests is
     // temporarily sealed off by the replacement shell. Expand from any
     // scanned reachable chest while there are still excess goods to deposit.
-    if (pending().length && scanned.size > 0 &&
+    if (pending().length && (scanned.size > 0 || chests.length === 0) &&
         (journey.delays.get("chest") ?? 0) <= Date.now()) {
       refreshStations();
       journey.delays.set("chest", Date.now() + 30000);
@@ -3267,6 +3363,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     explore: boolean,
     priorityOnly: boolean,
   ) {
+    if (insideRoom()) await leaveRoom();
     const natural = rock;
     const naturalFace = (p: Vec3) => natural.test(home.read(p) ?? "") ||
       (p.y > base.y - 9 && shallowRoute(p) && home.read(p) === "grass_block");
@@ -5329,7 +5426,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           await home.returnHome(state);
         await craft("furnace");
       } else {
-        if (insideRoom()) await home.returnHome(state);
+        if (insideRoom()) await leaveRoom();
         if (await mine()) throw Error("no more stone on route");
       }
       return;
@@ -7105,7 +7202,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const radius = Math.min(48, Math.max(4, Number(args[1] ?? 24)));
     const center = pos(state.site.marker);
     const tried = new Set<string>();
-    if (insideRoom()) await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
     let collected = 0;
     for (let round = 0; round < 40; round++) {
       s.check();
@@ -7409,7 +7506,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
   }
   if (mode === "rebuild") return await rebuildMod("work", seconds);
   if (mode === "glass") {
-    if (insideRoom()) await home.returnHome(state);
+    if (insideRoom()) await leaveRoom();
     const end = Date.now() + seconds * 1000;
     while (!home.halted && Date.now() < end && s.count("sand") > 0) {
       if (b.entity.position.distanceTo(base) > 10) await home.returnHome(state);
@@ -7526,11 +7623,10 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       return;
     }
     if (mode === "timber" || mode === "oak" || mode === "wild-timber") {
-      if (
-        mode !== "wild-timber" &&
-        (insideRoom() || b.entity.position.y < base.y)
-      )
-        await home.returnHome(state);
+      if (mode !== "wild-timber") {
+        if (insideRoom()) await leaveRoom();
+        else if (b.entity.position.y < base.y) await home.returnHome(state);
+      }
       if (mode === "oak") {
         await harvestTree("oak");
         for (let i = 0; i < 2 && s.count("oak_log") > 0; i++) {
@@ -7553,8 +7649,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       return;
     }
     if (mode === "picks") {
-      if (insideRoom() || b.entity.position.y < base.y)
-        await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
+      else if (b.entity.position.y < base.y) await home.returnHome(state);
       for (let i = 0; i < 4; i++) {
         const good = b.inventory
           .items()
@@ -7724,7 +7820,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     // changes the inventory count recorded with the placement intent.
     if (house.temporaryPending) houseLoading = false;
     if (!houseLoading || !left) {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       const result = await safeTask(() => buildPlannedHouse(house, { bot: b, skills: s, land: zones, halted }, 60));
       console.log("HOUSE_BUILD", JSON.stringify(result).slice(0, 400));
       if (result.status === "complete") return "complete";
@@ -7780,7 +7876,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const { raw } = productionBill(items, total, recipes);
     const log = Object.keys(raw).find((name) => name.endsWith("_log"));
     if (log) {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       await harvestTree(log.slice(0, -4));
       return "cut " + log;
     }
@@ -7797,7 +7893,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
     const end = Date.now() + seconds * 1000;
     if (!home.life.inventoryKnown) await storeGoods(false);
     if (!plannedHouse()) {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       await planHouse();
     }
     while (Date.now() < end && !home.halted && plannedHouse()?.status === "building") {
@@ -8077,13 +8173,13 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           await craft("bucket");
           return true;
         }
-        if (insideRoom()) await home.returnHome(state);
+        if (insideRoom()) await leaveRoom();
         const filled = await fetchWater(s, pos(state.site.marker));
         if (filled) record("farm", "water-bucket");
         else kitDelay("irrigation", 120000);
         return filled;
       }
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       const digging = !air(home.read(target));
       await s.approach(digging ? target : target.offset(0, -1, 0), 3.8);
       s.check();
@@ -8174,7 +8270,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }
       }
       if (task) {
-        if (insideRoom()) await home.returnHome(state);
+        if (insideRoom()) await leaveRoom();
         try {
           const changed = await tendWheat(farmSkills, [task], s.count("bread"),
             (p) => home.removePlant(p, farmSkills), (k, v) => record("farm", k, v));
@@ -8203,7 +8299,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }
         const meal = b.inventory.items().find((i) => i.name === "bone_meal");
         if (meal) {
-          if (insideRoom()) await home.returnHome(state);
+          if (insideRoom()) await leaveRoom();
           const p = growing.sort((a, c) => Number(b.blockAt(c)?.getProperties().age) - Number(b.blockAt(a)?.getProperties().age))[0];
           // Wheat has no collision shape. Approach the solid soil below it.
           await s.approach(p.offset(0, -1, 0), 3.8);
@@ -8227,7 +8323,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         }).find((p) => kitReady("seed:" + p));
         if (grass) {
           kitDelay("seed:" + grass, 120000);
-          if (insideRoom()) await home.returnHome(state);
+          if (insideRoom()) await leaveRoom();
           await home.removePlant(grass, s);
           await pickup(s, "wheat_seeds", grass);
           record("farm", "gather-seeds", s.count("wheat_seeds"));
@@ -8368,7 +8464,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       }
       if(b.food<17)await s.eat();
       const before=cuts, from=b.entity.position.clone();
-      if(insideRoom())await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       const old=preferBranches;
       preferBranches=true;
       try{
@@ -8932,7 +9028,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
               ),
             );
           if (plots.length) {
-            if (insideRoom()) await home.returnHome(state);
+            if (insideRoom()) await leaveRoom();
             const changed = await tendWheat(
               farmSkills,
               plots,
@@ -9305,7 +9401,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
         // Night at home: sleep before choosing another action. Without this a
         // failing mine/new-mine loop can keep the bot on the surface until a
         // zombie kills it beside its own bed.
-        if (mode === "auto" && b.time.timeOfDay >= 12500 && b.time.timeOfDay < 23000 &&
+        if (mode === "auto" && b.time.timeOfDay >= 11000 && b.time.timeOfDay < 23000 &&
             b.health >= 16 && !s.threat() && b.entity.position.distanceTo(base) <= 20) {
           if (await sleepThroughNight()) { record("rest", "sleep"); continue; }
         }
@@ -10212,7 +10308,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           ) {
             action = "perimeter";
             life.lightingChecked(false);
-            if (insideRoom()) await home.returnHome(state);
+            if (insideRoom()) await leaveRoom();
             await lightHome(4);
             life.lightingChecked(true);
             record("security", action);
@@ -10437,7 +10533,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
           }
           if (action === "plan-house") {
             if (replacesCabin) throw Error("legacy estate superseded");
-            if (insideRoom()) await home.returnHome(state);
+            if (insideRoom()) await leaveRoom();
             await planHouse();
             record("initiative", "plan-house");
             continue;
@@ -10449,7 +10545,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                 await s.place(lamp, "torch");
               } else if (s.count("torch")) await lightHome();
             } else if (flower && garden()) {
-              if (insideRoom()) await home.returnHome(state);
+              if (insideRoom()) await leaveRoom();
               await s.place(garden()!, flower);
             }
             record("initiative", action);
@@ -10559,7 +10655,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
             continue;
           }
           if (plots.length && b.health > 10 && !s.threat()) {
-            if (insideRoom()) await home.returnHome(state);
+            if (insideRoom()) await leaveRoom();
             if (
               await tendWheat(
                 farmSkills,
@@ -10713,7 +10809,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
               continue;
             }
             if (ripe.length && !s.threat()) {
-              if (insideRoom()) await home.returnHome(state);
+              if (insideRoom()) await leaveRoom();
               if (
                 await tendWheat(
                   farmSkills,
@@ -10832,7 +10928,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
               preferBranches = strategy === "branches";
             }
           }
-          if (insideRoom()) await home.returnHome(state);
+          if (insideRoom()) await leaveRoom();
           if (await mine(action === "deep" ? "diamond" : "iron", cave)) {
             if (b.entity.position.y >= base.y - 7)
               throw Error("no mining frontier reached");
@@ -11030,8 +11126,8 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                   record("supply", logName);
                   continue;
                 }
-                if (insideRoom() || b.entity.position.y < base.y)
-                  await home.returnHome(state);
+                if (insideRoom()) await leaveRoom();
+                else if (b.entity.position.y < base.y) await home.returnHome(state);
                 await harvestTree(species);
                 record("supply", logName);
                 continue;
@@ -11074,7 +11170,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
                   life.reserveStone(s.count("cobblestone"), gather.cobblestone);
                   record("reserve", "cobblestone", gather.cobblestone);
                 } else {
-                  if (insideRoom()) await home.returnHome(state);
+                  if (insideRoom()) await leaveRoom();
                   await mine("iron");
                 }
                 continue;
@@ -11378,7 +11474,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       return await houseOrder(seconds);
     }
     if (mode === "estate" || mode === "smithy") {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       const project =
         mode === "smithy"
           ? works(s, zones, smithyFile)
@@ -11463,7 +11559,7 @@ export async function workshop(home: HomesteadBot, args: string[], floor = 0) {
       return await storeGoods();
     }
     if (["mine", "deep", "cave"].includes(mode)) {
-      if (insideRoom()) await home.returnHome(state);
+      if (insideRoom()) await leaveRoom();
       if (b.inventory.emptySlotCount() <= 2)
         throw Error("inventory almost full; run store first");
       const end = Date.now() + seconds * 1000;

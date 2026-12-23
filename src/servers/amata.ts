@@ -3,6 +3,7 @@ import { randomInt } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { runtimePath } from "../runtime-state.ts";
+import { AmataDialog } from "../amata-dialog.ts";
 import type { ServerAdapter } from "./adapter.ts";
 
 // The protocol uses localized GUI titles. Match the actual server messages.
@@ -92,6 +93,64 @@ async function authenticate(bot: Bot, register: boolean) {
   if (authStage(bot.currentWindow))
     throw Error("Authentication was not confirmed");
 }
+const dialogs = new WeakMap<Bot, AmataDialog>();
+function amataDialog(bot: Bot) {
+  let dialog = dialogs.get(bot);
+  if (!dialog) {
+    dialog = new AmataDialog(bot);
+    dialogs.set(bot, dialog);
+  }
+  return dialog;
+}
+export async function waitForGraveTeleport(
+  bot: Bot,
+  target: [number, number, number],
+  start?: { x: number; y: number; z: number },
+  timeoutMs = 10000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await delay(100);
+    if (!bot.entity || !bot.game) continue;
+    const p = bot.entity.position;
+    const moved = start
+      ? Math.hypot(p.x - start.x, p.y - start.y, p.z - start.z)
+      : 0;
+    if (
+      moved > 2 ||
+      Math.hypot(p.x - target[0], p.y - target[1], p.z - target[2]) <= 8
+    )
+      return p.clone();
+  }
+  throw Error("Amata grave travel was not confirmed");
+}
+async function graveTeleport(bot: Bot, target: [number, number, number]) {
+  if (!bot.entity || !bot.game || bot.health <= 0)
+    throw Error("Player is unavailable for grave travel");
+  if (bot.currentWindow) bot.closeWindow(bot.currentWindow);
+  const dialog = amataDialog(bot);
+  dialog.current = undefined;
+  bot.chat("/claim");
+  for (let i = 0; i < 40 && !dialog.current && !bot.currentWindow; i++)
+    await delay(100);
+  if (!dialog.current) {
+    if (bot.currentWindow) bot.closeWindow(bot.currentWindow);
+    throw Error("Amata compass dialog unavailable");
+  }
+  const index = dialog.find(
+    /к (своим вещам|своей могиле)|туда, где погиб/i,
+  );
+  if (index < 0) throw Error("Amata grave travel unavailable");
+  const start = bot.entity.position.clone();
+  dialog.click(index);
+  const landed = await waitForGraveTeleport(bot, target, start);
+  console.log(
+    "GRAVE_TELEPORT_CONFIRMED",
+    [Math.floor(landed.x), Math.floor(landed.y), Math.floor(landed.z)].join(
+      ",",
+    ),
+  );
+}
 export async function waitForRandomTravel(
   bot: Bot,
   start: { x: number; y: number; z: number },
@@ -145,6 +204,7 @@ export const amata: ServerAdapter = {
   bedMenu: true,
   authenticate,
   randomTravel,
+  graveTeleport,
   prepare(bot) {
     // These packet corrections apply only to the 26.3 native protocol client.
     if (bot.version !== "26.3") return;

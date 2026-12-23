@@ -451,7 +451,20 @@ export async function runProfile(profile: Profile) {
             const where = pos(death.position);
             const safe = () => active() && b.health >= 10 && !skills.threat();
             if (safe()) {
-              await skills.go(new pf.goals.GoalNear(...death.position, 5));
+              let teleported = false;
+              if (
+                server.graveTeleport &&
+                b.entity.position.distanceTo(pos(death.position)) > 4
+              ) {
+                try {
+                  await server.graveTeleport(b, death.position);
+                  teleported = true;
+                } catch (teleportError) {
+                  record("recovery", String(teleportError));
+                }
+              }
+              if (!teleported)
+                await skills.go(new pf.goals.GoalNear(...death.position, 5));
               const grave =
                 server.id === "amata"
                   ? recentGrave(
