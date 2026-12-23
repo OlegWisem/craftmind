@@ -52,7 +52,7 @@ export const rock =
 export const soil =
   /^(grass_block|dirt|podzol|rooted_dirt|coarse_dirt|mycelium)$/;
 const wild =
-  /^(sand|red_sand|vine|fern|short_grass|tall_grass|grass_block|bamboo|cocoa|podzol|rooted_dirt|coarse_dirt|moss_block|water|snow|dandelion|poppy|[a-z_]+_(log|leaves|sapling))$/;
+  /^(sand|red_sand|vine|fern|short_grass|tall_grass|grass_block|bamboo|cocoa|podzol|rooted_dirt|coarse_dirt|moss_block|water|snow|dandelion|poppy|leaf_litter|[a-z_]+_(log|leaves|sapling))$/;
 export function clearArea(read: Read, p: Vec3, l: Land, surface = false) {
   const r = surface ? 3 : 2;
   for (let x = -r; x <= r; x++)

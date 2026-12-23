@@ -218,6 +218,13 @@ test("tree must have soil, leaves and no diagonal branches, harvest crown first"
     0,
   );
 });
+test("natural leaf litter does not make an otherwise authorized forest look built-up", () => {
+  const land = {forest:[],estate:[],quarry:[],protected:[]};
+  const read = (p: Vec3) => p.equals(new Vec3(1,0,0)) ? "leaf_litter" : "air";
+  assert.equal(clearArea(read,zero,land,true),true);
+  assert.equal(clearArea(read,zero,land),false);
+  assert.equal(clearArea(read,zero,{...land,protected:[[1,0,0,1,0,0]]},true),false);
+});
 test("cave routes to a dry visible ore face without tunneling", () => {
   const read = (p: Vec3) =>
     p.y < 0
