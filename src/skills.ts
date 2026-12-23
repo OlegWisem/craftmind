@@ -146,10 +146,11 @@ export class Skills {
   count = (s: string) => inventory(this.b)[s] ?? 0;
   candidates = (w: number, l: number) =>
     sites(this.z, this.b.entity.position, w, l, this.read);
-  async go(goal: pf.goals.Goal) {
+  async go(goal: pf.goals.Goal, timeoutMs = 30000) {
     this.check();
     await walkGoal(this.b, goal, () => this.check(), {
-      timeoutMs: 30000,
+      timeoutMs,
+      searchMs: Math.min(8000, Math.max(900, Math.floor(timeoutMs / 3))),
       log: (...args) => console.log("WALK", ...args),
     });
     this.check();

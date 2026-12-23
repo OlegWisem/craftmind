@@ -629,7 +629,7 @@ export class HomesteadBot {
     }
     if (!p) throw Error("no isolated reachable tree in reviewed forest");
     try {
-      await sk.go(new goals.GoalNear(...xyz(p), 1));
+      await sk.go(new goals.GoalNear(...xyz(p), 1), 90000);
       sk.check();
       const aim = (v: Vec3) => {
         const eye = b.entity.position.offset(0, 1.62, 0),
