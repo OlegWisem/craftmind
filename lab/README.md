@@ -8,4 +8,8 @@ For `lab/workshop-check`, provide `state/server/server.jar`, the server's `versi
 bash lab/workshop-check --only --provisions --route
 ```
 
+Run `bash lab/workshop-check --only --work-dispatch` in its own fixture world to exercise the normal profile runner with a local model stub. This scenario checks a farm restart, a player reply during work, confirmed bread in both the backpack and pantry, a quantified mining order, and recovery of iron and gold after death.
+
+The `--route` fixture checks collection of iron, coal and gold without digging nearby copper. The `--timber` fixture checks that the bot harvests a reviewed tree and collects its logs from the forest.
+
 The headless Java GameTest launcher in `lab/house-vanilla` tests placement mechanics without a Minecraft network connection. Its source is separate from the live player and uses synthetic blueprint fixtures. Some experiments require additional configured project data. Never copy a live player's state into the repository to run a test.

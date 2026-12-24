@@ -131,6 +131,7 @@ type Combat = {
   attackers: Map<Entity, number>;
   answered: WeakSet<Entity>;
   nextStrike: number;
+  calm: Map<Entity, number>;
 };
 export function guard(
   b: Bot,
@@ -150,9 +151,10 @@ export function guard(
     attackers: new Map<Entity, number>(),
     answered: new WeakSet<Entity>(),
     nextStrike: 0,
+    calm: new Map<Entity, number>(),
   });
-  const { attackers } = combat;
-  const calm = new Map<Entity, number>();
+  combat.calm ??= new Map<Entity, number>();
+  const { attackers, calm } = combat;
   function calmed(e: Entity, distance: number, attacker: boolean) {
     const until = calm.get(e) ?? 0;
     if (until > Date.now()) return !attacker && distance > 4.5;
@@ -519,6 +521,10 @@ export function guard(
         nextShelter = Date.now() + 2000;
         try {
           if (await options.shelter(target)) {
+            // Once the closed shelter is confirmed, a distant mob outside
+            // cannot be escaped further; stop the per-action alarm loop.
+            if (target.position.distanceTo(b.entity.position) > 4.5)
+              calm.set(target, Date.now() + 10000);
             escapeMisses = 0;
             continue;
           }

@@ -27,12 +27,13 @@ import {
 import { pathProver } from "./site-routes.ts";
 import type { Wish } from "./house-brief.ts";
 import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-store.ts";
-import type { Decision } from "./brain.ts";
+import type { Decision, Recovery } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
-import { farmSafeStep, groundStep, walkGoal } from "./walk.ts";
+import { alignTo, farmSafeStep, groundStep, walkGoal } from "./walk.ts";
 import { entityTexts, isOwnGrave } from "./graves.ts";
 import type { Job } from "./store.ts";
+import type { FarmPass, MineTrip } from "./work-plan.ts";
 import type { NightPolicy } from "./night-policy.ts";
 import type { Advisor } from "./advisor.ts";
 import {
@@ -92,6 +93,8 @@ type Home = {
   job: Job;
   tasks?: Job[];
   farm?: Point[];
+  farmPass?: FarmPass;
+  mineTrip?: MineTrip;
   farmExclusion?: import("./world.ts").Box;
   cabinCleared?: boolean;
   siteFill?: Point;
@@ -144,6 +147,8 @@ export class HomesteadBot {
 
   retryAfter = 0;
   recoveryNextAt = 0;
+  recoveryPending = false;
+  recoverySuggestion?: { goal: string; key: string; expires: number; advice: Recovery };
   recoveryHistory: Array<{
     at: number;
     failedAction: string;
@@ -500,7 +505,7 @@ export class HomesteadBot {
     sk.timberCabin = !!home.timber;
     sk.skipped = this.skipped;
 
-    sk.go = (goal) => this.walk(sk, goal);
+    sk.go = (goal, timeoutMs, searchMs) => this.walk(sk, goal, timeoutMs, searchMs);
     const zones = land();
     sk.canHarvestAt = (p) =>
       !inside(zone.build, p) &&
@@ -695,7 +700,7 @@ export class HomesteadBot {
         (v) => this.naturalTrunk(v, name),
       );
     const logs = b.findBlocks({
-      point: origin,
+      point: b.entity.position,
       matching: b.registry.blocksByName[name].id,
       maxDistance: 256,
       count: 512,
@@ -716,7 +721,9 @@ export class HomesteadBot {
     );
     console.log("TREES", logs.length);
     let p: Vec3 | undefined;
+    let paths = 0;
     for (const root of logs) {
+      sk.check();
       const column = plan(root);
       if (!column.length) {
         console.log("TREE_SKIP", xyz(root), "plan");
@@ -728,17 +735,19 @@ export class HomesteadBot {
         root.z + 0.5,
         1.1,
       );
-      if (await sk.reachable(goal, true, 25000)) {
+      if (++paths > 8) break;
+      if (await sk.reachable(goal, true, 2500)) {
         p = root;
         break;
       }
-      if (await this.openTreeStand(sk, root, name)) {
-        if (await sk.reachable(goal, true, 25000)) {
+      if (paths === 1 && await this.openTreeStand(sk, root, name)) {
+        if (await sk.reachable(goal, true, 2500)) {
           p = root;
           break;
         }
       }
       console.log("TREE_SKIP", xyz(root), "path");
+      sk.skipped.set(root.toString(), Date.now() + 120000);
     }
     if (!p && scout < 4) {
       const dirs = [
@@ -766,16 +775,16 @@ export class HomesteadBot {
             new goals.GoalNearXZ(target.x, target.z, 8),
             () => sk.check(),
             {
-              timeoutMs: 45000,
-              searchMs: 8000,
+              timeoutMs: 15000,
+              searchMs: 2500,
               canStep: ((step) => (from, to) =>
                 to.y >= origin.y - 8 && step(from, to))(groundStep(b)),
             },
           );
-          await b.waitForChunksToLoad();
           await delay(500);
           return this.timber(sk, h, species, scout + 1);
         } catch (error) {
+          sk.check();
           console.log("WOOD_SCOUT_SKIP", String(error).slice(0, 120));
         }
       }
@@ -784,8 +793,8 @@ export class HomesteadBot {
     try {
       await sk.go(
         new goals.GoalNear(p.x + 0.5, p.y, p.z + 0.5, 1.1),
-        90000,
-        30000,
+        15000,
+        2500,
       );
       sk.check();
       const aim = (v: Vec3) => {
@@ -880,9 +889,11 @@ export class HomesteadBot {
       if (sk.count(name) === before) throw Error("wood drop missed");
       console.log("WOOD", sk.count(name), sk.count(planks));
     } catch (e) {
+      sk.check();
       for (const log of logs)
         if (log.x === p.x && log.z === p.z)
           sk.skipped.set(log.toString(), Date.now() + 120000);
+      throw e;
       throw e;
     }
   }
@@ -955,10 +966,11 @@ export class HomesteadBot {
     }
   }
 
-  async walk(sk: Skills, goal: pf.goals.Goal) {
+  async walk(sk: Skills, goal: pf.goals.Goal, timeoutMs = 30000, searchMs?: number) {
     sk.check();
     await walkGoal(this.bot, goal, () => sk.check(), {
-      timeoutMs: 30000,
+      timeoutMs,
+      searchMs,
       log: (...args) => console.log("WALK", ...args),
     });
     sk.check();
@@ -1211,7 +1223,7 @@ export class HomesteadBot {
       throw lastError ?? Error("door placement failed");
   }
 
-  async returnHome(home: Home) {
+  async returnHome(home: Home, reason = this.activity) {
     const b = this.bot;
     if (!home.respawn || !this.ready() || this.halted)
       throw Error("no verified return point");
@@ -1228,7 +1240,7 @@ export class HomesteadBot {
       this.away = false;
       return;
     }
-    console.log("HOME_TELEPORT", xyz(b.entity.position), this.activity);
+    console.log("HOME_TELEPORT", xyz(b.entity.position), reason || "return to base");
     if (this.server.homeCommand) {
       b.chat(this.server.homeCommand);
       await delay(2000);
@@ -1298,7 +1310,7 @@ export class HomesteadBot {
     const home = this.load();
     if (!home.claimed) throw Error("claim is not confirmed");
     if (
-      home.respawn &&
+      home.respawn && !(home.timber && home.job.status !== "done") &&
       this.ready() &&
       !this.halted &&
       this.bot.entity.position.distanceTo(pos(home.site.marker)) > 16
@@ -1677,14 +1689,14 @@ export class HomesteadBot {
     return found.sort((a, c) => a.distance - c.distance);
   }
 
-  private async graveWalk(target: Vec3, radius: number, safe: () => boolean) {
+  async approachRecovery(target: Vec3, radius: number, safe: () => boolean, timeoutMs = 60000) {
     const b = this.bot;
     const check = () => {
       if (!b.entity || this.halted || !this.ready() || !safe())
         throw Error("grave walk stopped");
     };
     check();
-    if (b.entity.position.distanceTo(target) <= radius + 2) return;
+    if (b.entity.position.distanceTo(target) <= radius) return;
     const home = existsSync(stateFile) ? this.load() : undefined;
     const sk = home ? this.skills(home) : this.allowedZone ? new Skills(b, structuredClone(this.allowedZone), this.ready) : undefined;
     if (!sk) throw Error("No recovery zone");
@@ -1699,22 +1711,21 @@ export class HomesteadBot {
             check();
             sk.check();
           },
-          { timeoutMs: 60000, log: (...args) => console.log("WALK", ...args) },
+          { timeoutMs, log: (...args) => console.log("WALK", ...args) },
         );
       try {
         await go();
       } catch (error) {
         check();
-        // A closed house door can isolate the bot; /home lands outside it.
-        if (
-          home?.respawn &&
-          b.entity.position.distanceTo(pos(home.site.marker)) <= 20
-        ) {
-          await this.returnHome(home);
-          check();
-          sk.check();
-          await go();
-        } else throw error;
+        if (!home) throw error;
+        const [x, y, z] = home.site.base;
+        const door = b.blockAt(new Vec3(x + 2, y + 1, z));
+        if (door?.name !== home.site.wood + "_door" || door.getProperties().open ||
+            b.entity.position.distanceTo(door.position) > 4) throw error;
+        await b.activateBlock(door);
+        await delay(250);
+        check();
+        await go();
       }
       sk.check();
       return;
@@ -1755,7 +1766,7 @@ export class HomesteadBot {
     b.pathfinder.setMovements(moves);
     try {
       await walkGoal(b, new goals.GoalNear(...xyz(target), radius), check, {
-        timeoutMs: 45000,
+        timeoutMs: Math.min(timeoutMs, 45000),
         log: (...args) => console.log("WALK", ...args),
       });
     } finally {
@@ -1836,7 +1847,7 @@ export class HomesteadBot {
       console.log("GRAVE_GONE", xyz(chest));
       return { taken: 0, remaining: 0 };
     }
-    await this.graveWalk(chest, 2, safe);
+    await this.approachRecovery(chest, 2, safe);
     if (!this.ready() || this.halted || !safe())
       throw Error("grave recovery stopped");
     if (b.currentWindow) throw Error("close the open window first");
@@ -1904,27 +1915,39 @@ export class HomesteadBot {
     return { taken, remaining };
   }
 
-  async collectDropsNear(center: Vec3, radius = 10, safe = () => true) {
+  async collectDropsNear(center: Vec3, radius = 10, safe = () => true, allowed = (_p: Vec3) => true) {
     const b = this.bot;
     const before = inventory(b);
-    for (let i = 0; i < 20; i++) {
-      if (!this.ready() || this.halted || !safe()) break;
-      const drop = b.nearestEntity(
-        (e) =>
-          e.name === "item" &&
-          e.isValid &&
-          e.position.distanceTo(center) <= radius,
-      );
+    const active = () => this.ready() && !this.halted && safe() && allowed(b.entity.position);
+    const nearby = (e: typeof b.entity) => e.name === "item" && e.isValid &&
+      allowed(e.position) && e.position.distanceTo(center) <= radius;
+    const tried = new Set<number>();
+    const deadline = Date.now() + 25000;
+    for (let i = 0; i < 36 && active() && Date.now() < deadline; i++) {
+      const drop = b.nearestEntity((e) => nearby(e) && !tried.has(e.id));
       if (!drop) break;
+      tried.add(drop.id);
       try {
-        await this.graveWalk(drop.position.floored(), 0, safe);
+        const cell = drop.position.floored();
+        await this.approachRecovery(cell, 0, active, 4500);
+        // A path goal can finish upon entering the corner of a voxel.
+        // Walk to the actual item when still outside pickup range.
+        if (drop.isValid && active() && b.entity.position.floored().equals(cell)) {
+          await alignTo(b, drop.position.x, drop.position.z, () => {
+            if (!active()) throw Error("drop collection stopped");
+          }, 0.18, 2200);
+        }
       } catch (error) {
         console.log("GRAVE_DROP_WALK", String(error).slice(0, 140));
-        break;
       }
       await delay(400);
     }
-    console.log("GRAVE_DROPS", JSON.stringify({ before, after: inventory(b) }));
+    const after = inventory(b);
+    const gained = Object.entries(after).reduce((sum, [name, count]) =>
+      sum + Math.max(0, count - (before[name] ?? 0)), 0);
+    const remaining = Object.values(b.entities).filter(nearby).length;
+    console.log("GRAVE_DROPS", JSON.stringify({ gained, remaining }));
+    return { gained, remaining };
   }
 
   async bed() {
@@ -2009,6 +2032,27 @@ export class HomesteadBot {
     } finally {
       b.off("messagestr", listener);
     }
+  }
+
+  workStatus() {
+    if (!existsSync(stateFile)) return;
+    const { farmPass, mineTrip } = this.load();
+    return {
+      farm: farmPass && {
+        phase: farmPass.phase,
+        pendingPlots: farmPass.pending.length,
+        harvested: farmPass.harvested,
+        replanted: farmPass.replanted,
+        baked: farmPass.baked,
+      },
+      mine: mineTrip && {
+        item: mineTrip.item,
+        target: mineTrip.target,
+        best: mineTrip.best,
+        startedAt: mineTrip.startedAt,
+        lastYieldAt: mineTrip.lastYieldAt,
+      },
+    };
   }
 
   status() {

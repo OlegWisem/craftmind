@@ -467,9 +467,11 @@ export class Courtesy {
     if (this.elsewhere.has(key)) return;
     const near = this.writerNear(q.name);
     const recent = this.history.get(key)?.at(-1);
+    const remembered = !!this.memory.recall(q.name, text)?.exchanges.length;
     const remoteFollowUp =
-      !!recent && now - recent.at < 120000 && !!recent.answer ||
-      previous?.addressedTo?.toLowerCase() === botName.toLowerCase();
+      (!!recent && now - recent.at < 120000 && !!recent.answer) ||
+      previous?.addressedTo?.toLowerCase() === botName.toLowerCase() ||
+      remembered;
     if (!near) {
       // Remote players still get answers when they address the bot directly
       // or continue a conversation the bot already answered. Unrelated far
@@ -621,7 +623,7 @@ export class Courtesy {
           continue;
         }
         this.ready.push({ input, decision: { reply }, turn });
-        if (!input.player) this.queueRemoteFlush();
+        if (!input.player || this.direct(input)) this.queueRemoteFlush();
       } catch {
         console.log("CHAT_DECISION_ERROR");
       } finally {
@@ -637,21 +639,28 @@ export class Courtesy {
     }, 250);
     this.remoteTimer.unref?.();
   }
+  private direct(q: Input) {
+    return q.addressedTo?.toLowerCase() === String(this.b.username).toLowerCase();
+  }
+
   private async flushRemote() {
     if (this.ended || !this.active()) return;
     this.ready = this.ready.filter((o) => this.valid(o.input));
-    const output = this.ready.find(
-      (o) => !o.input.player && this.valid(o.input),
-    );
-    if (!output) return;
-    if (this.running || this.typing || this.current) {
+    const candidates = this.ready.filter((o) => !o.input.player || this.direct(o.input));
+    const output = candidates.find(({ input }) =>
+      !input.player || Date.now() - input.at >= 12000 || !this.writerNear(input.name));
+    if (!output) {
+      if (candidates.length) this.queueRemoteFlush();
+      return;
+    }
+    if (this.running || this.typing || !this.canReply(Date.now())) {
       this.queueRemoteFlush();
       return;
     }
     this.ready = this.ready.filter((o) => o !== output);
     this.typing = output;
     try {
-      const status = await this.send(output);
+      const status = await this.send(output, false);
       if (status === "paused" && this.valid(output.input)) {
         this.ready.unshift(output);
         this.queueRemoteFlush();
@@ -661,7 +670,7 @@ export class Courtesy {
     } finally {
       this.typing = undefined;
     }
-    if (this.ready.some((o) => !o.input.player && this.valid(o.input)))
+    if (this.ready.some((o) => (!o.input.player || this.direct(o.input)) && this.valid(o.input)))
       this.queueRemoteFlush();
   }
   private valid(q: Input) {
@@ -674,10 +683,7 @@ export class Courtesy {
       q.enabled() &&
       q.generation === this.generation &&
       Date.now() - q.at < REPLY_WINDOW_MS &&
-      (q.player
-        ? this.writerNear(q.name)
-        : q.addressedTo?.toLowerCase() ===
-            String(this.b.username).toLowerCase() || this.writerNear(q.name))
+      (this.direct(q) || this.writerNear(q.name))
     );
   }
   private watcher(near: Entity[]) {
@@ -701,8 +707,6 @@ export class Courtesy {
       this.safe(true) &&
       !!(
         (canReply && this.ready.some((o) => this.writerNear(o.input.name))) ||
-        (canReply && this.current && this.valid(this.current) &&
-          this.writerNear(this.current.name)) ||
         this.gestures.length ||
         this.watcher(this.nearby())
       )
@@ -726,10 +730,10 @@ export class Courtesy {
       break;
     }
   }
-  private async send({ input: q, decision, turn }: Output) {
+  private async send({ input: q, decision, turn }: Output, facePlayer = true) {
     const b = this.b,
       origin = b.entity.position.clone();
-    const local = !!q.player;
+    const local = facePlayer && !!q.player;
     const still = () =>
       (local
         ? this.safe()
@@ -739,12 +743,12 @@ export class Courtesy {
     const wait = typingDelayMs(decision.reply, Date.now() - q.at);
     for (let ms = 0; ms < wait; ms += 100) {
       if (!still()) return "paused";
-      if (q.player)
+      if (local && q.player)
         await b.lookAt(
           q.player.position.offset(0, eyeHeight(q.player), 0),
           true,
         );
-      await this.mirror();
+      if (local) await this.mirror();
       await delay(100);
     }
     if (!still()) return "paused";
@@ -785,7 +789,7 @@ export class Courtesy {
     );
   }
   // Only the owner of the movement loop may turn or type.
-  async greet() {
+  async greet(waitForReply = true) {
     if (this.running || this.typing || !this.safe() || this.b.controlState.sneak) return;
     this.running = true;
     try {
@@ -843,7 +847,7 @@ export class Courtesy {
           }
           continue;
         }
-        if (!focus || (!watcher && !this.current)) return;
+        if (!waitForReply || !focus || (!watcher && !this.current)) return;
         if (
           watcher &&
           this.watching &&

@@ -5,7 +5,10 @@ import { air } from "./world.ts";
 type Read = (p: Vec3) => string | undefined;
 
 export function dryFooting(p: Vec3, read: Read) {
-  const pass = (v: Vec3) => air(read(v)) || read(v) === "torch";
+  const pass = (v: Vec3) => {
+    const name = read(v);
+    return air(name) || name === "torch" || name === "wall_torch";
+  };
   return (
     pass(p) &&
     pass(p.offset(0, 1, 0)) &&

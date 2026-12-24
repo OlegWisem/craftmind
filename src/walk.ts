@@ -304,6 +304,56 @@ export function groundStep(b: Bot): NonNullable<WalkOptions["canStep"]> {
   };
 }
 
+function climbableOrFluid(b: Bot) {
+  const feet = b.entity.position.floored();
+  const names = [b.blockAt(feet)?.name, b.blockAt(feet.offset(0, 1, 0))?.name];
+  return (
+    !!(b.entity as unknown as { isInWater?: boolean }).isInWater ||
+    names.some(
+      (name) =>
+        name === "water" ||
+        name === "lava" ||
+        name === "ladder" ||
+        name === "vine",
+    )
+  );
+}
+
+// Pathfinder derives its A* start node from the position it is given. While
+// a jump or fall is in progress the floored Y is a block above the real
+// support, so the search can imagine a one-block step onto a ledge that is
+// actually a two-block climb from the ground. Replanning from that airborne
+// state repeats the same impossible jump ("walk stuck ... ahead grass_block").
+// Let physics land and shed horizontal momentum before asking for a path.
+async function settleForPath(
+  b: Bot,
+  check: () => void,
+  stop: (() => boolean) | undefined,
+  urgent: boolean,
+  timeoutMs: number,
+) {
+  const speed = () => {
+    const v = (
+      b.entity as unknown as {
+        velocity?: { x?: number; z?: number };
+      }
+    ).velocity;
+    return v ? Math.hypot(v.x ?? 0, v.z ?? 0) : 0;
+  };
+  const settled = () =>
+    climbableOrFluid(b) ||
+    (b.entity.onGround !== false && (urgent || speed() < 0.08));
+  if (settled() || timeoutMs <= 0) return;
+  b.clearControlStates();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    check();
+    if (stop?.()) throw Error("walk stopped");
+    if (settled()) return;
+    await delay(25);
+  }
+}
+
 export async function walkGoal(
   b: Bot,
   goal: pf.goals.Goal,
@@ -326,6 +376,13 @@ export async function walkGoal(
         return;
       }
       if (Date.now() > deadline) throw Error("path timeout");
+      await settleForPath(
+        b,
+        check,
+        opts.stop,
+        !!opts.urgent,
+        Math.min(1200, Math.max(0, deadline - Date.now())),
+      );
       const finder = b.pathfinder;
       let movements = finder.movements;
       if (opts.canStep) {
@@ -350,6 +407,7 @@ export async function walkGoal(
           deadline,
           Date.now() + (opts.searchMs ?? 900),
         );
+        let shifted = false;
         for (const step of finder.getPathFromTo(
           movements,
           origin,
@@ -365,9 +423,15 @@ export async function walkGoal(
           check();
           if (opts.stop?.()) throw Error("walk stopped");
           if (Date.now() >= until) throw Error("path timeout");
-          if (b.entity.position.distanceTo(origin) > 0.4)
-            throw Error("path origin changed");
+          if (b.entity.position.distanceTo(origin) > 0.4) {
+            // Water currents or a shove moved the start while A* was slicing.
+            // The computed prefix starts at a stale square; search again from
+            // where the bot actually is instead of failing the whole walk.
+            shifted = true;
+            break;
+          }
         }
+        if (shifted) continue;
         if (!result) throw Error("path unavailable");
       } else {
         result = finder.getPathTo(movements, goal, opts.searchMs ?? 900);

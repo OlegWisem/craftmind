@@ -63,7 +63,38 @@ test("tier and durability checked before leaving", () => {
   );
 });
 
-import { choosePick, expendableStack } from "../src/expedition.ts";
+import { choosePick, expendableStack, overflowDrops } from "../src/expedition.ts";
+test("full storage sheds expendable surplus instead of looping store/audit", () => {
+  const items = [
+    { name: "andesite", count: 2 },
+    { name: "rotten_flesh", count: 12 },
+    { name: "cobblestone", count: 64 },
+    { name: "cobblestone", count: 64 },
+    { name: "cobblestone", count: 64 },
+    { name: "wheat_seeds", count: 143 },
+    { name: "iron_ingot", count: 1 },
+  ];
+  // One free slot is enough to leave the life planner's low-slot store loop.
+  assert.deepEqual(
+    overflowDrops(items, 4, 5).map((i) => i.name),
+    ["andesite"],
+  );
+  // Never shed emergency food or the item the active order is collecting.
+  assert.deepEqual(
+    overflowDrops(items, 2, 5, "cobblestone").map((i) => i.name),
+    ["andesite"],
+  );
+  // Spare cobblestone beyond the reserve is the last-resort release valve.
+  assert.deepEqual(
+    overflowDrops(
+      items.filter((i) => i.name !== "andesite"),
+      3,
+      5,
+    ).map((i) => i.name),
+    ["cobblestone", "cobblestone"],
+  );
+  assert.deepEqual(overflowDrops(items, 5, 5), []);
+});
 test("keep metal tools for blocks that require them", () => {
   const iron = { name: "iron_pickaxe" },
     stone = { name: "stone_pickaxe" };

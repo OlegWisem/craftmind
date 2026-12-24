@@ -267,3 +267,7 @@ export function freshMinePath(
   }
   return path;
 }
+
+export function miningLevel(tier: "iron" | "diamond", surface: number, floor: number) {
+  return Math.max(floor + 6, Math.min(surface - 12, tier === "iron" ? 16 : floor + 6));
+}

@@ -27,6 +27,7 @@ import {
 import { setTimeout as delay } from "node:timers/promises";
 import { configureProvider, makeProvider } from "./ai-provider.ts";
 import { Advisor } from "./advisor.ts";
+import { localPlan } from "./brain.ts";
 import { HomesteadBot } from "./homestead.ts";
 import { ChatMemory } from "./chat-memory.ts";
 import { Courtesy } from "./courtesy.ts";
@@ -36,7 +37,10 @@ import { Store } from "./store.ts";
 import { inventory, Skills, stop } from "./skills.ts";
 import { walkPauses } from "./walk.ts";
 import { serveLive } from "./live-control.ts";
-import { planMission, type Mission } from "./mission.ts";
+import type { Mission, MissionChoice, WorkshopAction } from "./mission.ts";
+import { updateWork, type WorkResult } from "./work-plan.ts";
+import { miningOrder } from "./mining-order.ts";
+import { selectFood } from "./expedition.ts";
 import { failureCategory, failureDetail } from "./recovery.ts";
 import { vanilla } from "./servers/adapter.ts";
 import { amata } from "./servers/amata.ts";
@@ -114,12 +118,14 @@ export async function runProfile(profile: Profile) {
   let goalChange: string | undefined;
   let currentHome: HomesteadBot | undefined;
   let controller: AbortController | undefined;
+  let recoveryController: AbortController | undefined;
   let mission: Mission | undefined;
   let death: Death | undefined;
   const requestStop = () => {
     shutdown = true;
     paused = true;
     controller?.abort();
+    recoveryController?.abort();
     currentHome?.halt();
     if (bot) stop(bot);
   };
@@ -159,6 +165,11 @@ export async function runProfile(profile: Profile) {
     const advisor = new Advisor({
       model: profile.ai.model,
       maxCalls: maxCallsPerHour(profile),
+      initialCalls: mission.calls,
+      saveCalls: (calls) => {
+        mission!.calls = calls;
+        save();
+      },
     });
     const loadModule = async (path: string) =>
       (await import(pathToFileURL(resolve(path)).href)).default;
@@ -237,12 +248,19 @@ export async function runProfile(profile: Profile) {
       goal: mission!.goal,
       status: mission!.status,
       task: mission!.task,
+      suspendedTask: mission!.suspendedTask,
+      work: mission!.work,
+      activity: currentHome?.activity,
+      homesteadWork: currentHome?.workStatus(),
+      planning: !!controller,
       reason: mission!.reason,
       history: mission!.history.slice(-8),
       position: b.entity ? xyz(b.entity.position) : null,
       health: b.health,
       food: b.food,
+      graveRecovery: death ? { attempts: death.tries ?? 0, retryAt: death.retryAt } : undefined,
       inventory: b.entity ? inventory(b) : {},
+      stored: currentHome?.life.inventoryKnown ? currentHome.life.bank : undefined,
       error,
       ai: advisor.status(),
     });
@@ -286,12 +304,22 @@ export async function runProfile(profile: Profile) {
     if (server.authenticate)
       await server.authenticate(b, !!profile.server.register);
     const deadline = Date.now() + 90000;
+    let lastRespawn = 0;
     while (
       !shutdown &&
       (!b.entity || b.game?.gameMode !== "survival" || b.health <= 0) &&
       Date.now() < deadline
-    )
+    ) {
+      // Rejoining after a death can leave the player waiting on the server's
+      // respawn screen. Ask once a second instead of timing out as unavailable.
+      if (b.entity && b.health <= 0 && Date.now() - lastRespawn > 1000) {
+        lastRespawn = Date.now();
+        try {
+          b.respawn();
+        } catch {}
+      }
       await delay(250);
+    }
     if (
       shutdown ||
       !b.entity ||
@@ -325,6 +353,32 @@ export async function runProfile(profile: Profile) {
       profile.zone ??
       db.get<Zone>("zone", profile.server.randomTravel ? rtpZone(b) : privateZone(b));
     db.set("zone", zone);
+    if (
+      !inside(zone.travel, b.entity.position) ||
+      b.game.dimension !== zone.dimension
+    ) {
+      // Amata may return a disconnected player to world spawn. Use the saved
+      // verified home point to get back inside the authorized travel zone.
+      const homeFile = runtimePath("home.json");
+      const savedHome = existsSync(homeFile)
+        ? JSON.parse(readFileSync(homeFile, "utf8"))
+        : undefined;
+      if (
+        profile.mode === "homestead" &&
+        server.homeCommand &&
+        savedHome?.respawn
+      ) {
+        console.log(
+          "OUTSIDE_ZONE_HOME",
+          JSON.stringify({ from: xyz(b.entity.position) }),
+        );
+        b.chat(server.homeCommand);
+        try {
+          await b.waitForChunksToLoad();
+        } catch {}
+        await delay(2500);
+      }
+    }
     if (
       !inside(zone.travel, b.entity.position) ||
       b.game.dimension !== zone.dimension
@@ -389,7 +443,7 @@ export async function runProfile(profile: Profile) {
           botName: b.username,
           goal: mission!.goal,
         });
-      home.greet = () => courtesy.greet();
+      home.greet = () => courtesy.greet(false);
       walkPauses.set(b, () =>
         courtesy.needsAttention() ? home.greet : undefined,
       );
@@ -439,257 +493,287 @@ export async function runProfile(profile: Profile) {
         position: xyz(b.entity.position),
       }),
     );
-    let failures = 0;
+    const homestead = profile.mode === "homestead";
+    const workshop = homestead ? (await import("./workshop.ts")).workshop : undefined;
+    const floor = (b.game as { minY?: number }).minY ?? -64;
     let actionInFlight = "mission";
-    let lastMissionRecovery = 0;
-    let recentRecovery:
-      | {
-          failedAction: string;
-          failure: string;
-          action: string;
-          reason: string;
-          message: string;
-        }
-      | undefined;
-    const consultMissionRecovery = async (
-      failedAction: string,
-      failureError: unknown,
-      raw: string,
-    ): Promise<boolean> => {
-      if (
-        profile.mode !== "homestead" ||
-        !advisor ||
-        !connected ||
-        paused ||
-        shutdown ||
-        home.halted ||
-        !home.ready()
-      )
-        return false;
-      if (
-        /OpenCode .* unavailable|invalid model response|mission planning stopped|ABORT_ERR|aborted/i.test(
-          raw,
-        )
-      )
-        return false;
-      const now = Date.now();
-      if (now - lastMissionRecovery < 45000) return false;
-      lastMissionRecovery = now;
-      const failure = failureCategory(failedAction, failureError);
-      const detail = failureDetail(failureError);
-      const state = home.load();
-      const basePoint = pos(state.site.base);
-      let advice;
-      try {
-        advice = await advisor.recover({
-          failedAction,
-          failure,
-          detail,
-          available: [
-            "store",
-            "audit",
-            "farm",
-            "home",
-            "explore",
-            "new-mine",
-            "wait",
-            "blocked",
-          ],
-          position: {
-            distanceFromBase: Math.round(
-              b.entity.position.distanceTo(basePoint),
-            ),
-            heightFromBase: Math.round(b.entity.position.y - basePoint.y),
-            insideBuild: inside(zone.build, b.entity.position),
-          },
-          health: Math.round(b.health * 10) / 10,
-          food: b.food,
-          timeOfDay: Math.round(b.time.timeOfDay),
-          slots: b.inventory.emptySlotCount(),
-          carry: inventory(b),
-          recent: mission?.history.slice(-5) ?? [],
-          recoveryHistory: home.recoveryHistory.slice(-8),
-        });
-      } catch (recoveryError) {
-        console.log(
-          "RECOVERY_ERROR",
-          failedAction,
-          failure,
-          failureDetail(recoveryError),
-        );
-        return false;
-      }
-      if (!advice) {
-        console.log("RECOVERY_NO_ADVICE", failedAction, failure);
-        return false;
-      }
-      console.log(
-        "RECOVERY_ADVICE",
-        JSON.stringify({
-          failedAction,
-          failure,
-          action: advice.action,
-          waitSeconds: advice.waitSeconds,
-          reason: advice.reason.slice(0, 160),
-          proposal: advice.proposal.slice(0, 160),
-        }),
-      );
-      record(
-        "recovery",
-        `${failedAction} -> ${advice.action}: ${advice.reason.slice(0, 160)}`,
-      );
-      recentRecovery = {
-        failedAction,
-        failure,
-        action: advice.action,
-        reason: advice.reason.slice(0, 160),
-        message: advice.message.slice(0, 160),
+    let nextPlanAt = 0;
+    let nextMaintenanceAt = 0;
+    let nextReviewAt = Date.now() + 300000;
+    let nextRecoveryAt = 0;
+    let preparedPlan: MissionChoice | undefined;
+    let sessionFailures = 0;
+    let workFailures = 0;
+    const cooldown = new Map<string, number>();
+    let recovery: { action: string; category: string; detail: string; suggestion?: string } | undefined;
+    const keyOf = (choice: MissionChoice) => {
+      if (choice.kind === "workshop") return choice.action;
+      if (choice.kind !== "task") return choice.kind;
+      const { action, item, site } = choice.decision;
+      return action === "build" ? `build:${site}` : `${action}:${item}`;
+    };
+    const readJSON = <T>(file: string): T | undefined =>
+      existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as T : undefined;
+    const projectEvidence = () => {
+      const configured = readJSON<{
+        status?: string;
+        phase?: string;
+        procurementTargets?: Record<string, number>;
+        execution?: { next?: string };
+      }>(projectFile);
+      const journal = readJSON<{ verified?: unknown[] }>(runtimePath("house-build.json"));
+      return {
+        status: configured?.status ?? plannedHouse()?.status,
+        phase: configured?.phase,
+        placed: journal?.verified?.length ?? 0,
+        procurementTargets: configured?.procurementTargets,
+        next: configured?.execution?.next,
       };
-      home.recoveryHistory = [
-        ...home.recoveryHistory.slice(-19),
-        {
-          at: Date.now(),
-          failedAction,
-          failure,
-          action: advice.action,
-          outcome: "pending",
-        },
-      ];
-      let applied = false;
-      try {
-        if (advice.action === "wait") {
-          await delay(Math.max(5, Math.min(90, advice.waitSeconds)) * 1000);
-          applied = true;
-        } else if (advice.action === "home") {
-          await home.returnHome(state);
-          applied = true;
-        } else if (advice.action === "store" || advice.action === "audit") {
-          const { workshop } = await import("./workshop.ts");
-          await workshop(
-            home,
-            ["store", "60"],
-            (b.game as { minY?: number }).minY ?? -64,
-          );
-          applied = true;
-        } else if (advice.action === "blocked") {
-          console.log("RECOVERY_BLOCKED", failedAction, failure);
-        } else {
-          // Keep the recommendation for the next mission planning call instead
-          // of immediately retrying the failed action unchanged.
-          applied = true;
+    };
+    const planContext = () => ({
+      goal: mission!.goal,
+      priorities: profile.priorities,
+      inventory: inventory(b),
+      stored: home.life.inventoryKnown ? home.life.bank : undefined,
+      health: b.health,
+      food: b.food,
+      time: b.time.timeOfDay,
+      position: xyz(b.entity.position),
+      history: mission!.history,
+      suspendedTask: mission!.suspendedTask,
+      homestead,
+      home: homestead && existsSync(runtimePath("home.json")) ? home.load() : null,
+      project: projectEvidence(),
+      recovery,
+      coolingDown: [...cooldown].filter(([, until]) => until > Date.now()).map(([key]) => key),
+    });
+    const startPlanning = () => {
+      if (controller || preparedPlan || Date.now() < nextPlanAt) return;
+      const snapshot = planContext();
+      const direct = localPlan(snapshot.goal);
+      if (direct) {
+        const receipt = mission!.history.find(({ action, result }) =>
+          action === direct.action && result.startsWith("Verified completion:"));
+        if (receipt) {
+          preparedPlan = { kind: "complete", reason: receipt.result };
+          return;
         }
-      } catch (applyError) {
-        console.log(
-          "RECOVERY_ERROR",
-          failedAction,
-          failure,
-          failureDetail(applyError),
-        );
+        const choice = { kind: "task", decision: direct, reason: direct.reason } as const;
+        if ((cooldown.get(keyOf(choice)) ?? 0) <= Date.now()) {
+          preparedPlan = choice;
+          return;
+        }
       }
-      const last = home.recoveryHistory[home.recoveryHistory.length - 1];
-      if (last) last.outcome = applied ? "applied" : "not-applied";
-      return applied;
+      const planning = new AbortController();
+      controller = planning;
+      void advisor.mission(snapshot, homestead, planning.signal).then((choice) => {
+        if (planning.signal.aborted || !active() || mission!.goal !== snapshot.goal) return;
+        preparedPlan = choice ?? (
+          homestead && snapshot.goal === profile.goal && existsSync(projectFile) &&
+          (cooldown.get("auto") ?? 0) <= Date.now()
+            ? { kind: "workshop", action: "auto", reason: "Continue the configured house and its supplies" }
+            : undefined
+        );
+        if (!choice) {
+          error = "Mission planner unavailable; local survival remains active";
+          nextPlanAt = Date.now() + 15000;
+        }
+      }).finally(() => {
+        if (controller === planning) controller = undefined;
+      });
+    };
+    const requestRecovery = (action: string, failure: unknown) => {
+      recovery = { action, category: failureCategory(action, failure), detail: failureDetail(failure) };
+      if (!homestead || recoveryController || Date.now() < nextRecoveryAt ||
+          !existsSync(runtimePath("home.json"))) return;
+      const request = recovery;
+      const snapshot = planContext();
+      const abort = new AbortController();
+      recoveryController = abort;
+      nextRecoveryAt = Date.now() + 45000;
+      void advisor.recover({
+        failedAction: request.action,
+        failure: request.category,
+        detail: request.detail,
+        available: ["store", "audit", "farm", "explore", "new-mine", "blocked"],
+        stock: snapshot.inventory,
+        stored: snapshot.stored,
+        recent: snapshot.history.slice(-5),
+      }, abort.signal).then((advice) => {
+        if (advice && !abort.signal.aborted && request === recovery) {
+          request.suggestion = advice.action;
+          record("recovery", `${request.category}: ${advice.action}`);
+        }
+      }).finally(() => {
+        if (recoveryController === abort) recoveryController = undefined;
+      });
+    };
+    const idle = async () => {
+      const watch = guard(b, active, () => home.emergencyRetreat(),
+        (point) => inside(zone.travel, point));
+      try {
+        watch.tick();
+        if (!watch.ok()) {
+          await watch.resolve();
+        } else if (active()) {
+          if (b.food < 16) await skills.eat();
+          await home.greet?.();
+        }
+      } catch (failure) {
+        if (active()) console.log("IDLE_SAFETY", failureCategory("idle", failure));
+      } finally {
+        watch.close();
+      }
+      await delay(250);
+    };
+    const maintain = async () => {
+      if (!workshop || skills.threat() || Date.now() < nextMaintenanceAt) return;
+      nextMaintenanceAt = Date.now() + 5000;
+      actionInFlight = "maintenance";
+      await workshop(home, ["maintain", "5"], floor);
+    };
+    const usefulStock = (includeBank: boolean) => {
+      const counts = inventory(b);
+      if (includeBank) {
+        for (const [name, quantity] of Object.entries(home.life.bank)) {
+          counts[name] = (counts[name] ?? 0) + quantity;
+        }
+      }
+      return counts;
+    };
+    const runWork = async (action: WorkshopAction): Promise<WorkResult> => {
+      const before = projectEvidence();
+      const hadAudit = home.life.inventoryKnown;
+      const carried = usefulStock(false);
+      const stock = usefulStock(hadAudit);
+      let reported: WorkResult | undefined;
+      await workshop!(home, [action, "60"], floor, { report: (result) => {
+        if (!reported || result.status === "complete" || result.status === "blocked" ||
+            (result.status === "progress" && reported.status !== "blocked"))
+          reported = result;
+      } });
+      if (reported?.status === "complete" || reported?.status === "blocked") return reported;
+      const after = projectEvidence();
+      const isHouse = action === "house" || action === "house-build" || action === "rebuild";
+      if (isHouse && /^(done|complete|completed)$/.test(after.status ?? ""))
+        return { status: "complete", detail: "Building executor verified the project" };
+      if (["house-report", "survey", "light-home", "pickup"].includes(action))
+        return { status: "complete", detail: `Finished ${action}` };
+      if (after.placed > before.placed || (after.phase && after.phase !== before.phase))
+        return { status: "progress", detail: `House ${after.phase ?? ""}, ${after.placed} verified blocks` };
+      const comparableBank = hadAudit && home.life.inventoryKnown;
+      const current = usefulStock(comparableBank);
+      const baseline = comparableBank ? stock : carried;
+      const gains = Object.entries(current).filter(([item, n]) => n > (baseline[item] ?? 0) &&
+        (action !== "mine" && action !== "deep" || item === (action === "mine" ? "raw_iron" : "diamond")));
+      if (gains.length) {
+        const detail = gains.slice(0, 5).map(([item, n]) => `+${n - (baseline[item] ?? 0)} ${item}`).join(", ");
+        return { status: ["timber", "forge"].includes(action) ? "complete" : "progress", detail };
+      }
+      return reported ?? { status: "running", detail: `No verified gain during ${home.activity || action}` };
     };
     while (!shutdown) {
       // A server-side death can interrupt a pending task; never treat its lost
       // inventory as a completion. Recover only the latest death location.
-      if (!paused && (death || b.health <= 0)) {
+      if (!paused && (b.health <= 0 || death && Date.now() >= (death.retryAt ?? 0))) {
         busy = true;
-        // The record that this attempt covers. A death during the attempt
-        // replaces `death` and must survive it.
         const attempted = death;
         let outcome: RecoveryOutcome = "skipped";
-        let retryDeath = false;
+        const allowed = (p: Vec3) =>
+          inside(zone.travel, p) && !permissions.protected.some((box) => inside(box, p));
+        const safe = () => active() && death === attempted &&
+          allowed(b.entity.position) && b.health >= 8 && !skills.threat();
         try {
           if (b.health <= 0) {
             b.respawn();
-            for (
-              let i = 0;
-              i < 80 && b.health <= 0 && !shutdown && !paused;
-              i++
-            )
+            for (let i = 0; i < 80 && b.health <= 0 && !shutdown && !paused; i++)
               await delay(250);
           }
           if (!active()) throw Error("Respawn unavailable");
           home.halted = false;
           skills = makeSkills();
-          if (
-            death &&
-            Date.now() - death.at < DEATH_WINDOW_MS &&
-            inside(zone.travel, pos(death.position))
-          ) {
-            const where = pos(death.position);
-            const safe = () => active() && b.health >= 10 && !skills.threat();
-            if (safe()) {
-              let teleported = false;
-              if (
-                server.graveTeleport &&
-                b.entity.position.distanceTo(pos(death.position)) > 4
-              ) {
+          if (attempted && Date.now() >= (attempted.retryAt ?? 0) &&
+              Date.now() - attempted.at < DEATH_WINDOW_MS && allowed(pos(attempted.position))) {
+            const where = pos(attempted.position);
+            if (!safe()) {
+              outcome = "unsafe";
+            } else {
+              actionInFlight = "grave";
+              record("recovery", "Recovering items from the latest death");
+              if (server.graveTeleport && b.entity.position.distanceTo(where) > 8) {
                 try {
-                  await server.graveTeleport(b, death.position);
-                  teleported = true;
-                  await b.waitForChunksToLoad();
-                  await delay(1200);
-                } catch (teleportError) {
-                  record("recovery", String(teleportError));
+                  await server.graveTeleport(b, attempted.position, safe);
+                } catch (failure) {
+                  record("recovery", failureDetail(failure));
                 }
               }
-              if (!teleported)
-                await skills.go(new pf.goals.GoalNear(...death.position, 5));
-              const findGrave = () =>
-                server.id === "amata"
-                  ? recentGrave(
-                      home.ownGraves(48),
-                      where,
-                      (p) =>
-                        !inside(zone.travel, p) ||
-                        !permitted(permissions, p, "home"),
-                    )
-                  : undefined;
-              let grave = findGrave();
-              if (server.id === "amata" && !grave)
-                for (let i = 0; i < 8 && !grave; i++) {
-                  await delay(500);
+              if (!safe()) throw Error("Grave approach unsafe");
+              const findGrave = () => recentGrave(home.ownGraves(48), where, (p) => !allowed(p));
+              let grave = server.id === "amata" ? findGrave() : undefined;
+              if (!grave) await home.approachRecovery(where, 5, safe);
+              if (server.id === "amata") {
+                for (let i = 0; i < 8 && !grave && safe(); i++) {
                   grave = findGrave();
+                  if (!grave) await delay(500);
                 }
-              if (grave?.chest) {
-                const result = await home.recoverGrave(
-                  grave.chest,
-                  grave.sign,
-                  safe,
-                );
-                outcome = result.remaining > 0 ? "failed" : "recovered";
-              } else {
-                const before = JSON.stringify(inventory(b));
-                await home.collectDropsNear(where, 8, safe);
-                if (JSON.stringify(inventory(b)) === before)
-                  throw Error("grave location not confirmed");
-                outcome = "recovered";
               }
-            } else outcome = "unsafe";
+              if (grave?.chest) {
+                const result = await home.recoverGrave(grave.chest, grave.sign, safe);
+                outcome = result.remaining > 0 ? "failed" : "recovered";
+                record("recovery", `Grave stacks taken ${result.taken}, remaining ${result.remaining}`);
+              } else {
+                const result = await home.collectDropsNear(where, 8, safe, allowed);
+                if (!result.gained && !result.remaining)
+                  throw Error("No grave or item pickup confirmed");
+                outcome = result.remaining > 0 ? "failed" : "recovered";
+                record("recovery", result.remaining > 0
+                  ? `Dropped items taken ${result.gained}, remaining stacks ${result.remaining}`
+                  : "Recovered dropped items");
+              }
+              home.life.inventoryKnown = false;
+              home.life.resetSearch();
+              if (outcome === "failed" && workshop && safe() &&
+                  b.inventory.emptySlotCount() === 0 && existsSync(runtimePath("home.json"))) {
+                const state = home.load();
+                if (b.entity.position.distanceTo(pos(state.site.marker)) > 12)
+                  await home.returnHome(state, "store grave cargo");
+                await workshop(home, ["store", "20"], floor);
+              }
+            }
           }
-        } catch (e) {
-          record("recovery", String(e));
-          outcome = "failed";
-          if (b.health <= 0) paused = true;
+        } catch (failure) {
+          outcome = active() && !safe() ? "unsafe" : "failed";
+          record("recovery", failureDetail(failure));
+          if (active() && b.health <= 5 && skills.threat() && existsSync(runtimePath("home.json"))) {
+            try {
+              await home.returnHome(home.load(), "critical health at grave");
+            } catch (retreatError) {
+              record("recovery", failureDetail(retreatError));
+            }
+          }
         } finally {
-          const settled = settleDeath(attempted, death, outcome, Date.now());
-          death = settled.keep;
-          retryDeath = settled.retry;
-          db.set("death", death ?? null);
-          busy = false;
-          if (mission.task) {
-            record("replan", "Interrupted by death");
-            mission.task = undefined;
-            save();
+          // A manual halt leaves the retry budget intact.
+          if (!paused && !shutdown && attempted && Date.now() >= (attempted.retryAt ?? 0)) {
+            const settled = settleDeath(attempted, death, outcome, Date.now());
+            death = settled.keep;
+            db.set("death", death ?? null);
+            if (death && death.at === attempted?.at && death.retryAt)
+              record("recovery", `Grave retry in ${Math.ceil((death.retryAt - Date.now()) / 1000)}s`);
+            else if (!death && (outcome === "failed" || outcome === "unsafe"))
+              record("recovery", "Grave recovery retry budget exhausted");
           }
+          busy = false;
         }
-        // Give a dangerous spot time to clear before the next attempt.
-        if (retryDeath && !shutdown) await delay(5000);
       }
       if (goalChange) {
-        failures = 0;
+        controller?.abort();
+        recoveryController?.abort();
+        preparedPlan = undefined;
+        recovery = undefined;
+        nextPlanAt = 0;
+        nextReviewAt = Date.now() + 300000;
+        workFailures = sessionFailures = 0;
+        cooldown.clear();
         home.halted = false;
         mission = {
           goal: goalChange,
@@ -701,14 +785,62 @@ export async function runProfile(profile: Profile) {
         goalChange = undefined;
         save();
       }
-      if (paused || !connected || mission.status !== "running") {
+      if (!active()) {
+        preparedPlan = undefined;
         await delay(250);
+        continue;
+      }
+      if (mission.status !== "running") {
+        await idle();
         continue;
       }
       busy = true;
       actionInFlight = "mission";
       try {
-        if (b.health < 6) throw Error("Health too low to continue safely");
+        if (b.health < 6) {
+          actionInFlight = "heal";
+          let healed = false;
+          if (
+            profile.mode === "homestead" &&
+            existsSync(runtimePath("home.json"))
+          ) {
+            const state = home.load();
+            const healer = home.skills(state);
+            const basePoint = pos(state.site.base);
+            try {
+              if (b.entity.position.distanceTo(basePoint) > 16 &&
+                  (healer.threat() || !selectFood(b) && b.food < 18))
+                await home.returnHome(state, "emergency healing or food resupply");
+            } catch (homeError) {
+              console.log("LOW_HEALTH_HOME_SKIP", failureCategory("heal", homeError));
+            }
+            if (workshop && state.respawn && state.claimed && state.job.status === "done" &&
+                !selectFood(b) && b.food < 18 && !healer.threat() && Date.now() >= nextMaintenanceAt) {
+              nextMaintenanceAt = Date.now() + 15000;
+              await workshop(home, ["maintain", "5"], floor);
+            }
+            const until = Date.now() + 60000;
+            while (active() && Date.now() < until && b.health < 8) {
+              if (healer.threat()) break;
+              if (b.food < 20) {
+                const ate = await healer.eat().catch(() => false);
+                if (!ate && b.food < 18) break;
+              }
+              await delay(1000);
+              if (b.health >= 8) {
+                healed = true;
+                break;
+              }
+            }
+            if (healed)
+              record(
+                "heal",
+                `Recovered to ${Math.round(b.health * 10) / 10} health, ${b.food} food`,
+              );
+          }
+          if (!healed && b.health < 6)
+            throw Error("Health too low to continue safely");
+        }
         if (profile.mode === "homestead") {
           actionInFlight = "home";
           // A new home is surveyed once; an established one is never moved.
@@ -726,75 +858,136 @@ export async function runProfile(profile: Profile) {
             continue;
           }
         }
-        if (!mission.task) {
-          mission.calls = mission.calls.filter((t) => Date.now() - t < 3600000);
-          if (mission.calls.length >= maxCallsPerHour(profile)) {
-            await delay(1000);
-            continue;
-          }
-          mission.calls.push(Date.now());
-          save();
-          controller = new AbortController();
-          const choice = await planMission(
-            {
-              goal: mission.goal,
-              priorities: profile.priorities,
-              inventory: inventory(b),
-              health: b.health,
-              food: b.food,
-              time: b.time.timeOfDay,
-              position: xyz(b.entity.position),
-              history: mission.history,
-              homestead: profile.mode === "homestead",
-              home: existsSync(runtimePath("home.json")) ? home.load() : null,
-              project: existsSync(projectFile)
-                ? JSON.parse(readFileSync(projectFile, "utf8"))
-                : (plannedHouse() ?? null),
-              recovery: recentRecovery,
-            },
-            profile.ai.model,
-            profile.mode === "homestead",
-            AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]),
-          );
-          recentRecovery = undefined;
-          controller = undefined;
-          if (!active()) continue;
-          if (choice.kind === "complete" || choice.kind === "blocked") {
-            if (choice.kind === "complete") error = "";
-            mission.status = choice.kind;
-            mission.reason = choice.reason;
+        const workWaiting = (mission.work?.retryAt ?? 0) > Date.now();
+        const reviewing = homestead && mission.work &&
+          (mission.work.action === "auto" || workWaiting) && Date.now() >= nextReviewAt;
+        if (!mission.task && (!mission.work || reviewing)) startPlanning();
+        const atCheckpoint = !reviewing || workWaiting || (() => {
+          const state = home.load();
+          return !state.farmPass && !state.mineTrip &&
+            b.entity.position.distanceTo(pos(state.site.base)) <= 18;
+        })();
+        if (preparedPlan && !mission.task && atCheckpoint) {
+          const choice = preparedPlan;
+          preparedPlan = undefined;
+          nextReviewAt = Date.now() + 300000;
+          const missingProject = choice.kind === "workshop" &&
+            ["house-build", "house-report"].includes(choice.action) && !existsSync(projectFile);
+          if (missingProject || (cooldown.get(keyOf(choice)) ?? 0) > Date.now()) {
+            record("defer", missingProject ? "Requested house project is missing" : "Recently blocked action is cooling down");
+            nextPlanAt = Date.now() + 10000;
+          } else if (choice.kind === "blocked") {
+            if (!mission.work) {
+              mission.reason = choice.reason;
+              nextPlanAt = Date.now() + 60000;
+              record("defer", choice.reason);
+            }
+          } else if (choice.kind === "complete") {
+            const receipt = mission.history.some(({ result }) => result.startsWith("Verified completion:"));
+            const confirmed = choice.inventory
+              ? (inventory(b)[choice.inventory.item] ?? 0) >= choice.inventory.count
+              : receipt;
+            if (confirmed) {
+              mission.status = "complete";
+              mission.reason = choice.reason;
+              mission.work = mission.suspendedTask = undefined;
+              error = "";
+              save();
+              continue;
+            }
+            record("defer", "Completion claim needs a verified milestone or inventory evidence");
+            nextPlanAt = Date.now() + 10000;
+          } else if (choice.kind === "workshop") {
+            if (mission.work?.action !== choice.action) {
+              const now = Date.now();
+              mission.work = { action: choice.action, reason: choice.reason,
+                startedAt: now, lastProgressAt: now, stalledSlices: 0 };
+              workFailures = 0;
+              record("plan", choice.reason);
+            }
+          } else if (choice.kind === "task") {
+            mission.work = undefined;
+            const suspended = mission.suspendedTask;
+            if (suspended?.plan && suspended.plan.action === choice.decision.action &&
+                suspended.plan.item === choice.decision.item &&
+                suspended.plan.count === choice.decision.count &&
+                suspended.plan.site === choice.decision.site) {
+              mission.task = { ...suspended, status: "running", failures: 0, unchanged: 0, error: undefined };
+              mission.suspendedTask = undefined;
+            } else {
+              mission.task = { id: Date.now(), goal: choice.reason, plan: choice.decision,
+                status: "running", failures: 0 };
+            }
+            workFailures = 0;
             save();
+          }
+        }
+        if (mission.work) {
+          const work = mission.work;
+          if ((work.retryAt ?? 0) > Date.now()) {
+            if (work.action !== "farm") await maintain();
+            await idle();
             continue;
           }
-          if (choice.kind === "workshop") {
-            actionInFlight = choice.action;
-            const { workshop } = await import("./workshop.ts");
-            await workshop(
-              home,
-              [choice.action, "60"],
-              (b.game as { minY?: number }).minY ?? -64,
-            );
-            record(
-              choice.action,
-              `Slice finished; inventory ${JSON.stringify(inventory(b))}`,
-            );
-            failures = 0;
-            continue;
+          actionInFlight = work.action;
+          const result = await runWork(work.action);
+          if (!active()) continue;
+          const settled = updateWork(work, result);
+          const detail = `${result.status}: ${result.detail}`;
+          if (mission.history.at(-1)?.result !== detail) record(work.action, detail);
+          else save();
+          if (result.status === "complete" && !["house-report", "survey", "light-home", "pickup"].includes(work.action))
+            record(work.action, `Verified completion: ${result.detail}`);
+          if (result.status === "progress" || result.status === "complete") {
+            error = "";
+            workFailures = 0;
           }
-          mission.task = {
-            id: Date.now(),
-            goal: choice.reason,
-            plan: choice.decision,
-            status: "running",
-            failures: 0,
-          };
-          save();
+          if (settled) {
+            if (result.status !== "complete") {
+              cooldown.set(work.action, Date.now() + 120000);
+              requestRecovery(work.action, result.detail);
+            }
+            mission.work = undefined;
+            save();
+          }
+          await delay(250);
+          continue;
         }
         const task = mission.task;
-        if (!task) continue;
+        if (!task) {
+          await maintain();
+          await idle();
+          continue;
+        }
         actionInFlight = task.plan?.action ?? "task";
-        const executor =
-          profile.mode === "homestead" ? home.skills(home.load()) : skills;
+        if (workshop && miningOrder([task])) {
+          const previous = task.progress;
+          await workshop(home, ["auto", "60"], floor, { job: task, save });
+          if (!active()) continue;
+          if (task.status === "done") {
+            record(actionInFlight, `Verified completion: ${task.progress}`);
+            mission.task = undefined;
+          } else if (task.status === "blocked") {
+            cooldown.set(keyOf({ kind: "task", decision: task.plan!, reason: task.goal }), Date.now() + 120000);
+            record(actionInFlight, task.error ?? "Mining blocked");
+            requestRecovery(actionInFlight, task.error ?? "Mining blocked");
+            mission.suspendedTask = task;
+            mission.task = undefined;
+          } else if (previous !== task.progress) {
+            record(actionInFlight, task.progress ?? "Mining in progress");
+            error = "";
+          }
+          save();
+          continue;
+        }
+        if (workshop && !selectFood(b) && (b.food < 12 || b.health < 14 && b.food < 18) &&
+            Date.now() >= nextMaintenanceAt) {
+          actionInFlight = "maintenance";
+          nextMaintenanceAt = Date.now() + 5000;
+          await workshop(home, ["maintain", "12"], floor);
+          continue;
+        }
+        const executor = homestead ? home.skills(home.load()) : skills;
         const watch = guard(
           b,
           active,
@@ -808,6 +1001,7 @@ export async function runProfile(profile: Profile) {
         executor.guard = () => prev() && watch.ok();
         try {
           if (b.food < 16) await executor.eat();
+          if (watch.ok()) await home.greet?.();
           const before = JSON.stringify([
             inventory(b),
             task.progress,
@@ -834,11 +1028,19 @@ export async function runProfile(profile: Profile) {
             mission.task = undefined;
           } else if (task.unchanged >= 8) {
             record(task.plan!.action, "No observable progress, re-plan");
+            cooldown.set(keyOf({ kind: "task", decision: task.plan!, reason: task.goal }), Date.now() + 120000);
+            requestRecovery(actionInFlight, "No observable progress");
+            task.error = "No observable progress";
+            task.status = "blocked";
+            mission.suspendedTask = task;
             mission.task = undefined;
           }
           save();
-          failures = 0;
+          sessionFailures = 0;
           error = "";
+        } catch (failure) {
+          if (!watch.ok() && active()) await watch.resolve();
+          throw failure;
         } finally {
           executor.guard = prev;
           watch.close();
@@ -851,31 +1053,39 @@ export async function runProfile(profile: Profile) {
         error = /Unexpected token|not valid JSON|invalid model response/i.test(raw)
           ? "invalid model response"
           : raw.replace(/[<>｜]/g, "").slice(0, 200);
-        console.log("MISSION_RETRY", error);
-        record("failure", error);
-        if (await consultMissionRecovery(actionInFlight, e, raw)) {
-          failures = 0;
-          if (mission.task) mission.task.failures = 0;
-          save();
-          await delay(250);
-          continue;
+        if (mission.history.at(-1)?.result !== error) {
+          console.log("MISSION_RETRY", error);
+          record("failure", error);
         }
-        if (mission.task && ++mission.task.failures >= 3) {
+        requestRecovery(actionInFlight, e);
+        if (mission.task && actionInFlight === mission.task.plan?.action && ++mission.task.failures >= 3) {
+          const task = mission.task;
+          cooldown.set(keyOf({ kind: "task", decision: task.plan!, reason: task.goal }), Date.now() + 120000);
+          task.status = "blocked";
+          task.error = error;
+          mission.suspendedTask = task;
           mission.task = undefined;
           save();
-        }
-        if (++failures >= 6) {
+        } else if (mission.work && actionInFlight === mission.work.action && ++workFailures >= 2) {
+          cooldown.set(mission.work.action, Date.now() + 120000);
+          mission.work = undefined;
+          workFailures = 0;
+          save();
+        } else if (!mission.task && !mission.work && actionInFlight === "home" && ++sessionFailures >= 6) {
           mission.status = "blocked";
           mission.reason = error;
           save();
         }
-        await delay(Math.min(30000, 1000 * 2 ** failures));
+        await idle();
       } finally {
         busy = false;
       }
       await delay(250);
     }
   } finally {
+    shutdown = true;
+    controller?.abort();
+    recoveryController?.abort();
     control?.close();
     if (bot) {
       stop(bot);

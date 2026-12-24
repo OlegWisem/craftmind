@@ -135,6 +135,31 @@ export function expendableStack<T extends Stack>(
   return stone.sort((a, b) => a.count - b.count).find((i) => i.count <= spare);
 }
 
+// Pick stacks to shed when full chests cannot accept anything and the
+// inventory is too full for the life planner to allow work. Waste blocks go
+// first (emergency food stays), then surplus cobblestone. Each whole stack
+// tossed frees one slot; callers stop once enough room is available.
+export function overflowDrops<T extends Stack>(
+  items: T[],
+  freeSlots: number,
+  targetFree = 5,
+  reserved?: string,
+  stoneTarget = 0,
+  limit = 4,
+) {
+  const candidates = items.filter((i) => i.name !== "rotten_flesh");
+  const drops: T[] = [];
+  let free = Math.max(0, freeSlots);
+  while (drops.length < limit && free < targetFree) {
+    const item = expendableStack(candidates, reserved, stoneTarget);
+    if (!item) break;
+    drops.push(item);
+    candidates.splice(candidates.indexOf(item), 1);
+    free++;
+  }
+  return drops;
+}
+
 // Compute room for a partial deposit before opening another chest. Named or
 // tagged stacks are only counted against empty slots to avoid unsafe merges.
 type StorageItem = { type: number; metadata: number; count: number; stackSize: number; nbt?: unknown };

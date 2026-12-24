@@ -1156,6 +1156,7 @@ export async function tendWheat(
   edible: number,
   clearPlant: (p: Vec3) => Promise<void>,
   log: (kind: string, message: string) => void,
+  bake = true,
 ) {
   const b = s.b;
   s.check();
@@ -1210,7 +1211,7 @@ export async function tendWheat(
     if (s.count("wheat_seeds")) await sow(ripe);
     return true;
   }
-  if (s.count("wheat") >= 3 && edible < 16) {
+  if (bake && s.count("wheat") >= 3 && edible < 16) {
     const before = s.count("bread");
     await s.craft("bread");
     if (s.count("bread") > before) log("bread", "crafted");

@@ -748,6 +748,23 @@ try {
       watch.close();
       await cmd("kill @e[type=creeper]");
     }
+  } else if (process.argv.includes("--timber")) {
+    await cmd([
+      "difficulty peaceful",
+      "time set noon",
+      "clear LabAtlas",
+      "fill 8 -61 -5 16 -61 5 grass_block",
+      "fill 9 -60 0 9 -56 0 jungle_log",
+      "setblock 9 -56 1 jungle_leaves[distance=1,persistent=false]",
+      "tp LabAtlas 14.5 -60 0.5",
+    ].join("\n"));
+    let returned = 0;
+    home.returnHome = async () => { returned++; throw Error("Timber must stay out in the forest"); };
+    await workshop(home, ["timber", "30"]);
+    const stock = b.inventory.items();
+    assert.ok(stock.some((i) => i.name === "jungle_log" && i.count >= 3));
+    assert.equal(returned, 0);
+    console.log("TIMBER_OK", stock.map((i) => [i.name, i.count]));
   } else if (process.argv.includes("--route")) {
     // At Y32 a long path to the dry hub starts outside the work strip.
     // The order must finish at the wall on the way, without digging stone.
@@ -767,6 +784,9 @@ try {
         "fill -18 29 1 4 36 16 stone",
         "fill 0 32 5 0 33 13 air",
         "fill -15 32 5 0 33 5 air",
+        "setblock 1 33 11 coal_ore",
+        "setblock -1 33 9 gold_ore",
+        "setblock 1 33 8 copper_ore",
         "setblock -5 33 4 iron_ore",
         "setblock -6 34 5 deepslate_iron_ore",
         "clear LabAtlas",
@@ -792,7 +812,10 @@ try {
       2,
     );
     assert.ok(minX > -10, "passed the vein before mining: " + minX);
-    assert.equal(home.life.cuts, 2);
+    assert.ok(b.inventory.items().some((i) => i.name === "coal"));
+    assert.ok(b.inventory.items().some((i) => i.name === "raw_gold"));
+    assert.equal(b.blockAt(new Vec3(1, 33, 8))?.name, "copper_ore");
+    assert.equal(home.life.cuts, 4);
     console.log("ROUTE_OK", minX, home.life.cuts);
   } else if (process.argv.includes("--order")) {
     const { localPlan } = await import("../src/brain.ts");

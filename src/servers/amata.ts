@@ -107,31 +107,30 @@ export async function waitForGraveTeleport(
   target: [number, number, number],
   start?: { x: number; y: number; z: number },
   timeoutMs = 10000,
+  active = () => true,
 ) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && active()) {
     await delay(100);
     if (!bot.entity || !bot.game) continue;
     const p = bot.entity.position;
     const moved = start
       ? Math.hypot(p.x - start.x, p.y - start.y, p.z - start.z)
       : 0;
-    if (
-      moved > 2 ||
-      Math.hypot(p.x - target[0], p.y - target[1], p.z - target[2]) <= 8
-    )
+    if ((!start || moved > 2) &&
+        Math.hypot(p.x - target[0], p.y - target[1], p.z - target[2]) <= 8)
       return p.clone();
   }
   throw Error("Amata grave travel was not confirmed");
 }
-async function graveTeleport(bot: Bot, target: [number, number, number]) {
-  if (!bot.entity || !bot.game || bot.health <= 0)
+async function graveTeleport(bot: Bot, target: [number, number, number], active = () => true) {
+  if (!bot.entity || !bot.game || bot.health <= 0 || !active())
     throw Error("Player is unavailable for grave travel");
   if (bot.currentWindow) bot.closeWindow(bot.currentWindow);
   const dialog = amataDialog(bot);
   dialog.current = undefined;
   bot.chat("/claim");
-  for (let i = 0; i < 40 && !dialog.current && !bot.currentWindow; i++)
+  for (let i = 0; i < 40 && active() && !dialog.current && !bot.currentWindow; i++)
     await delay(100);
   if (!dialog.current) {
     if (bot.currentWindow) bot.closeWindow(bot.currentWindow);
@@ -140,10 +139,13 @@ async function graveTeleport(bot: Bot, target: [number, number, number]) {
   const index = dialog.find(
     /к (своим вещам|своей могиле)|туда, где погиб/i,
   );
-  if (index < 0) throw Error("Amata grave travel unavailable");
+  if (index < 0 || !active()) {
+    if (bot.currentWindow) bot.closeWindow(bot.currentWindow);
+    throw Error("Amata grave travel unavailable");
+  }
   const start = bot.entity.position.clone();
   dialog.click(index);
-  const landed = await waitForGraveTeleport(bot, target, start);
+  const landed = await waitForGraveTeleport(bot, target, start, 10000, active);
   console.log(
     "GRAVE_TELEPORT_CONFIRMED",
     [Math.floor(landed.x), Math.floor(landed.y), Math.floor(landed.z)].join(

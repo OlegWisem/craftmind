@@ -7,10 +7,18 @@ import {
   mineFloorReader,
   mineFaceHazard,
   minePlan,
+  miningLevel,
   mineRoute,
   torchNeeded,
   torchPlacements,
 } from "../src/mining.ts";
+
+test("an iron route targets iron depth and respects shallow worlds", () => {
+  assert.equal(miningLevel("iron", 72, -64), 16);
+  assert.equal(miningLevel("iron", 21, -64), 9);
+  assert.equal(miningLevel("diamond", 72, -64), -58);
+  assert.ok(miningLevel("iron", 24, 0) > 0);
+});
 
 import { clearArea } from "../src/land.ts";
 import { dryFooting } from "../src/cave-survey.ts";

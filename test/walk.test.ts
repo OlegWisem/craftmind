@@ -321,6 +321,88 @@ test("descending waits for landing and does not turn in mid-air", async () => {
   assert.deepEqual(looks, []);
 });
 
+test("replanning waits to land so a mid-air start cannot invent a climb", async () => {
+  const self = {
+    position: new Vec3(0.5, 13.16610926093821, 0.5),
+    yaw: 0,
+    onGround: false,
+    velocity: new Vec3(0, -0.2, 0),
+  };
+  const starts: number[] = [];
+  let cleared = 0;
+  const b = {
+    entity: self,
+    setControlState() {
+      throw Error("unexpected movement");
+    },
+    clearControlStates() {
+      cleared++;
+    },
+    blockAt: () => ({ name: "air", boundingBox: "empty" }),
+    pathfinder: {
+      movements: {},
+      *getPathFromTo(_m: unknown, start: Vec3) {
+        starts.push(start.y);
+        yield { result: { status: "success", path: [] } };
+      },
+    },
+  } as unknown as Bot;
+  const landing = setInterval(() => {
+    if (self.onGround) return;
+    self.position.y = Math.max(12, self.position.y - 0.0835);
+    if (self.position.y <= 12.001) {
+      self.position.y = 12;
+      self.onGround = true;
+      self.velocity.y = 0;
+    }
+  }, 5);
+  try {
+    await walkGoal(b, new pf.goals.GoalBlock(0, 12, 0), () => {}, {
+      timeoutMs: 2000,
+    });
+  } finally {
+    clearInterval(landing);
+  }
+  assert.deepEqual(starts, [12]);
+  assert.ok(cleared >= 1);
+});
+
+test("a start moved during a sliced search is re-planned, not failed", async () => {
+  const self = {
+    position: new Vec3(0.5, 12, 0.5),
+    onGround: true,
+    velocity: new Vec3(0, 0, 0),
+  };
+  const starts: string[] = [];
+  let calls = 0;
+  let arrived = false;
+  const b = {
+    entity: self,
+    clearControlStates() {},
+    blockAt: () => ({ name: "air", boundingBox: "empty" }),
+    pathfinder: {
+      movements: {},
+      *getPathFromTo(_m: unknown, start: Vec3) {
+        starts.push(start.toString());
+        if (++calls === 1) {
+          // Water or a shove moves the bot after the first search slice.
+          self.position = new Vec3(1.5, 12, 0.5);
+          yield { result: { status: "partial", path: [] } };
+          return;
+        }
+        arrived = true;
+        yield { result: { status: "success", path: [] } };
+      },
+    },
+  } as unknown as Bot;
+  const goal = {
+    isEnd: (p: Vec3) => arrived && p.x === 1 && p.y === 12 && p.z === 0,
+  } as unknown as pf.goals.Goal;
+  await walkGoal(b, goal, () => {}, { timeoutMs: 2000 });
+  assert.equal(calls, 2);
+  assert.deepEqual(starts, ["(0.5, 12, 0.5)", "(1.5, 12, 0.5)"]);
+});
+
 test("open passage nodes sit on the ground instead of on a vertical plate", () => {
   const { b } = fixture("success");
   let open = true;

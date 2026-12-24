@@ -113,7 +113,18 @@ export async function makeProvider(
     const module = await import(pathToFileURL(resolve(config.path)).href);
     if (typeof module.default !== "function")
       throw Error("AI module must export an async default function");
-    return module.default as AIProvider;
+    const provider = module.default as AIProvider;
+    return (request) => {
+      const { signal } = request;
+      signal?.throwIfAborted();
+      if (!signal) return provider(request);
+      return new Promise<AIResult>((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        Promise.resolve().then(() => provider(request)).then(resolve, reject)
+          .finally(() => signal.removeEventListener("abort", abort));
+      });
+    };
   }
   throw Error("Unknown AI provider");
 }

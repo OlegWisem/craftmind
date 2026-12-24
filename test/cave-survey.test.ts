@@ -50,6 +50,11 @@ test("no survey beside fluids, under low ceilings or above a hole", () => {
   }
 });
 
+test("wall-mounted torches leave the ore approach walkable", () => {
+  const torch = near.offset(0, 1, 0);
+  assert.ok(dryFooting(near, (p) => p.equals(torch) ? "wall_torch" : chamber(p)));
+});
+
 import { safeApproach } from "../src/cave-survey.ts";
 test("approach permits mining in place and rejects dangerous or incomplete detours", () => {
   const step = new Vec3(1, 0, 0);

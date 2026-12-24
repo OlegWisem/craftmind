@@ -1,3 +1,4 @@
+import { planMission } from "./mission.ts";
 import {
   advise,
   decide,
@@ -16,6 +17,8 @@ export type AdvisorOptions = {
   maxCalls?: number;
   windowMs?: number;
   retryMs?: number;
+  initialCalls?: number[];
+  saveCalls?: (calls: number[]) => void;
   log?: (message: string) => void;
 };
 
@@ -29,19 +32,22 @@ export class Advisor {
   totalCalls = 0;
   lastError = "";
   private log: (message: string) => void;
+  private saveCalls?: (calls: number[]) => void;
 
   constructor(options: AdvisorOptions = {}) {
     this.model = options.model ?? "deepseek-v4.1-flash-fast";
     this.maxCalls = options.maxCalls ?? 20;
     this.windowMs = options.windowMs ?? 3600000;
     this.retryMs = options.retryMs ?? 300000;
+    this.calls = [...(options.initialCalls ?? [])];
+    this.saveCalls = options.saveCalls;
     this.log = options.log ?? ((message) => console.log(message));
   }
 
   private backoff = new Map<string, number>();
   private limitFor(kind: string) {
     if (!Number.isFinite(this.maxCalls) || this.maxCalls <= 0) return Infinity;
-    return kind === "campaign" || kind === "recovery"
+    return kind !== "chat"
       ? Math.max(0, this.maxCalls - Math.floor(this.maxCalls / 5))
       : this.maxCalls;
   }
@@ -58,15 +64,19 @@ export class Advisor {
     kind: string,
     fn: (signal: AbortSignal) => Promise<{ value: T; usage?: Usage }>,
   ): Promise<T | undefined> {
-    if (!this.available(kind)) return;
+    if (!this.available(kind)) {
+      if (kind === "chat") this.log("CHAT_AI_DEFER budget or provider backoff");
+      return;
+    }
     const now = Date.now();
     this.calls.push(now);
+    this.saveCalls?.([...this.calls]);
     this.totalCalls++;
     try {
       const { value, usage } = await fn(
         AbortSignal.timeout(kind === "chat" ? 12000 : 95000),
       );
-      this.log(
+      if (kind !== "mission") this.log(
         "AI_CALL " +
           JSON.stringify({
             kind,
@@ -86,7 +96,8 @@ export class Advisor {
       this.lastError = String(error).slice(0, 160);
       this.retryAfter =
         Date.now() +
-        (kind === "chat" ? Math.min(this.retryMs, 10000) : this.retryMs);
+        (kind === "chat" ? Math.min(this.retryMs, 10000) :
+          kind === "mission" ? Math.min(this.retryMs, 30000) : this.retryMs);
       this.backoff.set(kind, this.retryAfter);
       this.log(
         "AI_CALL " +
@@ -99,6 +110,12 @@ export class Advisor {
       );
       return;
     }
+  }
+
+  async mission(data: Record<string, unknown>, homestead: boolean, signal: AbortSignal) {
+    return this.call("mission", async (timeout) => ({
+      value: await planMission(data, this.model, homestead, AbortSignal.any([signal, timeout])),
+    }));
   }
 
   async planGoal(
@@ -124,9 +141,10 @@ export class Advisor {
     });
   }
 
-  async recover(context: Record<string, unknown>): Promise<Recovery | undefined> {
+  async recover(context: Record<string, unknown>, cancel?: AbortSignal): Promise<Recovery | undefined> {
     return this.call("recovery", async (signal) => {
-      const { advice, usage } = await askRecovery(context, this.model, signal);
+      const { advice, usage } = await askRecovery(context, this.model,
+        cancel ? AbortSignal.any([cancel, signal]) : signal);
       return { value: advice, usage };
     });
   }

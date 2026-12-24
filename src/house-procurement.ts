@@ -7,7 +7,7 @@ export function houseTripGoal(raw:Stock,wood:string,round:number):Resource|undef
   const log=(wood+"_log") as Resource;
   const needs:Resource[]=[];
   if(raw[log]>0)needs.push(log,log,log);
-  for(const name of ["birch_log","jungle_log","oak_log"] as const)
+  for(const name of ["birch_log","jungle_log","oak_log","spruce_log","dark_oak_log","acacia_log"] as const)
     if(name!==log && raw[name]>0)needs.push(name);
   if(raw.clay_ball>0)needs.push("clay");
   // Only beds still require string, through the white wool recipe.

@@ -28,7 +28,9 @@ flowchart TD
 
 ## State and recovery
 
-State is generated in `state/<profile>/`. The mission SQLite database saves task targets, observations, and current progress. Game knowledge, home placement, storage, land exclusions, construction and scaffold ledgers, chat memory, and authentication records are saved by the relevant modules. A profile is bound to the server and player identity. Use another profile for a new world, even if it runs at the same address.
+State is generated in `state/<profile>/`. The mission SQLite database saves task targets, observations, and current progress. The runner retains a selected workshop operation across time slices. It replaces that work at a verified milestone, a repeatable blocker, or a safe checkpoint for campaign review. Model requests for mission selection and recovery run in the background. The active executor keeps ownership of movement, inventory, and world interactions. Local attention checks can send a ready chat reply at a safe checkpoint. Game knowledge, home placement, storage, land exclusions, construction and scaffold ledgers, chat memory, and authentication records are saved by the relevant modules. A profile is bound to the server and player identity. Use another profile for a new world, even if it runs at the same address.
+
+Farm passes save their remaining plots and the harvest, bake, and pantry phases. Mining orders retain an absolute inventory target. Autonomous mining trips use the combined deficit of upcoming equipment or construction work, and record actual ore yield and the reason a trip ends. Only a verified field-furnace load counts toward the working inventory balance, and the trip remains active while that batch needs collecting.
 
 After an interrupted action, compare actual blocks or inventory against the saved operation before continuing. Completed construction uses a strict block-state check. Model claims of goal completion should be reviewed against the observed outcomes for the requested goal. The runner keeps local control available even after a mission completes or is blocked.
 

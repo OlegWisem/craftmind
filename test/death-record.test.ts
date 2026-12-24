@@ -34,6 +34,8 @@ test("an unsafe or failed attempt keeps the record and counts the try", () => {
     assert.equal(first.keep?.tries, 1);
     assert.deepEqual(first.keep?.position, d.position);
     assert.equal(first.keep?.at, d.at);
+    assert.equal(first.keep?.retryAt, 12000);
+    assert.equal(settleDeath(first.keep, first.keep, outcome, 12000).keep?.retryAt, 32000);
   }
 });
 

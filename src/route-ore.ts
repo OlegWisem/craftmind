@@ -16,7 +16,7 @@ export type OreGoal = "iron" | "diamond" | "stone";
 export function routeOre(
   feet: Vec3,
   goal: OreGoal,
-  needCoal: boolean,
+  reserves: { coal: boolean; gold: boolean },
   read: (p: Vec3) => string | undefined,
   reachable: (p: Vec3) => boolean,
 ) {
@@ -29,7 +29,8 @@ export function routeOre(
     if (kind === "diamond") {
       if (reachable(p)) return p;
     } else if (kind === goal) primary.push(p);
-    else if (needCoal && kind === "coal") secondary.push(p);
+    else if ((kind === "coal" && reserves.coal) || (kind === "gold" && reserves.gold))
+      secondary.push(p);
   }
   return primary.find(reachable) ?? secondary.find(reachable);
 }

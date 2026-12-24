@@ -1,6 +1,6 @@
 import type { Point } from "./world.ts";
 
-export type Death = { at: number; position: Point; tries?: number };
+export type Death = { at: number; position: Point; tries?: number; retryAt?: number };
 export type RecoveryOutcome =
   | "recovered" // Items were collected or the grave was emptied.
   | "skipped" // Nothing to do: expired, outside the zone, or no record.
@@ -26,5 +26,6 @@ export function settleDeath(
   const tries = (latest.tries ?? 0) + 1;
   if (tries >= DEATH_MAX_TRIES || now - latest.at >= DEATH_WINDOW_MS)
     return { keep: undefined, retry: false };
-  return { keep: { ...latest, tries }, retry: true };
+  const retryAt = now + Math.min(120000, 10000 * 2 ** (tries - 1));
+  return { keep: { ...latest, tries, retryAt }, retry: true };
 }

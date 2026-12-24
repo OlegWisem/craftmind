@@ -73,6 +73,7 @@ test("no roof credit for ores or mined blocks before collection, no indefinite e
   assert.equal(observeRoofTrip(trip,{...step,count:99},4000),"delivered");
   assert.equal(houseTripGoal({oak_log:509,birch_log:5,clay_ball:10},"oak",0),"oak_log");
   assert.equal(houseTripGoal({birch_log:5},"oak",0),"birch_log");
+  assert.equal(houseTripGoal({dark_oak_log:5},"oak",0),"dark_oak_log");
   assert.equal(houseTripGoal({},"oak",0),undefined);
 });
 test("last night's equipment is insufficient for a long material trip",()=>{
