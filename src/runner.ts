@@ -37,6 +37,7 @@ import { inventory, Skills, stop } from "./skills.ts";
 import { walkPauses } from "./walk.ts";
 import { serveLive } from "./live-control.ts";
 import { planMission, type Mission } from "./mission.ts";
+import { failureCategory, failureDetail } from "./recovery.ts";
 import { vanilla } from "./servers/adapter.ts";
 import { amata } from "./servers/amata.ts";
 import { denied, land, permitted } from "./land.ts";
@@ -439,6 +440,156 @@ export async function runProfile(profile: Profile) {
       }),
     );
     let failures = 0;
+    let actionInFlight = "mission";
+    let lastMissionRecovery = 0;
+    let recentRecovery:
+      | {
+          failedAction: string;
+          failure: string;
+          action: string;
+          reason: string;
+          message: string;
+        }
+      | undefined;
+    const consultMissionRecovery = async (
+      failedAction: string,
+      failureError: unknown,
+      raw: string,
+    ): Promise<boolean> => {
+      if (
+        profile.mode !== "homestead" ||
+        !advisor ||
+        !connected ||
+        paused ||
+        shutdown ||
+        home.halted ||
+        !home.ready()
+      )
+        return false;
+      if (
+        /OpenCode .* unavailable|invalid model response|mission planning stopped|ABORT_ERR|aborted/i.test(
+          raw,
+        )
+      )
+        return false;
+      const now = Date.now();
+      if (now - lastMissionRecovery < 45000) return false;
+      lastMissionRecovery = now;
+      const failure = failureCategory(failedAction, failureError);
+      const detail = failureDetail(failureError);
+      const state = home.load();
+      const basePoint = pos(state.site.base);
+      let advice;
+      try {
+        advice = await advisor.recover({
+          failedAction,
+          failure,
+          detail,
+          available: [
+            "store",
+            "audit",
+            "farm",
+            "home",
+            "explore",
+            "new-mine",
+            "wait",
+            "blocked",
+          ],
+          position: {
+            distanceFromBase: Math.round(
+              b.entity.position.distanceTo(basePoint),
+            ),
+            heightFromBase: Math.round(b.entity.position.y - basePoint.y),
+            insideBuild: inside(zone.build, b.entity.position),
+          },
+          health: Math.round(b.health * 10) / 10,
+          food: b.food,
+          timeOfDay: Math.round(b.time.timeOfDay),
+          slots: b.inventory.emptySlotCount(),
+          carry: inventory(b),
+          recent: mission?.history.slice(-5) ?? [],
+          recoveryHistory: home.recoveryHistory.slice(-8),
+        });
+      } catch (recoveryError) {
+        console.log(
+          "RECOVERY_ERROR",
+          failedAction,
+          failure,
+          failureDetail(recoveryError),
+        );
+        return false;
+      }
+      if (!advice) {
+        console.log("RECOVERY_NO_ADVICE", failedAction, failure);
+        return false;
+      }
+      console.log(
+        "RECOVERY_ADVICE",
+        JSON.stringify({
+          failedAction,
+          failure,
+          action: advice.action,
+          waitSeconds: advice.waitSeconds,
+          reason: advice.reason.slice(0, 160),
+          proposal: advice.proposal.slice(0, 160),
+        }),
+      );
+      record(
+        "recovery",
+        `${failedAction} -> ${advice.action}: ${advice.reason.slice(0, 160)}`,
+      );
+      recentRecovery = {
+        failedAction,
+        failure,
+        action: advice.action,
+        reason: advice.reason.slice(0, 160),
+        message: advice.message.slice(0, 160),
+      };
+      home.recoveryHistory = [
+        ...home.recoveryHistory.slice(-19),
+        {
+          at: Date.now(),
+          failedAction,
+          failure,
+          action: advice.action,
+          outcome: "pending",
+        },
+      ];
+      let applied = false;
+      try {
+        if (advice.action === "wait") {
+          await delay(Math.max(5, Math.min(90, advice.waitSeconds)) * 1000);
+          applied = true;
+        } else if (advice.action === "home") {
+          await home.returnHome(state);
+          applied = true;
+        } else if (advice.action === "store" || advice.action === "audit") {
+          const { workshop } = await import("./workshop.ts");
+          await workshop(
+            home,
+            ["store", "60"],
+            (b.game as { minY?: number }).minY ?? -64,
+          );
+          applied = true;
+        } else if (advice.action === "blocked") {
+          console.log("RECOVERY_BLOCKED", failedAction, failure);
+        } else {
+          // Keep the recommendation for the next mission planning call instead
+          // of immediately retrying the failed action unchanged.
+          applied = true;
+        }
+      } catch (applyError) {
+        console.log(
+          "RECOVERY_ERROR",
+          failedAction,
+          failure,
+          failureDetail(applyError),
+        );
+      }
+      const last = home.recoveryHistory[home.recoveryHistory.length - 1];
+      if (last) last.outcome = applied ? "applied" : "not-applied";
+      return applied;
+    };
     while (!shutdown) {
       // A server-side death can interrupt a pending task; never treat its lost
       // inventory as a completion. Recover only the latest death location.
@@ -555,9 +706,11 @@ export async function runProfile(profile: Profile) {
         continue;
       }
       busy = true;
+      actionInFlight = "mission";
       try {
         if (b.health < 6) throw Error("Health too low to continue safely");
         if (profile.mode === "homestead") {
+          actionInFlight = "home";
           // A new home is surveyed once; an established one is never moved.
           if (!existsSync(runtimePath("home.json"))) await home.choose(0);
           let state = home.load();
@@ -597,11 +750,13 @@ export async function runProfile(profile: Profile) {
               project: existsSync(projectFile)
                 ? JSON.parse(readFileSync(projectFile, "utf8"))
                 : (plannedHouse() ?? null),
+              recovery: recentRecovery,
             },
             profile.ai.model,
             profile.mode === "homestead",
             AbortSignal.any([controller.signal, AbortSignal.timeout(90000)]),
           );
+          recentRecovery = undefined;
           controller = undefined;
           if (!active()) continue;
           if (choice.kind === "complete" || choice.kind === "blocked") {
@@ -612,6 +767,7 @@ export async function runProfile(profile: Profile) {
             continue;
           }
           if (choice.kind === "workshop") {
+            actionInFlight = choice.action;
             const { workshop } = await import("./workshop.ts");
             await workshop(
               home,
@@ -636,6 +792,7 @@ export async function runProfile(profile: Profile) {
         }
         const task = mission.task;
         if (!task) continue;
+        actionInFlight = task.plan?.action ?? "task";
         const executor =
           profile.mode === "homestead" ? home.skills(home.load()) : skills;
         const watch = guard(
@@ -696,6 +853,13 @@ export async function runProfile(profile: Profile) {
           : raw.replace(/[<>｜]/g, "").slice(0, 200);
         console.log("MISSION_RETRY", error);
         record("failure", error);
+        if (await consultMissionRecovery(actionInFlight, e, raw)) {
+          failures = 0;
+          if (mission.task) mission.task.failures = 0;
+          save();
+          await delay(250);
+          continue;
+        }
         if (mission.task && ++mission.task.failures >= 3) {
           mission.task = undefined;
           save();

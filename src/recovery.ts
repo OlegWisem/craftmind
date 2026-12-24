@@ -30,7 +30,7 @@ export function failureCategory(action: string, error: unknown) {
   )
     return "crafting_station";
   if (/inventory is full|inventory almost full/.test(s)) return "inventory_full";
-  if (/no progress/.test(s)) return "no_progress";
+  if (/stalled|no progress|unchanged/.test(s)) return "no_progress";
   if (
     /path nopath|path timeout|path unavailable|no dry stand|\bno ?path\b|route|walk stopped|unreachable|no mining frontier/.test(
       s,
