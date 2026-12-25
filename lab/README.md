@@ -13,3 +13,5 @@ Run `bash lab/workshop-check --only --work-dispatch` in its own fixture world to
 The `--route` fixture checks collection of iron, coal and gold without digging nearby copper. The `--timber` fixture checks that the bot harvests a reviewed tree and collects its logs from the forest.
 
 The headless Java GameTest launcher in `lab/house-vanilla` tests placement mechanics without a Minecraft network connection. Its source is separate from the live player and uses synthetic blueprint fixtures. Some experiments require additional configured project data. Never copy a live player's state into the repository to run a test.
+
+`bash lab/reuse-check` runs paired local-world comparisons of CraftMind's collection, combat and walking paths against Mineflayer plugins (`test/reuse-lab.ts`) on a separate flat loopback server. It prints JSON results and never touches profile state. The MIT plugins needed by that comparison are pinned dev dependencies; the optional Baritone arm is skipped unless `@miner-org/mineflayer-baritone@4.7.0` is installed temporarily.

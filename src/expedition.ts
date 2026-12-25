@@ -18,6 +18,19 @@ export const edible = new Set([
   "melon_slice",
   "beetroot",
   "dried_kelp",
+  "potato",
+  "cookie",
+  "glow_berries",
+  "honey_bottle",
+  "mushroom_stew",
+  "rabbit_stew",
+  "beetroot_soup",
+  "golden_apple",
+  "enchanted_golden_apple",
+  "chorus_fruit",
+  // Deliberately omitted: pufferfish, spider_eye, poisonous_potato and
+  // suspicious_stew because their random/negative effects make them unsafe
+  // as planned food. Rotten flesh remains the explicit emergency fallback.
 ]);
 type Meal = { name: string; foodPoints: number; saturation: number };
 export function rankFood(foods: Meal[], hunger: number, hp: number) {

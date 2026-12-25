@@ -51,6 +51,27 @@ test("emergency rotten flesh is selected below food 18 or while hurt", () => {
   assert.equal(selectFood(make(16, 20))?.name, "rotten_flesh");
 });
 
+test("common foods from the live registry are not ignored", () => {
+  const make = (name: string, food: number) =>
+    ({
+      food,
+      health: 20,
+      inventory: { items: () => [{ name, count: 3 }] },
+      registry: {
+        foodsByName: {
+          [name]: {
+            name,
+            foodPoints: name === "cookie" ? 2 : name === "potato" ? 1 : 6,
+            saturation: 2,
+          },
+        },
+      },
+    }) as unknown as Parameters<typeof selectFood>[0];
+  assert.equal(selectFood(make("cookie", 14))?.name, "cookie");
+  assert.equal(selectFood(make("potato", 14))?.name, "potato");
+  assert.equal(selectFood(make("honey_bottle", 14))?.name, "honey_bottle");
+});
+
 test("tier and durability checked before leaving", () => {
   assert.ok(!expeditionPick({ name: "wooden_pickaxe" }, false));
   assert.ok(expeditionPick({ name: "stone_pickaxe" }, false));

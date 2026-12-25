@@ -1,4 +1,5 @@
-import { edible, selectFood } from "./expedition.ts";
+import { choosePick, edible, selectFood } from "./expedition.ts";
+import { durable } from "./survival-policy.ts";
 import { eatOnce } from "./meal.ts";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
@@ -23,6 +24,58 @@ import type { Job } from "./store.ts";
 import { hostile } from "./survival-policy.ts";
 import { farmSafeStep, openPassage, walkGoal } from "./walk.ts";
 const { goals, Movements } = pf;
+/** Stand where the block is actually visible from the player's eye.
+ * mineflayer-pathfinder's GoalLookAtBlock measures vertical reach from the
+ * block's y + 1.6 instead of the eye, rejecting tall trees and also stopping
+ * too early when its reach is raised. */
+class GoalReachBlock extends goals.Goal {
+  pos: Vec3;
+  world: Bot["world"];
+  reach: number;
+  constructor(pos: Vec3, world: Bot["world"], reach = 4.8) {
+    super();
+    this.pos = pos;
+    this.world = world;
+    this.reach = reach;
+  }
+  eye(node: { x: number; y: number; z: number }) {
+    return new Vec3(node.x + 0.5, node.y + 1.62, node.z + 0.5);
+  }
+  faces(eye: Vec3) {
+    const { x, y, z } = this.pos;
+    const out: Vec3[] = [];
+    if (eye.x <= x) out.push(new Vec3(x, y + 0.5, z + 0.5));
+    else if (eye.x >= x + 1) out.push(new Vec3(x + 1, y + 0.5, z + 0.5));
+    if (eye.y <= y) out.push(new Vec3(x + 0.5, y, z + 0.5));
+    else if (eye.y >= y + 1) out.push(new Vec3(x + 0.5, y + 1, z + 0.5));
+    if (eye.z <= z) out.push(new Vec3(x + 0.5, y + 0.5, z));
+    else if (eye.z >= z + 1) out.push(new Vec3(x + 0.5, y + 0.5, z + 1));
+    return out;
+  }
+  heuristic(node: { x: number; y: number; z: number }) {
+    const eye = this.eye(node);
+    const center = this.pos.offset(0.5, 0.5, 0.5);
+    return Math.max(0, eye.distanceTo(center) - this.reach);
+  }
+  isEnd(node: { x: number; y: number; z: number }) {
+    const eye = this.eye(node);
+    const center = this.pos.offset(0.5, 0.5, 0.5);
+    // Mineflayer 26.1 canDigBlock uses a 5.1-block centre check. Keep a
+    // margin and test the face rays that the server/client actually use.
+    if (eye.distanceTo(center) > 4.9) return false;
+    for (const target of this.faces(eye)) {
+      const distance = eye.distanceTo(target);
+      if (distance > 5.0) continue;
+      const hit = this.world.raycast(
+        eye,
+        target.minus(eye).normalize(),
+        distance + 0.1,
+      ) as { position?: Vec3 } | null;
+      if (hit?.position?.equals(this.pos)) return true;
+    }
+    return false;
+  }
+}
 const up = new Vec3(0, 1, 0);
 const directions = [
   up,
@@ -288,9 +341,9 @@ export class Skills {
     });
     candidates.sort((a, c) => a.distanceTo(here) - c.distanceTo(here));
     let p: Vec3 | undefined;
+    const lookGoal = (target: Vec3) => new GoalReachBlock(target, b.world);
     for (const target of candidates.slice(0, 8)) {
-      const goal = new goals.GoalLookAtBlock(target, b.world, { reach: 4 });
-      if (await this.reachable(goal, exposedOnly)) {
+      if (await this.reachable(lookGoal(target), exposedOnly)) {
         p = target;
         break;
       }
@@ -317,7 +370,7 @@ export class Skills {
       throw Error("no exposed " + item);
     }
     try {
-      await this.go(new goals.GoalLookAtBlock(p, b.world, { reach: 4 }));
+      await this.go(lookGoal(p));
       const block = b.blockAt(p);
       if (
         !block ||
@@ -326,40 +379,112 @@ export class Skills {
         !b.canDigBlock(block)
       )
         throw Error("unreachable " + item);
+      const items = b.inventory.items();
       const best = b.pathfinder.bestHarvestTool(block);
-      const tool =
-        needsPick &&
-        (!best || !canMine(item, best.name) || !block.canHarvest(best.type))
-          ? b.inventory
-              .items()
-              .find((i) => canMine(item, i.name) && block.canHarvest(i.type))
-          : best;
+      const harvestable = items.filter(
+        (i) => block.canHarvest(i.type) && durable(i),
+      );
+      const tool = needsPick
+        ? choosePick(
+            harvestable.filter((i) => canMine(item, i.name)),
+            block.name,
+            (i) => block.canHarvest(i.type),
+          ) ??
+          items.find(
+            (i) => canMine(item, i.name) && block.canHarvest(i.type),
+          )
+        : best && durable(best) && block.canHarvest(best.type)
+          ? best
+          : harvestable[0] ?? best;
       if (tool) await b.equip(tool, "hand");
       this.check();
       if (needsPick && !block.canHarvest(b.heldItem?.type ?? null))
         throw Error("better tool required");
       if (this.read(p) !== block.name) throw Error("block changed");
       const before = this.count(item);
-      await b.dig(block, true, "raycast");
-      await delay(510);
+      try {
+        await b.dig(block, true, "raycast");
+      } catch (error) {
+        // Mineflayer's raycast face finder rejects a floating log or a block
+        // beside an overhang when the exact centre ray grazes a neighbour.
+        // Keep the verified target and use Mineflayer's normal look-at dig
+        // (as mineflayer-collectblock does), then require the same receipt.
+        if (
+          !/Block not in view/.test(String(error)) ||
+          this.read(p) !== block.name
+        )
+          throw error;
+        await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
+        await delay(120);
+        this.check();
+        await b.dig(block, true);
+      }
+      // dig resolves on the server's block update; give the item entity a
+      // few ticks to appear without adding a fixed half-second to every cut.
+      for (let wait = 0; wait < 6 && this.count(item) === before; wait++)
+        await delay(50);
       this.check();
       if (this.count(item) === before) {
-        const drop = b.nearestEntity(
-          (e) =>
-            e.name === "item" &&
-            e.position.distanceTo(p) < 2.5 &&
-            e.getDroppedItem()?.name === item,
-        );
-        const dest = drop?.position ?? p;
-        if (inside(this.z.travel, dest)) {
-          const floor = dest.floored();
-          const exact =
-            air(this.read(floor)) &&
-            air(this.read(floor.plus(up))) &&
-            b.blockAt(floor.minus(up))?.boundingBox === "block";
-          await this.go(new goals.GoalNear(...xyz(dest), exact ? 0 : 1));
+        const findDrop = (radius: number) =>
+          b.nearestEntity(
+            (e) =>
+              e.name === "item" &&
+              e.isValid &&
+              e.position.distanceTo(p) < radius &&
+              e.getDroppedItem()?.name === item,
+          );
+        // A freshly mined high block drops an item that is still falling.
+        // Pathfinding to its first airborne position can return noPath even
+        // though the drop lands at our feet a moment later.
+        let drop = findDrop(2.5);
+        if (drop) {
+          let settling: NonNullable<typeof drop> = drop;
+          const rests = () => {
+            const floor = settling.position.floored();
+            return b.blockAt(floor.minus(up))?.boundingBox === "block";
+          };
+          for (let settle = 0; settle < 8 && !rests(); settle++) {
+            await delay(100);
+            this.check();
+            if (this.count(item) > before) break;
+            const current = findDrop(3.5);
+            if (current) settling = current;
+          }
+          drop = settling;
         }
-        await delay(550);
+        if (this.count(item) === before) {
+          const dest = drop?.position ?? p;
+          if (inside(this.z.travel, dest)) {
+            const floor = dest.floored();
+            const exact =
+              air(this.read(floor)) &&
+              air(this.read(floor.plus(up))) &&
+              b.blockAt(floor.minus(up))?.boundingBox === "block";
+            const goal = new goals.GoalNear(...xyz(dest), exact ? 0 : 1);
+            // If the drop's voxel has no floor, walk to the supporting cell
+            // below when it exists instead of asking A* for an airborne stand.
+            const under = floor.minus(up);
+            const underStand =
+              air(this.read(under)) &&
+              air(this.read(under.plus(up))) &&
+              b.blockAt(under.minus(up))?.boundingBox === "block";
+            try {
+              await this.go(goal);
+            } catch (error) {
+              if (
+                !/path (?:noPath|timeout)/.test(String(error)) ||
+                exact ||
+                !underStand
+              )
+                throw error;
+              await this.go(
+                new goals.GoalNear(...xyz(under), 1),
+              );
+            }
+          }
+          for (let wait = 0; wait < 6 && this.count(item) === before; wait++)
+            await delay(100);
+        }
       }
       if (this.count(item) === before) {
         const loose = b.nearestEntity(

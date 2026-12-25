@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { Bot } from "mineflayer";
 import { Vec3 } from "vec3";
-import { guard, response } from "../src/defense.ts";
+import { guard, response, weaponScore, weaponStats } from "../src/defense.ts";
 
 function encounter(type: "player" | "mob", name: string, health = 20) {
   const events = new EventEmitter();
@@ -139,6 +139,32 @@ test("empty-handed player can retaliate only after a confirmed hit", async () =>
   await watch.resolve();
   assert.equal(calls.attacks, 1);
   watch.close();
+});
+
+test("a stationary archer outside the yard does not freeze work forever", async () => {
+  const { bot, watch, target } = encounter("mob", "skeleton");
+  target.position = new Vec3(15.8, 0, 0);
+  watch.tick();
+  assert.equal(watch.ok(), true);
+  assert.equal(
+    response(20, 20, [{ name: "skeleton", attacker: false, distance: 15.8 }], true, 20),
+    "work",
+  );
+  // A closer or confirmed attacker still gets attention.
+  target.position = new Vec3(12, 0, 0);
+  await new Promise((resolve) => setTimeout(resolve, 170));
+  watch.tick();
+  assert.equal(watch.ok(), false);
+  watch.close();
+});
+
+test("weapon choice follows damage per second, durability and attack speed", () => {
+  assert.ok(weaponScore("iron_sword") > weaponScore("iron_axe"));
+  assert.ok(weaponScore("iron_axe") > weaponScore("wooden_sword"));
+  assert.ok(weaponScore("diamond_sword") > weaponScore("diamond_axe"));
+  assert.equal(weaponStats("iron_sword").cooldown, 650);
+  assert.equal(weaponStats("iron_axe").cooldown, 1150);
+  assert.equal(weaponStats("").cooldown, 250);
 });
 
 test("mobs far above or below the base do not interrupt work forever", () => {

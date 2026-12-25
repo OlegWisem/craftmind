@@ -4,6 +4,7 @@ import { Vec3 } from "vec3";
 import { setTimeout as delay } from "node:timers/promises";
 import pf from "mineflayer-pathfinder";
 import { selectFood } from "./expedition.ts";
+import { durable } from "./survival-policy.ts";
 import { eating, eatOnce, interruptMeal } from "./meal.ts";
 import { stop } from "./skills.ts";
 import { walkGoal } from "./walk.ts";
@@ -13,10 +14,42 @@ const armorTable: Record<string, number[]> = {
   leather: [1, 3, 2, 1],
   golden: [2, 5, 3, 1],
   chainmail: [2, 5, 4, 1],
+  copper: [2, 4, 3, 1],
   iron: [2, 6, 5, 2],
   diamond: [3, 8, 6, 3],
   netherite: [3, 8, 6, 3],
 };
+type WeaponStats = { damage: number; speed: number; cooldown: number };
+const weaponTable: Record<string, { sword: [number, number]; axe: [number, number]; pickaxe: [number, number] }> = {
+  wooden: { sword: [4, 1.6], axe: [7, 0.8], pickaxe: [2, 1.2] },
+  golden: { sword: [4, 1.6], axe: [7, 1], pickaxe: [2, 1.2] },
+  stone: { sword: [5, 1.6], axe: [9, 0.8], pickaxe: [3, 1.2] },
+  copper: { sword: [5, 1.6], axe: [8, 0.9], pickaxe: [3.5, 1.2] },
+  iron: { sword: [6, 1.6], axe: [9, 0.9], pickaxe: [4, 1.2] },
+  diamond: { sword: [7, 1.6], axe: [9, 1], pickaxe: [5, 1.2] },
+  netherite: { sword: [8, 1.6], axe: [10, 1], pickaxe: [6, 1.2] },
+};
+/** Vanilla attack damage, attack speed and recharge for the held weapon.
+ * The idea comes from mineflayer-pvp's timing data, without giving that
+ * plugin a second pathfinder/attack controller on CraftMind's client. */
+export function weaponStats(name: string): WeaponStats {
+  const bare = { damage: 1, speed: 4, cooldown: 250 };
+  if (name === "mace") return { damage: 6, speed: 0.6, cooldown: 1650 };
+  const [tier, ...rest] = name.split("_");
+  const kind = rest.join("_") as "sword" | "axe" | "pickaxe";
+  const stats = weaponTable[tier]?.[kind];
+  if (!stats) return bare;
+  const [damage, speed] = stats;
+  return {
+    damage,
+    speed,
+    cooldown: Math.ceil(20 / speed) * 50,
+  };
+}
+export function weaponScore(name: string) {
+  const stats = weaponStats(name);
+  return stats.damage * stats.speed;
+}
 const armorSlots = ["head", "torso", "legs", "feet"] as const;
 const armorIndex: Record<string, number> = {
   helmet: 0,
@@ -61,7 +94,11 @@ function alertRange(name: string, attacker: boolean) {
   // visible through distant cave tunnels would make mining impossible.
   if (name === "witch") return 6;
   if (name === "creeper") return 11;
-  return ranged.test(name) ? 16 : 8;
+  // A visible archer beyond 14.5 blocks that has not attacked is not an
+  // emergency. Keeping the old 16-block non-attacker alarm made a skeleton
+  // standing outside a fenced base hold the player in shelter indefinitely.
+  if (ranged.test(name)) return attacker ? 16 : 14.5;
+  return 8;
 }
 export type ThreatInfo = {
   action: string;
@@ -179,19 +216,16 @@ export function guard(
     }
   };
   function weapon() {
-    const items = b.inventory.items();
-    for (const kind of ["sword", "axe", "pickaxe"])
-      for (const tier of [
-        "netherite",
-        "diamond",
-        "iron",
-        "stone",
-        "golden",
-        "wooden",
-      ]) {
-        const item = items.find((i) => i.name === tier + "_" + kind);
-        if (item) return item;
-      }
+    const weapons = b.inventory
+      .items()
+      .filter((item) => /^(?:netherite|diamond|iron|stone|golden|wooden|copper)_(?:sword|axe|pickaxe)$/.test(item.name) || item.name === "mace");
+    return (
+      weapons.sort(
+        (a, c) =>
+          Number(durable(c)) - Number(durable(a)) ||
+          weaponScore(c.name) - weaponScore(a.name),
+      )[0]
+    );
   }
   function visibleFrom(feet: Vec3, e: Entity) {
     const eye = feet.offset(0, 1.62, 0);
@@ -594,13 +628,7 @@ export function guard(
       b.entityAtCursor(3) === target
     ) {
       if (target.type === "player") combat.answered.add(target);
-      combat.nextStrike =
-        Date.now() +
-        (item?.name.endsWith("_sword")
-          ? 650
-          : item?.name.endsWith("_axe")
-            ? 1250
-            : 850);
+      combat.nextStrike = Date.now() + weaponStats(item?.name ?? "").cooldown;
       b.attack(target);
       console.log(
         "DEFEND",
