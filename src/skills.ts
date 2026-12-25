@@ -23,6 +23,18 @@ import {
 import type { Job } from "./store.ts";
 import { hostile } from "./survival-policy.ts";
 import { farmSafeStep, openPassage, walkGoal } from "./walk.ts";
+import { unsafeStand } from "./land.ts";
+import {
+  CURRENT_VERSION,
+  RecipeError,
+  planAcquisition,
+  recipeQuery,
+  type AcquisitionStep,
+  type PlanOptions,
+  type PlannerIssue,
+  type RecipeQuery,
+  type Stock,
+} from "./recipes.ts";
 const { goals, Movements } = pf;
 /** Stand where the block is actually visible from the player's eye.
  * mineflayer-pathfinder's GoalLookAtBlock measures vertical reach from the
@@ -112,6 +124,132 @@ const smelting: Record<string, string> = {
   cooked_cod: "cod",
   cooked_salmon: "salmon",
 };
+type BotRecipeLike = {
+  result?: { id?: number; count?: number };
+  inShape?: ({ id: number } | null)[][] | null;
+  ingredients?: ({ id: number } | null)[] | null;
+  requiresTable?: boolean;
+};
+const RAW_COLLECTABLES = new Set([
+  "oak_log",
+  "spruce_log",
+  "birch_log",
+  "jungle_log",
+  "acacia_log",
+  "dark_oak_log",
+  "sand",
+  "dirt",
+]);
+export function recipeVersion(b: Bot) {
+  const version = (b as unknown as { version?: unknown }).version;
+  return typeof version === "string" && version.trim()
+    ? version.trim()
+    : CURRENT_VERSION;
+}
+function recipeQueryFor(b: Bot, item: string): RecipeQuery {
+  const version = recipeVersion(b);
+  try {
+    return recipeQuery(version, item);
+  } catch (error) {
+    if (
+      error instanceof RecipeError &&
+      error.code === "unsupported_version" &&
+      version !== CURRENT_VERSION
+    )
+      return recipeQuery(CURRENT_VERSION, item);
+    throw error;
+  }
+}
+function planRecipesFor(
+  b: Bot,
+  item: string,
+  count: number,
+  stock: Stock,
+  options: PlanOptions = {},
+) {
+  const version = recipeVersion(b);
+  let plan = planAcquisition(version, item, count, stock, options);
+  if (
+    !plan.ok &&
+    version !== CURRENT_VERSION &&
+    plan.errors.some((error) => error.code === "unsupported_version")
+  )
+    plan = planAcquisition(CURRENT_VERSION, item, count, stock, options);
+  return plan;
+}
+function recipeFailure(
+  name: string,
+  issue?: Pick<PlannerIssue, "code" | "message">,
+): RecipeError {
+  const code = issue?.code ?? "missing_recipe";
+  const detail = issue?.message ?? "no recipe for " + name;
+  return new RecipeError(
+    code,
+    "recipe unavailable " + name + " (" + code + "): " + detail,
+    { item: name },
+  );
+}
+function collectableRaw(item: string) {
+  return Object.hasOwn(ores, item) || RAW_COLLECTABLES.has(item);
+}
+function registryItemName(b: Bot, id: number): string | undefined {
+  if (!Number.isFinite(id) || id < 0) return undefined;
+  const registry = b.registry as unknown as {
+    items?: Record<number, { name?: string } | undefined>;
+    itemsArray?: { id: number; name?: string }[];
+    itemsByName?: Record<string, { id?: number } | undefined>;
+  };
+  if (registry.items?.[id]?.name) return registry.items[id]!.name;
+  if (registry.itemsArray) {
+    const found = registry.itemsArray.find((item) => item.id === id);
+    if (found?.name) return found.name;
+  }
+  for (const [name, item] of Object.entries(registry.itemsByName ?? {}))
+    if (item?.id === id) return name;
+  return undefined;
+}
+function recipeIngredientCounts(
+  b: Bot,
+  recipe: BotRecipeLike,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  const add = (id: number | undefined) => {
+    if (typeof id !== "number" || id < 0) return;
+    const name = registryItemName(b, id);
+    if (name) counts[name] = (counts[name] ?? 0) + 1;
+  };
+  if (Array.isArray(recipe.inShape)) {
+    for (const row of recipe.inShape)
+      for (const ingredient of row ?? []) add(ingredient?.id);
+  } else if (Array.isArray(recipe.ingredients)) {
+    for (const ingredient of recipe.ingredients) add(ingredient?.id);
+  }
+  return counts;
+}
+function missingRecipeIngredients(
+  ingredients: Record<string, number>,
+  stock: Stock,
+) {
+  return Object.entries(ingredients)
+    .filter(([item, need]) => (stock[item] ?? 0) < need)
+    .map(([item, need]) => ({
+      item,
+      need,
+      have: stock[item] ?? 0,
+      missing: need - (stock[item] ?? 0),
+    }));
+}
+function preferredRecipeScore(
+  ingredients: Record<string, number>,
+  preferred: readonly string[],
+) {
+  let score = 0;
+  for (const [item, need] of Object.entries(ingredients)) {
+    const rank = preferred.indexOf(item);
+    if (rank >= 0) score += need * (preferred.length - rank);
+  }
+  return score;
+}
 export function requiredPickaxe(item: string) {
   if (["raw_gold", "diamond", "redstone", "emerald"].includes(item))
     return "iron_pickaxe";
@@ -203,6 +341,46 @@ export class Skills {
   count = (s: string) => inventory(this.b)[s] ?? 0;
   candidates = (w: number, l: number) =>
     sites(this.z, this.b.entity.position, w, l, this.read);
+  safePickupStand(p: Vec3) {
+    if (!inside(this.z.travel, p) || this.canHarvestAt?.(p) === false)
+      return false;
+    if (!air(this.read(p)) || !air(this.read(p.offset(0, 1, 0)))) return false;
+    const floor = this.b.blockAt(p.offset(0, -1, 0));
+    return (
+      !!floor &&
+      floor.boundingBox === "block" &&
+      !unsafeStand.test(floor.name)
+    );
+  }
+  pickupStandsNear(drop: Vec3, from = this.b.entity.position) {
+    const q = drop.floored();
+    const seen = new Set<string>();
+    const out: Vec3[] = [];
+    for (const dy of [0, -1, 1])
+      for (let dx = -1; dx <= 1; dx++)
+        for (let dz = -1; dz <= 1; dz++) {
+          const stand = q.offset(dx, dy, dz);
+          const key = stand.toString();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (
+            !this.safePickupStand(stand) ||
+            Math.abs(stand.x + 0.5 - drop.x) > 1.4 ||
+            Math.abs(stand.z + 0.5 - drop.z) > 1.4 ||
+            Math.abs(stand.y + 0.5 - drop.y) > 1.8 ||
+            stand.offset(0.5, 0.5, 0.5).distanceTo(drop) > 2.8
+          )
+            continue;
+          out.push(stand);
+        }
+    out.sort(
+      (a, c) =>
+        a.offset(0.5, 0.5, 0.5).distanceTo(drop) -
+          c.offset(0.5, 0.5, 0.5).distanceTo(drop) ||
+        a.distanceTo(from) - c.distanceTo(from),
+    );
+    return out;
+  }
   async go(goal: pf.goals.Goal, timeoutMs = 30000, searchMs = 900) {
     this.check();
     await walkGoal(this.b, goal, () => this.check(), {
@@ -286,7 +464,10 @@ export class Skills {
     )
       throw Error("inventory full");
     const needsPick = !!ores[item];
-    if (needsPick && !b.inventory.items().some((i) => canMine(item, i.name)))
+    if (
+      needsPick &&
+      !b.inventory.items().some((i) => canMine(item, i.name) && durable(i))
+    )
       return this.craft(requiredPickaxe(item));
     if (
       !needsPick &&
@@ -333,8 +514,12 @@ export class Skills {
         )
       );
     };
+    const ids = names
+      .map((n) => b.registry.blocksByName[n]?.id)
+      .filter((id): id is number => id != null);
+    if (!ids.length) throw Error("unknown block for " + item);
     const candidates = b.findBlocks({
-      matching: names.map((n) => b.registry.blocksByName[n].id),
+      matching: ids,
       maxDistance: this.radius,
       count: 64,
       useExtraInfo: (block) => safe(block.position),
@@ -381,24 +566,26 @@ export class Skills {
         throw Error("unreachable " + item);
       const items = b.inventory.items();
       const best = b.pathfinder.bestHarvestTool(block);
-      const harvestable = items.filter(
-        (i) => block.canHarvest(i.type) && durable(i),
-      );
+      const harvests = (i: { type: number }) => block.canHarvest(i.type);
+      const harvestable = items.filter((i) => harvests(i) && durable(i));
       const tool = needsPick
         ? choosePick(
             harvestable.filter((i) => canMine(item, i.name)),
             block.name,
-            (i) => block.canHarvest(i.type),
-          ) ??
-          items.find(
-            (i) => canMine(item, i.name) && block.canHarvest(i.type),
+            harvests,
           )
-        : best && durable(best) && block.canHarvest(best.type)
+        : best && durable(best) && harvests(best)
           ? best
-          : harvestable[0] ?? best;
+          : harvestable.find((i) => i.name.endsWith("_axe")) ??
+            harvestable[0];
+      if (needsPick && !tool) throw Error("better tool required");
       if (tool) await b.equip(tool, "hand");
       this.check();
-      if (needsPick && !block.canHarvest(b.heldItem?.type ?? null))
+      if (
+        needsPick &&
+        (!block.canHarvest(b.heldItem?.type ?? null) ||
+          !canMine(item, b.heldItem?.name ?? ""))
+      )
         throw Error("better tool required");
       if (this.read(p) !== block.name) throw Error("block changed");
       const before = this.count(item);
@@ -424,19 +611,42 @@ export class Skills {
       for (let wait = 0; wait < 6 && this.count(item) === before; wait++)
         await delay(50);
       this.check();
+      const walkToDrop = async (dropPos: Vec3) => {
+        // Only walk to a verified safe stand inside the authorized travel
+        // area. Never path to a drop over lava/water or into a blocked cell.
+        const stands = this.pickupStandsNear(dropPos, b.entity.position.floored());
+        for (const stand of stands.slice(0, 3)) {
+          if (b.entity.position.floored().equals(stand)) return true;
+          try {
+            await this.go(
+              new goals.GoalNear(
+                stand.x + 0.5,
+                stand.y,
+                stand.z + 0.5,
+                0.25,
+              ),
+            );
+            return true;
+          } catch (error) {
+            if (/outside zone|stopped/.test(String(error))) throw error;
+            this.check();
+          }
+        }
+        return false;
+      };
       if (this.count(item) === before) {
         const findDrop = (radius: number) =>
           b.nearestEntity(
             (e) =>
               e.name === "item" &&
-              e.isValid &&
+              e.isValid !== false &&
               e.position.distanceTo(p) < radius &&
               e.getDroppedItem()?.name === item,
           );
         // A freshly mined high block drops an item that is still falling.
         // Pathfinding to its first airborne position can return noPath even
         // though the drop lands at our feet a moment later.
-        let drop = findDrop(2.5);
+        let drop = findDrop(3.5);
         if (drop) {
           let settling: NonNullable<typeof drop> = drop;
           const rests = () => {
@@ -447,41 +657,15 @@ export class Skills {
             await delay(100);
             this.check();
             if (this.count(item) > before) break;
-            const current = findDrop(3.5);
+            const current = findDrop(4);
             if (current) settling = current;
           }
           drop = settling;
         }
         if (this.count(item) === before) {
-          const dest = drop?.position ?? p;
-          if (inside(this.z.travel, dest)) {
-            const floor = dest.floored();
-            const exact =
-              air(this.read(floor)) &&
-              air(this.read(floor.plus(up))) &&
-              b.blockAt(floor.minus(up))?.boundingBox === "block";
-            const goal = new goals.GoalNear(...xyz(dest), exact ? 0 : 1);
-            // If the drop's voxel has no floor, walk to the supporting cell
-            // below when it exists instead of asking A* for an airborne stand.
-            const under = floor.minus(up);
-            const underStand =
-              air(this.read(under)) &&
-              air(this.read(under.plus(up))) &&
-              b.blockAt(under.minus(up))?.boundingBox === "block";
-            try {
-              await this.go(goal);
-            } catch (error) {
-              if (
-                !/path (?:noPath|timeout)/.test(String(error)) ||
-                exact ||
-                !underStand
-              )
-                throw error;
-              await this.go(
-                new goals.GoalNear(...xyz(under), 1),
-              );
-            }
-          }
+          const targetPos = drop?.position ?? p.offset(0.5, 0.5, 0.5);
+          if (!drop || inside(this.z.travel, targetPos))
+            await walkToDrop(targetPos);
           for (let wait = 0; wait < 6 && this.count(item) === before; wait++)
             await delay(100);
         }
@@ -490,20 +674,14 @@ export class Skills {
         const loose = b.nearestEntity(
           (e) =>
             e.name === "item" &&
-            inside(this.z.mine, e.position) &&
-            e.position.distanceTo(p) < 3 &&
+            e.isValid !== false &&
+            inside(this.z.travel, e.position) &&
+            e.position.distanceTo(p) < 4 &&
             e.getDroppedItem()?.name === item,
         );
         if (loose) {
-          const floor = loose.position.floored();
-          if (
-            air(this.read(floor)) &&
-            air(this.read(floor.plus(up))) &&
-            b.blockAt(floor.minus(up))?.boundingBox === "block"
-          ) {
-            await this.go(new goals.GoalBlock(...xyz(floor)));
-            await delay(400);
-          }
+          await walkToDrop(loose.position);
+          await delay(400);
         }
         if (this.count(item) === before) throw Error("drop not picked up");
       }
@@ -511,6 +689,34 @@ export class Skills {
       this.skipped.set(p.toString(), Date.now() + 60000);
       throw e;
     }
+  }
+  // Collect up to `count` of a material, allowing a tool craft or leaf
+  // clearing step to return without gain while bounding repeated failures.
+  async collectMany(item: string, count: number, exposedOnly = false) {
+    if (!Number.isSafeInteger(count) || count <= 0) return 0;
+    const before = this.count(item);
+    let failures = 0;
+    for (
+      let attempt = 0;
+      attempt < count * 2 + 4 && this.count(item) - before < count;
+      attempt++
+    ) {
+      this.check();
+      const current = this.count(item);
+      try {
+        await this.collect(item, exposedOnly);
+      } catch (error) {
+        this.check();
+        failures++;
+        if (failures >= 3 || /inventory full/.test(String(error))) throw error;
+        continue;
+      }
+      if (this.count(item) > current) failures = 0;
+      else if (++failures >= 3) break;
+    }
+    const gained = this.count(item) - before;
+    if (gained < count) throw Error(`collected ${gained}/${count} ${item}`);
+    return gained;
   }
   async clearLeaves(log: string) {
     const b = this.b;
@@ -845,12 +1051,208 @@ export class Skills {
   }
   choosePlanks?: (quantity: number) => string;
   furnaceSite?: Vec3;
+  recipeStock(extra: Iterable<string> = []) {
+    const stock: Stock = {};
+    try {
+      const items = this.b.inventory?.items?.() ?? [];
+      for (const item of items) {
+        if (!item?.name || typeof item.count !== "number" || item.count <= 0)
+          continue;
+        stock[item.name] = (stock[item.name] ?? 0) + item.count;
+      }
+    } catch {}
+    const names = new Set<string>([...Object.keys(stock), ...extra]);
+    for (const name of names) {
+      if (!name) continue;
+      try {
+        const count = this.count(name);
+        if (Number.isFinite(count) && count > 0) stock[name] = count;
+        else if (Object.hasOwn(stock, name)) delete stock[name];
+      } catch {}
+    }
+    return stock;
+  }
+  pickCraftRecipe(
+    b: Bot,
+    recipes: BotRecipeLike[],
+    stock: Stock,
+    preferred: readonly string[],
+  ) {
+    let best: BotRecipeLike | undefined;
+    let bestScore:
+      | {
+          missing: number;
+          distinct: number;
+          preferred: number;
+          output: number;
+          index: number;
+        }
+      | undefined;
+    recipes.forEach((recipe, index) => {
+      const ingredients = recipeIngredientCounts(b, recipe);
+      if (!Object.keys(ingredients).length) return;
+      const missing = missingRecipeIngredients(ingredients, stock);
+      const score = {
+        missing: missing.reduce((sum, item) => sum + item.missing, 0),
+        distinct: missing.length,
+        preferred: preferredRecipeScore(ingredients, preferred),
+        output: recipe.result?.count ?? 1,
+        index,
+      };
+      if (
+        !bestScore ||
+        score.missing < bestScore.missing ||
+        (score.missing === bestScore.missing &&
+          (score.distinct < bestScore.distinct ||
+            (score.distinct === bestScore.distinct &&
+              (score.preferred > bestScore.preferred ||
+                (score.preferred === bestScore.preferred &&
+                  (score.output > bestScore.output ||
+                    (score.output === bestScore.output &&
+                      score.index < bestScore.index)))))))
+      ) {
+        best = recipe;
+        bestScore = score;
+      }
+    });
+    return best;
+  }
+  async performCraftRecipe(
+    b: Bot,
+    recipe: BotRecipeLike,
+    name: string,
+    table: Vec3 | undefined,
+    bench: { name?: string } | null,
+  ) {
+    if (bench && bench.name !== "crafting_table") throw Error("invalid table");
+    if (table) {
+      await this.approach(table, 3.5);
+      if (this.read(table) !== "crafting_table")
+        throw Error("workbench changed");
+    }
+    this.check();
+    if (bench && table)
+      await this.craftAtBench(
+        recipe as unknown as Parameters<Skills["craftAtBench"]>[0],
+        table,
+        name,
+      );
+    else await b.craft(recipe as unknown as Parameters<Bot["craft"]>[0], 1);
+    await delay(400);
+    await this.settleCursor();
+  }
+  async executePlanStep(step: AcquisitionStep) {
+    if (step.kind === "smelt") {
+      const input =
+        Object.keys(step.ingredients)
+          .sort()
+          .find((item) => step.ingredients[item] > 0) ?? "";
+      if (!input)
+        throw recipeFailure(step.item, {
+          code: "missing_recipe",
+          message: "smelt step has no input",
+        });
+      return this.smelt(step.item, input);
+    }
+    return this.craft(step.item);
+  }
+  async acquireCraftPrerequisite(item: string) {
+    if (collectableRaw(item)) return this.collect(item);
+    const b = this.b;
+    if (!b.registry.itemsByName[item])
+      throw recipeFailure(item, {
+        code: "unknown_item",
+        message: "unknown item " + item,
+      });
+    const query = recipeQueryFor(b, item);
+    if (query.recipes.some((recipe) => recipe.kind === "craft" || recipe.kind === "smelt"))
+      return this.craft(item);
+    throw recipeFailure(
+      item,
+      query.error ?? { code: "missing_recipe", message: "no way to acquire " + item },
+    );
+  }
+  smeltGuidance(output: string, requestedInput = "") {
+    const b = this.b;
+    const query = recipeQueryFor(b, output);
+    const smeltPatterns = query.recipes.filter((recipe) => recipe.kind === "smelt");
+    if (!smeltPatterns.length && !Object.hasOwn(smelting, output))
+      throw recipeFailure(
+        output,
+        query.error ?? { code: "missing_recipe", message: "no smelt recipe for " + output },
+      );
+    const extra = new Set<string>([output]);
+    if (requestedInput) extra.add(requestedInput);
+    for (const pattern of smeltPatterns)
+      for (const group of pattern.ingredientGroups)
+        for (const alternative of group.alternatives) extra.add(alternative);
+    const stock = this.recipeStock(extra);
+    const planStock = { ...stock };
+    delete planStock[output];
+    const plan = planRecipesFor(b, output, 1, planStock, {
+      prefer: requestedInput ? [requestedInput] : [],
+    });
+    if (!plan.ok && !smeltPatterns.length) throw recipeFailure(output, plan.errors[0]);
+    const alternatives = [
+      ...new Set(
+        smeltPatterns.flatMap((pattern) =>
+          pattern.ingredientGroups.flatMap((group) => group.alternatives),
+        ),
+      ),
+    ];
+    const allowed = alternatives.length
+      ? alternatives
+      : Object.hasOwn(smelting, output)
+        ? [smelting[output]]
+        : [];
+    let planInput = "";
+    if (plan.ok) {
+      const step = [...plan.steps]
+        .reverse()
+        .find((item) => item.item === output && item.kind === "smelt");
+      if (step)
+        planInput =
+          Object.keys(step.ingredients)
+            .sort()
+            .find((item) => step.ingredients[item] > 0) ?? "";
+    }
+    let input =
+      requestedInput || (Object.hasOwn(smelting, output) ? smelting[output] : "");
+    if (
+      planInput &&
+      (!input ||
+        !allowed.includes(input) ||
+        ((stock[input] ?? 0) <= 0 && (stock[planInput] ?? 0) > 0))
+    )
+      input = planInput;
+    if (!input)
+      input = allowed.find((item) => (stock[item] ?? 0) > 0) ?? allowed[0] ?? "";
+    if (!input || (!allowed.includes(input) && !Object.hasOwn(smelting, output)))
+      throw recipeFailure(output, {
+        code: "missing_recipe",
+        message: "no smelt input for " + output,
+      });
+    const fuelCandidates: string[] = [];
+    let rawFuel: string | undefined;
+    for (const use of plan.fuel) {
+      if (!fuelCandidates.includes(use.item)) fuelCandidates.push(use.item);
+      if (use.raw > 0 && !rawFuel) rawFuel = use.item;
+    }
+    return { input, alternatives: allowed, fuelCandidates, rawFuel };
+  }
   async smelt(
     output: string,
-    input: string,
+    input = "",
     ownedBatch = false,
   ): Promise<void> {
     const b = this.b;
+    const guidance = this.smeltGuidance(output, input);
+    input = guidance.input;
+    if (!b.registry.itemsByName[input])
+      throw recipeFailure(output, {
+        code: "unknown_item",
+        message: "unknown smelt input " + input,
+      });
     if (this.timberCabin && !this.furnaceSite)
       throw Error("no free furnace site");
     const site = this.furnaceSite ?? pos(this.z.home).offset(1, 0, 3);
@@ -866,11 +1268,11 @@ export class Skills {
     let missing = "";
     try {
       const result = furnace.outputItem();
-      if (ownedBatch && result && result.name !== output)
-        throw Error("furnace occupied");
       if (result) {
-        if (!Object.hasOwn(smelting, result.name) && result.name !== "charcoal")
-          throw Error("furnace in use");
+        if (result.name !== output) {
+          if (ownedBatch) throw Error("furnace occupied");
+          throw Error("furnace in use: " + result.name);
+        }
         await furnace.takeOutput();
         return;
       }
@@ -882,14 +1284,16 @@ export class Skills {
         await delay(2400);
         return;
       }
+      const baseFuel = [
+        ...guidance.fuelCandidates,
+        "coal",
+        "charcoal",
+        ...["jungle", "oak", "spruce", "birch", "acacia", "dark_oak"].flatMap(
+          (w) => [w + "_planks", w + "_log", w + "_door"],
+        ),
+      ];
       const fuel =
-        [
-          "coal",
-          "charcoal",
-          ...["jungle", "oak", "spruce", "birch", "acacia", "dark_oak"].flatMap(
-            (w) => [w + "_planks", w + "_log", w + "_door"],
-          ),
-        ].find(
+        [...new Set(baseFuel)].find(
           (name) =>
             (!ownedBatch || !name.endsWith("_door")) && this.count(name) > 0,
         ) ?? (!ownedBatch && this.count("stick") >= 2 ? "stick" : undefined);
@@ -897,7 +1301,7 @@ export class Skills {
         throw Error("empty furnace");
       if (!active && !this.count(input)) missing = input;
       else if (!furnace.fuelItem() && !furnace.fuel && !fuel)
-        missing = this.wood + "_planks";
+        missing = guidance.rawFuel ?? this.wood + "_planks";
       else {
         if (!active)
           await furnace.putInput(b.registry.itemsByName[input].id, null, 1);
@@ -922,7 +1326,28 @@ export class Skills {
       await furnace.close();
     }
     this.check();
-    return missing === input ? this.collect(input) : this.craft(missing);
+    if (missing === input) {
+      if (collectableRaw(input)) return this.collect(input);
+      if (b.registry.itemsByName[input]) {
+        const inputQuery = recipeQueryFor(b, input);
+        if (
+          inputQuery.recipes.some(
+            (recipe) => recipe.kind === "craft" || recipe.kind === "smelt",
+          )
+        )
+          return this.craft(input);
+      }
+      try {
+        return await this.collect(input);
+      } catch (error) {
+        if (!/not a raw material/.test(String(error))) throw error;
+        throw recipeFailure(output, {
+          code: "unavailable_ingredient",
+          message: "missing smelt input " + input,
+        });
+      }
+    }
+    return collectableRaw(missing) ? this.collect(missing) : this.craft(missing);
   }
   async settleCursor() {
     const b = this.b;
@@ -973,10 +1398,11 @@ export class Skills {
   }
   async craft(name: string): Promise<void> {
     if (name === "white_wool") { await this.gatherWool(); return; }
-    if (Object.hasOwn(smelting, name)) return this.smelt(name, smelting[name]);
     const b = this.b;
     const info = b.registry.itemsByName[name];
-    if (!info) throw Error("unknown recipe");
+    if (!info)
+      throw new RecipeError("unknown_item", "unknown recipe " + name, { item: name });
+    const query = recipeQueryFor(b, name);
     const flexible: Record<string, number> = {
       chest: 8,
       crafting_table: 4,
@@ -988,6 +1414,64 @@ export class Skills {
       Object.hasOwn(flexible, name) && this.choosePlanks
         ? this.choosePlanks(flexible[name])
         : this.wood + "_planks";
+    const preferred = [
+      ...new Set([
+        planks,
+        this.wood + "_planks",
+        this.wood + "_log",
+        "stick",
+        "cobblestone",
+      ]),
+    ];
+
+    // Dynamic smelting: let the versioned planner choose between a smelt and
+    // a craft, select the concrete input, and expose the next prerequisite.
+    const smeltPatterns = query.recipes.filter((recipe) => recipe.kind === "smelt");
+    if (smeltPatterns.length) {
+      const smeltNames = new Set<string>([name]);
+      for (const pattern of smeltPatterns)
+        for (const group of pattern.ingredientGroups)
+          for (const alternative of group.alternatives)
+            smeltNames.add(alternative);
+      const stock = this.recipeStock(smeltNames);
+      const planStock = { ...stock };
+      delete planStock[name];
+      const plan = planRecipesFor(b, name, 1, planStock, {
+        prefer: preferred,
+      });
+      if (plan.ok) {
+        const first = plan.steps[0];
+        if (first && first.item !== name) {
+          await this.executePlanStep(first);
+          return;
+        }
+        if (first && first.item === name && first.kind === "smelt") {
+          const input =
+            Object.keys(first.ingredients)
+              .sort()
+              .find((item) => first.ingredients[item] > 0) ?? "";
+          if (!input)
+            throw recipeFailure(name, {
+              code: "missing_recipe",
+              message: "smelt plan has no input",
+            });
+          return this.smelt(name, input);
+        }
+      } else if (!query.recipes.some((recipe) => recipe.kind === "craft")) {
+        throw recipeFailure(name, plan.errors[0]);
+      }
+    } else if (Object.hasOwn(smelting, name)) {
+      return this.smelt(name, smelting[name]);
+    }
+
+    if (!query.recipes.some((recipe) => recipe.kind === "craft")) {
+      if (!query.recipes.length) throw recipeFailure(name, query.error);
+      throw recipeFailure(name, {
+        code: "missing_recipe",
+        message: "no crafting recipe for " + name,
+      });
+    }
+
     const parts: Record<string, Record<string, number>> = {
       stick: { [planks]: 2 },
       crafting_table: { [planks]: 4 },
@@ -1029,45 +1513,51 @@ export class Skills {
       diamond_helmet: { diamond: 5 },
       glass_pane: { glass: 6 },
     };
-    const tableNeeded = [
-      "chest",
-      "furnace",
-      "wooden_pickaxe",
-      "wooden_sword",
-      "wooden_shovel",
-      "wooden_axe",
-      "stone_pickaxe",
-      "stone_axe",
-      "stone_sword",
-      "stone_shovel",
-      "iron_pickaxe",
-      "iron_axe",
-      "iron_shovel",
-      "iron_hoe",
-      "iron_helmet",
-      "iron_chestplate",
-      "iron_leggings",
-      "iron_boots",
-      "diamond_pickaxe",
-      "iron_sword",
-      "diamond_sword",
-      "diamond_axe",
-      "diamond_shovel",
-      "diamond_hoe",
-      "diamond_chestplate",
-      "diamond_leggings",
-      "diamond_boots",
-      "diamond_helmet",
-      "bucket",
-      "ladder",
-      "glass_pane",
-      "wooden_hoe",
-      "stone_hoe",
-      "bread",
-      "white_bed",
-      "shears",
-      this.wood + "_door",
-    ].includes(name);
+    const tableNeeded =
+      [
+        "chest",
+        "furnace",
+        "wooden_pickaxe",
+        "wooden_sword",
+        "wooden_shovel",
+        "wooden_axe",
+        "stone_pickaxe",
+        "stone_axe",
+        "stone_sword",
+        "stone_shovel",
+        "iron_pickaxe",
+        "iron_axe",
+        "iron_shovel",
+        "iron_hoe",
+        "iron_helmet",
+        "iron_chestplate",
+        "iron_leggings",
+        "iron_boots",
+        "diamond_pickaxe",
+        "iron_sword",
+        "diamond_sword",
+        "diamond_axe",
+        "diamond_shovel",
+        "diamond_hoe",
+        "diamond_chestplate",
+        "diamond_leggings",
+        "diamond_boots",
+        "diamond_helmet",
+        "bucket",
+        "ladder",
+        "glass_pane",
+        "wooden_hoe",
+        "stone_hoe",
+        "bread",
+        "white_bed",
+        "shears",
+        this.wood + "_door",
+      ].includes(name) ||
+      query.recipes.some(
+        (recipe) =>
+          recipe.kind === "craft" &&
+          (recipe.requiresTable || recipe.station === "crafting_table"),
+      );
     let table: Vec3 | undefined;
     if (tableNeeded && this.timberCabin && !this.workbench)
       throw Error("no free workbench site");
@@ -1093,32 +1583,97 @@ export class Skills {
         await this.go(new goals.GoalNear(...xyz(t), 3));
       return this.place(t, "crafting_table");
     }
+
     const bench = table ? b.blockAt(table) : null;
-    const recipe = b.recipesFor(info.id, null, 1, bench)[0];
-    if (recipe) {
-      if (bench && bench.name !== "crafting_table")
-        throw Error("invalid table");
-      if (table) {
-        await this.approach(table, 3.5);
-        if (this.read(table) !== "crafting_table")
-          throw Error("workbench changed");
+    const directRecipe =
+      typeof b.recipesFor === "function"
+        ? b.recipesFor(info.id, null, 1, bench)?.[0]
+        : undefined;
+    let candidates: BotRecipeLike[] = [];
+    if (!directRecipe && typeof b.recipesAll === "function") {
+      try {
+        candidates = (b.recipesAll(info.id, null, bench) ?? []).filter(
+          (recipe) => !recipe.requiresTable || !!bench,
+        );
+      } catch {
+        candidates = [];
       }
-      this.check();
-      if (bench && table) await this.craftAtBench(recipe, table, name);
-      else await b.craft(recipe, 1);
-      await delay(400);
-      await this.settleCursor();
+    }
+    const extraNames = new Set<string>();
+    for (const pattern of query.recipes)
+      for (const group of pattern.ingredientGroups)
+        for (const alternative of group.alternatives)
+          extraNames.add(alternative);
+    for (const item of Object.keys(parts[name] ?? {})) extraNames.add(item);
+    if (directRecipe)
+      for (const item of Object.keys(recipeIngredientCounts(b, directRecipe)))
+        extraNames.add(item);
+    for (const recipe of candidates)
+      for (const item of Object.keys(recipeIngredientCounts(b, recipe)))
+        extraNames.add(item);
+    const stock = this.recipeStock(extraNames);
+    if (directRecipe) {
+      await this.performCraftRecipe(b, directRecipe, name, table, bench);
       return;
     }
-    if (name.endsWith("_planks"))
-      return this.collect(name.replace("_planks", "_log"));
-    for (const [item, n] of Object.entries(parts[name] ?? {})) {
-      if (this.count(item) < n)
-        return Object.hasOwn(ores, item)
-          ? this.collect(item)
-          : this.craft(item);
+    const chosen = this.pickCraftRecipe(b, candidates, stock, preferred);
+    const chosenMissing = chosen
+      ? missingRecipeIngredients(recipeIngredientCounts(b, chosen), stock)
+      : [];
+    if (chosen && chosenMissing.length === 0) {
+      await this.performCraftRecipe(b, chosen, name, table, bench);
+      return;
     }
-    throw Error("recipe unavailable " + name);
+
+    const planStock = { ...stock };
+    delete planStock[name];
+    const plan = planRecipesFor(b, name, 1, planStock, { prefer: preferred });
+    if (!plan.ok) throw recipeFailure(name, plan.errors[0]);
+    const firstStep = plan.steps[0];
+    if (firstStep && firstStep.item !== name) {
+      await this.executePlanStep(firstStep);
+      return;
+    }
+    if (firstStep && firstStep.item === name && firstStep.kind === "smelt") {
+      const input =
+        Object.keys(firstStep.ingredients)
+          .sort()
+          .find((item) => firstStep.ingredients[item] > 0) ?? "";
+      if (!input)
+        throw recipeFailure(name, {
+          code: "missing_recipe",
+          message: "smelt plan has no input",
+        });
+      return this.smelt(name, input);
+    }
+    if (chosen && chosenMissing.length) {
+      await this.acquireCraftPrerequisite(chosenMissing[0].item);
+      return;
+    }
+    const missingRaw = Object.entries(plan.raw)
+      .filter(
+        ([item, need]) =>
+          need > 0 && item !== name && (stock[item] ?? 0) < need,
+      )
+      .sort(([a], [c]) => a.localeCompare(c));
+    if (missingRaw.length) {
+      await this.acquireCraftPrerequisite(missingRaw[0][0]);
+      return;
+    }
+    if (typeof b.recipesAll !== "function") {
+      if (name.endsWith("_planks"))
+        return this.collect(name.replace("_planks", "_log"));
+      for (const [item, n] of Object.entries(parts[name] ?? {})) {
+        if (this.count(item) < n)
+          return Object.hasOwn(ores, item)
+            ? this.collect(item)
+            : this.craft(item);
+      }
+    }
+    throw recipeFailure(name, {
+      code: "missing_recipe",
+      message: "no concrete crafting recipe available",
+    });
   }
   async step(j: Job, save: () => void): Promise<boolean> {
     this.check();

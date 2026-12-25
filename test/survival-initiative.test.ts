@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Survival } from "../src/survival.ts";
+import { Vec3 } from "vec3";
+import { Survival, quarryOreDrops } from "../src/survival.ts";
 import { pantryTransfer } from "../src/survival-policy.ts";
 import { Store } from "../src/store.ts";
 import { pos } from "../src/world.ts";
@@ -134,6 +135,161 @@ test("owner jobs precede reserve deposits, cancellation does not become a farm f
   assert.equal(life.lowStockUntil, 0);
   assert.equal(db.recent().length, 0);
   db.db.close();
+});
+
+function quarryRig(ore: string, loot: string, pickaxe: string, pickTier: number) {
+  const quarry: [number, number, number] = [10, 65, 10];
+  const start = pos(quarry).offset(0, 0, 1);
+  const target = pos(quarry).offset(0, 2, 0);
+  const blocks = new Map<string, string>([
+    [target.toString(), ore],
+    [pos(quarry).toString(), "air"],
+    [pos(quarry).offset(0, 1, 0).toString(), "air"],
+    [start.toString(), "air"],
+    [start.minus(new Vec3(0, 1, 0)).toString(), "stone"],
+  ]);
+  const counts: Record<string, number> = {};
+  const entities: any[] = [];
+  let dug = 0;
+  const equipped: string[] = [];
+  const bot = {
+    game: { dimension: "overworld" },
+    time: { day: 1, timeOfDay: 4000 },
+    health: 20,
+    food: 20,
+    entity: { position: pos(quarry).offset(0, 0, 2) },
+    pathfinder: {
+      movements: { allowSprinting: false },
+      bestHarvestTool: () => null,
+    },
+    inventory: {
+      items: () => [
+        {
+          name: pickaxe,
+          type: pickTier,
+          count: 1,
+          stackSize: 1,
+          maxDurability: 131,
+          durabilityUsed: 0,
+        },
+      ],
+    },
+    blockAt: (p: Vec3) => {
+      const name = blocks.get(p.toString()) ?? "air";
+      return {
+        name,
+        position: p,
+        boundingBox: name === "air" ? "empty" : "block",
+        canHarvest: (type: number) =>
+          type === pickTier && (ore !== "coal_ore" ? type >= 2 : true),
+      };
+    },
+    equip: async (item: { name: string }) => {
+      equipped.push(item.name);
+      (bot as any).heldItem = item;
+    },
+    canDigBlock: () => true,
+    dig: async (block: { position: Vec3; name: string }) => {
+      dug++;
+      blocks.set(block.position.toString(), "air");
+      entities.push({
+        name: "item",
+        isValid: true,
+        id: dug,
+        position: block.position.offset(0.5, 0.15, 0.5),
+        getDroppedItem: () => ({ name: loot }),
+      });
+    },
+    nearestEntity: (ok: (e: any) => boolean) =>
+      entities.find((e) => e.isValid && ok(e)) ?? null,
+  };
+  const skills = {
+    b: bot,
+    z: {
+      travel: [0, 55, 0, 20, 80, 20],
+      mine: [0, 55, 0, 20, 80, 20],
+      build: [0, 55, 0, 20, 80, 20],
+      home: [10, 65, 12] as [number, number, number],
+      dimension: "overworld",
+    },
+    check: () => {},
+    read: (p: Vec3) => blocks.get(p.toString()) ?? "air",
+    count: (name: string) => counts[name] ?? 0,
+    go: async (goal: any) => {
+      bot.entity.position = new Vec3(goal.x, goal.y, goal.z);
+      for (const e of entities) {
+        if (
+          e.isValid &&
+          e.position.distanceTo(bot.entity.position) < 2
+        ) {
+          const name = e.getDroppedItem().name;
+          counts[name] = (counts[name] ?? 0) + 1;
+          e.isValid = false;
+        }
+      }
+    },
+    approach: async () => {},
+    equip: bot.equip,
+  };
+  const db = new Store(":memory:");
+  const life = new Survival(
+    skills as unknown as Skills,
+    {
+      shelter: [10, 65, 12],
+      farm: [],
+      bench: [10, 65, 12],
+      chest: [10, 65, 12],
+      furnace: [10, 65, 12],
+      quarry,
+    },
+    db,
+  );
+  return {
+    life,
+    db,
+    blocks,
+    target,
+    counts,
+    skills,
+    equipped,
+    dug: () => dug,
+  };
+}
+
+test("quarry refuses ore without a harvestable pick and collects real ore drops", async () => {
+  assert.deepEqual(quarryOreDrops, {
+    coal_ore: "coal",
+    deepslate_coal_ore: "coal",
+    copper_ore: "raw_copper",
+    deepslate_copper_ore: "raw_copper",
+    iron_ore: "raw_iron",
+    deepslate_iron_ore: "raw_iron",
+  });
+  const weak = quarryRig("iron_ore", "raw_iron", "wooden_pickaxe", 1);
+  try {
+    await assert.rejects(weak.life.quarry(), /better pickaxe required/);
+    assert.equal(weak.dug(), 0);
+    assert.equal(weak.blocks.get(weak.target.toString()), "iron_ore");
+    assert.deepEqual(weak.equipped, []);
+  } finally {
+    weak.db.db.close();
+  }
+  for (const [ore, loot, pickaxe, tier] of [
+    ["iron_ore", "raw_iron", "stone_pickaxe", 2],
+    ["copper_ore", "raw_copper", "stone_pickaxe", 2],
+    ["coal_ore", "coal", "wooden_pickaxe", 1],
+  ] as const) {
+    const rig = quarryRig(ore, loot, pickaxe, tier);
+    try {
+      assert.equal(await rig.life.quarry(), true);
+      assert.equal(rig.dug(), 1);
+      assert.equal(rig.blocks.get(rig.target.toString()), "air");
+      assert.equal(rig.counts[loot], 1);
+      assert.deepEqual(rig.equipped, [pickaxe]);
+    } finally {
+      rig.db.db.close();
+    }
+  }
 });
 
 test("iron progression waits for provisions, works in daylight and equips a crafted chestplate", async () => {

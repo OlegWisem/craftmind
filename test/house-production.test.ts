@@ -18,6 +18,16 @@ test("workbench recipes are valid for the installed game including tagged planks
   }
   assert.ok(tested.length>80);
 });
+test("accent wood and deepslate tile recipes are included without changing other yields",()=>{
+  const accent=houseRecipes("spruce","dark_oak");
+  assert.deepEqual(productionBill({dark_oak_planks:1,deepslate_tile_stairs:4}, {}, accent).raw,{
+    dark_oak_log:1,
+    cobbled_deepslate:8,
+  });
+  assert.ok(accent.deepslate_tiles);
+  assert.ok(accent.deepslate_tile_slab);
+  assert.ok(accent.deepslate_tile_wall);
+});
 test("roof quantities use actual shaped yields including partial batches",()=>{
   const goal={cobbled_deepslate:124,cobbled_deepslate_stairs:86,cobbled_deepslate_slab:4};
   assert.deepEqual(productionBill(goal,{},recipes).raw,{cobbled_deepslate:259});

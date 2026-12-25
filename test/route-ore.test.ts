@@ -98,3 +98,56 @@ test("nearby coal and harvestable gold are reserve cargo, copper is passed", () 
   assert.deepEqual(routeOre(feet, "iron", reserves, read, (p) => !p.equals(gold)), coal);
   assert.equal(routeOre(feet, "iron", reserves, read, (p) => p.equals(copper)), undefined);
 });
+
+test("stone and custom block targets work without changing ore priority", () => {
+  const stone = feet.offset(0, 0, 1);
+  const deepslate = feet.offset(1, 0, 0);
+  const diamond = feet.offset(1, 1, 1);
+  const log = feet.offset(-1, 0, 1);
+  const read = view(
+    [stone, "stone"],
+    [deepslate, "deepslate"],
+    [diamond, "deepslate_diamond_ore"],
+    [log, "oak_log"],
+  );
+  assert.deepEqual(
+    routeOre(feet, "stone", noReserves, read, (p) => p.equals(stone)),
+    stone,
+  );
+  assert.deepEqual(
+    routeOre(feet, "stone", noReserves, read, (p) => p.equals(deepslate)),
+    deepslate,
+  );
+  assert.deepEqual(
+    routeOre(feet, "iron", noReserves, read, () => true),
+    diamond,
+  );
+  // A predicate/exact-name target matches only its own blocks, not diamonds.
+  assert.deepEqual(
+    routeOre(feet, "oak_log", noReserves, read, () => true),
+    log,
+  );
+  assert.deepEqual(
+    routeOre(feet, (name) => name.endsWith("_log"), noReserves, read, () => true),
+    log,
+  );
+  assert.equal(
+    routeOre(feet, "birch_log", noReserves, read, () => true),
+    undefined,
+  );
+  let seenPosition: Vec3 | undefined;
+  assert.deepEqual(
+    routeOre(
+      feet,
+      (name, p) => {
+        if (name === "oak_log") seenPosition = p;
+        return name === "oak_log";
+      },
+      noReserves,
+      read,
+      () => true,
+    ),
+    log,
+  );
+  assert.deepEqual(seenPosition, log);
+});

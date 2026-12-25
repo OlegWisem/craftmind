@@ -2,6 +2,7 @@ import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
 import type pf from "mineflayer-pathfinder";
 import { setTimeout as delay } from "node:timers/promises";
+import type { ControlLease } from "./supervisor.ts";
 
 export const walkPauses = new WeakMap<
   Bot,
@@ -14,6 +15,13 @@ export type WalkOptions = {
   // Total A* search budget for a complete path before giving up.
   searchMs?: number;
   stop?: () => boolean;
+  // Extra synchronous hook checked alongside the required check callback.
+  check?: () => void;
+  // Cancel the walk promptly and release movement controls.
+  signal?: AbortSignal;
+  // Optional control lease: stale/aborted leases stop the walk; a held lease
+  // pauses movement until resumed (or fails if invalidated while held).
+  lease?: ControlLease;
   // Prune unsafe edges during A*. acceptPath still validates the final route.
   canStep?: (from: pf.Move, to: pf.Move) => boolean;
   // Require a complete, verified path on every attempt, including replans.
@@ -39,6 +47,86 @@ function angleDiff(a: number, b: number) {
   if (d > Math.PI) d -= Math.PI * 2;
   if (d < -Math.PI) d += Math.PI * 2;
   return d;
+}
+
+// Blocks that hurt, drown or trap the bot while walking. Keep one predicate
+// for dry/safe ground checks, path acceptance and block-update invalidation so
+// cactus, berry bushes, fire, campfires, bubble columns and powder snow are
+// classified consistently.
+const HAZARDOUS_BLOCK =
+  /^(?:water|flowing_water|lava|flowing_lava|bubble_column|powder_snow|magma_block|cactus|sweet_berry_bush|.*fire)$/;
+
+export function isHazardousBlock(
+  block: string | { name?: string } | null | undefined,
+) {
+  const name = typeof block === "string" ? block : block?.name;
+  return !!name && HAZARDOUS_BLOCK.test(name);
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason = signal.reason as unknown;
+  if (reason instanceof Error) return reason;
+  if (
+    reason &&
+    typeof reason === "object" &&
+    (reason as { name?: string }).name === "AbortError"
+  )
+    return reason as Error;
+  const error = new Error(
+    reason === undefined ? "walk aborted" : "walk aborted: " + String(reason),
+  );
+  error.name = "AbortError";
+  return error;
+}
+
+function combineSignals(...signals: (AbortSignal | undefined)[]) {
+  const active = signals.filter((signal): signal is AbortSignal => !!signal);
+  if (!active.length) return undefined;
+  return active.length === 1 ? active[0] : AbortSignal.any(active);
+}
+
+async function delayOrAbort(ms: number, signal?: AbortSignal) {
+  if (!signal) return delay(ms);
+  if (signal.aborted) throw abortError(signal);
+  try {
+    await delay(ms, undefined, { signal });
+  } catch (error) {
+    if (signal.aborted) throw abortError(signal);
+    throw error;
+  }
+}
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 /** Yaw toward the next path node. When a node is nearly directly below or
@@ -94,6 +182,7 @@ export async function face(b: Bot, yaw: number, pitch = 0) {
 }
 
 class WalkStall extends Error {}
+class WalkReplan extends Error {}
 
 // Match the start node used by pathfinder itself. On farmland and other
 // non-full blocks the feet are slightly above the floored block; pathfinder
@@ -126,12 +215,19 @@ async function walkNode(
   stop?: () => boolean,
   sprint = false,
   next?: { x: number; y: number; z: number },
+  control?: { signal?: AbortSignal; lease?: ControlLease },
 ) {
   let best = Number.POSITIVE_INFINITY;
   let bestAt = Date.now();
   const started = Date.now();
+  const signal = control?.signal;
   while (true) {
     check();
+    if (control?.lease?.held) {
+      b.clearControlStates();
+      await raceAbort(control.lease.checkpoint(), signal);
+      check();
+    }
     if (stop?.()) throw Error("walk stopped");
     const p = b.entity.position;
     const climbable = (name?: string) => name === "ladder" || name === "vine";
@@ -172,7 +268,7 @@ async function walkNode(
       b.setControlState("sprint", false);
       b.setControlState("forward", false);
       b.setControlState("jump", true);
-      await delay(50);
+      await delayOrAbort(50, signal);
       continue;
     }
     // Turn only with firm footing. While falling keep the current heading
@@ -184,9 +280,9 @@ async function walkNode(
       Math.abs(angleDiff(yaw, b.entity.yaw)) > 0.12
     ) {
       b.clearControlStates();
-      await delay(100);
+      await delayOrAbort(100, signal);
       await b.look(yaw, 0, true);
-      await delay(60);
+      await delayOrAbort(60, signal);
       best = Number.POSITIVE_INFINITY;
       bestAt = Date.now();
       continue;
@@ -208,7 +304,7 @@ async function walkNode(
       b.setControlState("sprint", false);
       b.setControlState("jump", false);
       b.setControlState("forward", false);
-      await delay(50);
+      await delayOrAbort(50, signal);
       continue;
     }
     // Descending a full block: sneak up to the edge, then take a short
@@ -233,7 +329,7 @@ async function walkNode(
         b.setControlState("sprint", false);
         b.setControlState("jump", false);
         b.setControlState("forward", true);
-        await delay(50);
+        await delayOrAbort(50, signal);
         continue;
       }
       if (Date.now() - bestAt > 2500) stall();
@@ -241,9 +337,9 @@ async function walkNode(
       b.setControlState("sprint", false);
       b.setControlState("jump", false);
       b.setControlState("forward", true);
-      await delay(45);
+      await delayOrAbort(45, signal);
       b.setControlState("forward", false);
-      await delay(35);
+      await delayOrAbort(35, signal);
       continue;
     }
     if (Date.now() - bestAt > 1400) stall();
@@ -268,7 +364,7 @@ async function walkNode(
     );
     b.setControlState("jump", !!jump);
     b.setControlState("forward", true);
-    await delay(50);
+    await delayOrAbort(50, signal);
   }
 }
 
@@ -289,8 +385,10 @@ export function groundStep(b: Bot): NonNullable<WalkOptions["canStep"]> {
   const known = new Map<string, boolean>();
   const open = (p: Vec3) => b.blockAt(p, false)?.boundingBox === "empty";
   const safe = (p: Vec3) => {
-    for (const q of [p, p.offset(0, -1, 0)])
-      if (/^(water|lava|powder_snow|magma_block|cactus|sweet_berry_bush|.*fire)$/.test(b.blockAt(q, false)?.name ?? "water")) return false;
+    for (const q of [p, p.offset(0, -1, 0)]) {
+      const block = b.blockAt(q, false);
+      if (!block || isHazardousBlock(block.name ?? "water")) return false;
+    }
     return [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([x, z]) =>
       ![0, -1, -2, -3, -4].every((y) => open(p.offset(x, y, z))));
   };
@@ -331,6 +429,7 @@ async function settleForPath(
   stop: (() => boolean) | undefined,
   urgent: boolean,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) {
   const speed = () => {
     const v = (
@@ -350,7 +449,7 @@ async function settleForPath(
     check();
     if (stop?.()) throw Error("walk stopped");
     if (settled()) return;
-    await delay(25);
+    await delayOrAbort(25, signal);
   }
 }
 
@@ -362,6 +461,66 @@ export async function walkGoal(
 ) {
   let deadline = Date.now() + (opts.timeoutMs ?? 30000);
   let attempts = 0;
+  let replans = 0;
+  const signal = combineSignals(opts.signal, opts.lease?.signal);
+  let activeRoute:
+    | { path: readonly pf.Move[]; from: number }
+    | undefined;
+  let invalidRoute: string | undefined;
+  const onBlockUpdate = (oldBlock: unknown, newBlock: unknown) => {
+    if (!activeRoute || invalidRoute) return;
+    const next = newBlock as
+      | { name?: string; position?: { x: number; y: number; z: number } }
+      | null
+      | undefined;
+    const previous = oldBlock as
+      | { name?: string; position?: { x: number; y: number; z: number } }
+      | null
+      | undefined;
+    const position = next?.position ?? previous?.position;
+    if (!position) return;
+    const x = Math.floor(position.x);
+    const y = Math.floor(position.y);
+    const z = Math.floor(position.z);
+    for (
+      let index = activeRoute.from;
+      index < activeRoute.path.length;
+      index++
+    ) {
+      const node = activeRoute.path[index];
+      const nx = Math.floor(node.x);
+      const ny = Math.floor(node.y);
+      const nz = Math.floor(node.z);
+      // The path cell, headroom and support block all affect the step.
+      if (x === nx && z === nz && (y === ny - 1 || y === ny || y === ny + 1)) {
+        const name = next?.name ?? previous?.name;
+        invalidRoute =
+          `block update at ${x},${y},${z} invalidates node ${index}` +
+          (isHazardousBlock(name) ? ` (${name})` : "");
+        return;
+      }
+    }
+  };
+  const events = b as unknown as {
+    on?: (event: string, listener: (...args: unknown[]) => void) => void;
+    off?: (event: string, listener: (...args: unknown[]) => void) => void;
+    removeListener?: (
+      event: string,
+      listener: (...args: unknown[]) => void,
+    ) => void;
+  };
+  const listening = typeof events.on === "function";
+  if (listening) events.on?.("blockUpdate", onBlockUpdate);
+  const checkAbort = () => {
+    if (signal?.aborted) throw abortError(signal);
+    if (invalidRoute) throw new WalkReplan(invalidRoute);
+  };
+  const checkAll = () => {
+    check();
+    opts.check?.();
+    opts.lease?.check();
+    checkAbort();
+  };
   try {
     const atGoal = () => {
       const p = b.entity.position.floored();
@@ -370,18 +529,26 @@ export async function walkGoal(
       return !start.equals(p) && goal.isEnd(start as unknown as pf.Move);
     };
     while (true) {
-      check();
+      checkAll();
       if (opts.stop?.()) throw Error("walk stopped");
       if (atGoal()) {
         return;
       }
       if (Date.now() > deadline) throw Error("path timeout");
+      if (opts.lease?.held) {
+        b.clearControlStates();
+        await raceAbort(opts.lease.checkpoint(), signal);
+        checkAll();
+      }
+      activeRoute = undefined;
+      invalidRoute = undefined;
       await settleForPath(
         b,
-        check,
+        checkAll,
         opts.stop,
         !!opts.urgent,
         Math.min(1200, Math.max(0, deadline - Date.now())),
+        signal,
       );
       const finder = b.pathfinder;
       let movements = finder.movements;
@@ -419,8 +586,8 @@ export async function walkGoal(
         )) {
           result = step.result;
           if (result.status !== "partial") break;
-          await delay(1);
-          check();
+          await delayOrAbort(1, signal);
+          checkAll();
           if (opts.stop?.()) throw Error("walk stopped");
           if (Date.now() >= until) throw Error("path timeout");
           if (b.entity.position.distanceTo(origin) > 0.4) {
@@ -444,8 +611,11 @@ export async function walkGoal(
       }
       result.path = result.path.map((node) => passagePosition(b, node));
       if (opts.acceptPath && !opts.acceptPath(result.path)) throw Error("path rejected");
+      activeRoute = { path: result.path, from: 0 };
+      invalidRoute = undefined;
       try {
         for (let i = 0; i < result.path.length; i++) {
+          activeRoute.from = i;
           let node = result.path[i];
           // On validated flat paths, hold the sprint key through a straight
           // run instead of braking at every block. Corners keep exact nodes.
@@ -465,48 +635,71 @@ export async function walkGoal(
           }
           const pause = !opts.urgent && walkPauses.get(b)?.();
           if (pause && b.entity.onGround && !b.controlState.sneak) {
-            check();
+            checkAll();
             const start = Date.now();
             b.clearControlStates();
-            await delay(180);
-            check();
-            await pause();
+            await delayOrAbort(180, signal);
+            checkAll();
+            await raceAbort(pause(), signal);
             deadline += Date.now() - start;
-            check();
+            checkAll();
           }
           const corner = attempts ? aroundCorner(b, node) : undefined;
           const move = (p: Vec3) => ({ x: p.x, y: p.y, z: p.z, toBreak: [], toPlace: [] }) as unknown as pf.Move;
           if (corner && (!opts.canStep || opts.canStep(move(b.entity.position.floored()), move(corner.floored()))))
-            await walkNode(b, corner, check, deadline, opts.stop, false, node);
+            await walkNode(b, corner, checkAll, deadline, opts.stop, false, node, {
+              signal,
+              lease: opts.lease,
+            });
           await walkNode(
             b,
             node,
-            check,
+            checkAll,
             deadline,
             opts.stop,
             opts.sprint,
             result.path[i + 1],
+            { signal, lease: opts.lease },
           );
           if (goal.isEnd(b.entity.position.floored() as unknown as pf.Move)) {
+            activeRoute = undefined;
             return;
           }
         }
+        activeRoute = undefined;
       } catch (error) {
+        activeRoute = undefined;
+        if (error instanceof WalkReplan) {
+          if (++replans > 24) throw error;
+          invalidRoute = undefined;
+          opts.log?.("REPLAN", error.message, b.entity.position.toString());
+          b.clearControlStates();
+          await delayOrAbort(60, signal);
+          continue;
+        }
         const message = String(error);
         // Never retry an exception from the caller's safety/abort checks.
         if (!(error instanceof WalkStall) || Date.now() > deadline) throw error;
         if (++attempts > 4) throw error;
+        invalidRoute = undefined;
         opts.log?.("REPATH", message, b.entity.position.toString());
         b.clearControlStates();
-        await delay(160);
+        await delayOrAbort(160, signal);
         continue;
       }
       if (++attempts > 6)
         throw Error("movement stalled at " + b.entity.position);
       b.clearControlStates();
-      await delay(80);
+      await delayOrAbort(80, signal);
     }
   } finally {
+    activeRoute = undefined;
+    invalidRoute = undefined;
+    if (listening) {
+      if (typeof events.off === "function")
+        events.off("blockUpdate", onBlockUpdate);
+      else events.removeListener?.("blockUpdate", onBlockUpdate);
+    }
     b.clearControlStates();
   }
 }

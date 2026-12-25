@@ -24,7 +24,8 @@ function player() {
     },
   }) as unknown as Bot;
   return { bot, bread: bot.inventory.items()[0], bites: () => bites,
-    finish: () => finish(), fail: () => cancel(new Error("cancelled")) };
+    finish: () => { bot.food = 20; finish(); },
+    fail: () => cancel(new Error("cancelled")) };
 }
 
 test("guard, manual and workshop meals share a single consume, including after cancellation", async () => {
@@ -39,16 +40,15 @@ test("guard, manual and workshop meals share a single consume, including after c
   assert.equal(await one, false);
   assert.equal(await two, false);
   await auto;
-  assert.ok(eating(p.bot));
-  assert.equal(await eatOnce(p.bot, p.bread), false);
-  p.fail();
-  await new Promise((ok) => setImmediate(ok));
+  // Interrupting releases the shared lock immediately; a new meal can start
+  // while the cancelled Mineflayer consume promise is still settling.
   assert.equal(eating(p.bot), false);
   const next = eatOnce(p.bot, p.bread);
   await new Promise((ok) => setImmediate(ok));
+  assert.equal(p.bites(), 2);
   p.finish();
   assert.equal(await next, true);
-  assert.equal(p.bites(), 2);
+  assert.equal(eating(p.bot), false);
   watch.close();
 });
 

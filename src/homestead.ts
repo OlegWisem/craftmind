@@ -9,7 +9,7 @@ import { runtimePath } from "./runtime-state.ts";
 import { nearHouse } from "./house-clearance.ts";
 import { Life } from "./life.ts";
 import { guard as defend } from "./defense.ts";
-import { land, permitted, clearArea, trunk, soil } from "./land.ts";
+import { land, permitted, clearArea, soil, unsafeStand } from "./land.ts";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -57,6 +57,101 @@ const badSites = (): Point[] => existsSync(badSiteFile()) ? JSON.parse(readFileS
 /** Kept free of the permanent house: the cabin with its strips. */
 export const homeArea = (base: Vec3): Box => [base.x - 6, base.y - 12, base.z - 6, base.x + 10, base.y + 12, base.z + 14];
 
+/** All face/edge/corner-connected logs of the same species around a root.
+ * Covers 2x2 trunks, lateral/diagonal branches and adjacent trees while
+ * rejecting forbidden/outside pieces instead of cutting across a boundary. */
+export function connectedLogs(
+  root: Vec3,
+  name: string,
+  read: (p: Vec3) => string | undefined,
+  can: (p: Vec3) => boolean,
+  maxLogs = 48,
+) {
+  if (read(root) !== name || !can(root)) return [];
+  const out: Vec3[] = [];
+  const seen = new Set<string>([root.toString()]);
+  const queue: Vec3[] = [root];
+  while (queue.length) {
+    const v = queue.shift()!;
+    if (read(v) !== name || !can(v)) continue;
+    out.push(v);
+    if (out.length + queue.length > maxLogs) return [];
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dz = -1; dz <= 1; dz++) {
+          if (!dx && !dy && !dz) continue;
+          const n = v.offset(dx, dy, dz);
+          const key = n.toString();
+          if (seen.has(key)) continue;
+          if (
+            Math.abs(n.x - root.x) > 4 ||
+            Math.abs(n.z - root.z) > 4 ||
+            n.y < root.y - 2 ||
+            n.y > root.y + 24
+          )
+            continue;
+          if (read(n) !== name) continue;
+          seen.add(key);
+          if (!can(n)) continue;
+          queue.push(n);
+        }
+  }
+  // A same-species log just outside the bounded component means the tree was
+  // truncated (or a large structure is attached); reject it instead of
+  // leaving floating logs behind.
+  const chosen = new Set(out.map((v) => v.toString()));
+  for (const v of out)
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dz = -1; dz <= 1; dz++) {
+          if (!dx && !dy && !dz) continue;
+          const n = v.offset(dx, dy, dz);
+          if (read(n) === name && !chosen.has(n.toString()) && can(n))
+            return [];
+        }
+  return out;
+}
+
+/** Number of logs of `name` that can still fit in the current inventory. */
+export function logRoom(b: Bot, name: string) {
+  const items = b.inventory.items();
+  const stackSize =
+    b.registry?.itemsByName?.[name]?.stackSize ??
+    items.find((i) => i.name === name)?.stackSize ??
+    64;
+  const partial = items
+    .filter((i) => i.name === name)
+    .reduce(
+      (n, i) =>
+        n + Math.max(0, (i.stackSize ?? stackSize) - i.count),
+      0,
+    );
+  let empty = 0;
+  if (typeof b.inventory.emptySlotCount === "function")
+    empty = b.inventory.emptySlotCount();
+  else {
+    const slots = (
+      b.inventory as unknown as { slots?: unknown[] }
+    ).slots;
+    empty = Math.max(
+      0,
+      36 - (slots ? slots.filter(Boolean).length : items.length),
+    );
+  }
+  return partial + Math.max(0, empty) * stackSize;
+}
+
+/** Cut highest logs first, and among one layer the nearest to the player. */
+export function fellingOrder(logs: Vec3[], from: Vec3) {
+  return [...logs].sort(
+    (a, c) =>
+      c.y - a.y ||
+      a.distanceTo(from) - c.distanceTo(from) ||
+      a.x - c.x ||
+      a.z - c.z,
+  );
+}
+
 const stateFile = runtimePath("home.json");
 const woods = ["oak", "jungle", "acacia", "birch", "spruce", "dark_oak"];
 const { goals, Movements } = pf;
@@ -76,6 +171,7 @@ const plants = new Set([
 ]);
 const width = 5,
   length = 7;
+const up = new Vec3(0, 1, 0);
 
 type Site = { base: Point; marker: Point; wood: string; score: number; /** Work before building; gone once done. */ ground?: Ground; failures?: number };
 type Home = {
@@ -704,20 +800,37 @@ export class HomesteadBot {
         ...stairs(basePoint, design, !!h.timber),
       ].map((c) => pos(c.at).toString()),
     );
-    const plan = (p: Vec3) =>
-      trunk(
-        p,
-        name,
-        this.read,
-        (v) =>
-          inside(sk.z.travel, v) &&
-          !cabin.has(v.toString()) &&
-          permitted(zones, v, "forest"),
-        (v) => this.naturalTrunk(v, name),
+    const logId = b.registry.blocksByName[name]?.id;
+    if (logId == null) throw Error("unsupported tree " + species);
+    const room = logRoom(b, name);
+    if (room <= 0) throw Error("inventory full");
+    const canLog = (v: Vec3) =>
+      inside(sk.z.travel, v) &&
+      !cabin.has(v.toString()) &&
+      permitted(zones, v, "forest");
+    const naturalTree = (root: Vec3, column: Vec3[]) => {
+      if (this.naturalTrunk(root, name)) return true;
+      const tops = column
+        .filter(
+          (v) => !column.some((u) => u.equals(v.offset(0, 1, 0))),
+        )
+        .sort((a, c) => c.y - a.y)
+        .slice(0, 4);
+      return tops.some(
+        (v) => !v.equals(root) && this.naturalTrunk(v, name),
       );
+    };
+    const plan = (root: Vec3) => {
+      if (!soil.test(this.read(root.offset(0, -1, 0)) ?? "")) return [];
+      if (!canLog(root)) return [];
+      const component = connectedLogs(root, name, this.read, canLog);
+      if (!component.length) return [];
+      if (!naturalTree(root, component)) return [];
+      return fellingOrder(component, b.entity.position);
+    };
     const logs = b.findBlocks({
       point: b.entity.position,
-      matching: b.registry.blocksByName[name].id,
+      matching: logId,
       maxDistance: 256,
       count: 512,
       useExtraInfo: (block) => {
@@ -726,6 +839,7 @@ export class HomesteadBot {
           p.y >= h.site.base[1] - 25 &&
           inside(sk.z.travel, p) &&
           permitted(zones, p, "forest") &&
+          !cabin.has(p.toString()) &&
           soil.test(this.read(p.offset(0, -1, 0)) ?? "") &&
           (sk.skipped.get(p.toString()) ?? 0) <= Date.now()
         );
@@ -737,12 +851,24 @@ export class HomesteadBot {
     );
     console.log("TREES", logs.length);
     let p: Vec3 | undefined;
+    let column: Vec3[] = [];
     let paths = 0;
+    let considered = 0;
+    let roomBlocked = false;
+    const maxCandidates = 24;
     for (const root of logs) {
       sk.check();
-      const column = plan(root);
-      if (!column.length) {
+      if (considered >= maxCandidates || paths >= 8) break;
+      if ((sk.skipped.get(root.toString()) ?? 0) > Date.now()) continue;
+      considered++;
+      const planned = plan(root);
+      if (!planned.length) {
         console.log("TREE_SKIP", xyz(root), "plan");
+        continue;
+      }
+      if (planned.length > room) {
+        roomBlocked = true;
+        console.log("TREE_SKIP", xyz(root), "inventory");
         continue;
       }
       const goal = new goals.GoalNear(
@@ -751,20 +877,45 @@ export class HomesteadBot {
         root.z + 0.5,
         1.1,
       );
-      if (++paths > 8) break;
-      if (await sk.reachable(goal, true, 2500)) {
-        p = root;
-        break;
-      }
-      if (paths === 1 && await this.openTreeStand(sk, root, name)) {
-        if (await sk.reachable(goal, true, 2500)) {
-          p = root;
-          break;
+      paths++;
+      if (!(await sk.reachable(goal, true, 2500))) {
+        let opened = false;
+        if (paths === 1)
+          opened = await this.openTreeStand(sk, root, name);
+        if (!opened || !(await sk.reachable(goal, true, 2500))) {
+          console.log("TREE_SKIP", xyz(root), "path");
+          sk.skipped.set(root.toString(), Date.now() + 120000);
+          continue;
         }
       }
-      console.log("TREE_SKIP", xyz(root), "path");
-      sk.skipped.set(root.toString(), Date.now() + 120000);
+      try {
+        await sk.go(goal, 15000, 2500);
+        sk.check();
+        const fresh = plan(root);
+        if (!fresh.length) throw Error("tree changed");
+        if (fresh.length > logRoom(b, name))
+          throw Error("inventory full");
+        if (
+          fresh.some((v) => {
+            const block = b.blockAt(v);
+            return !block || block.name !== name || !canLog(v);
+          })
+        )
+          throw Error("whole tree not reachable");
+        p = root;
+        column = fresh;
+        break;
+      } catch (error) {
+        sk.check();
+        const reason = String(error);
+        if (/outside zone|stopped/.test(reason)) throw error;
+        console.log("TREE_SKIP", xyz(root), reason.slice(0, 60));
+        if (!/inventory full/.test(reason))
+          sk.skipped.set(root.toString(), Date.now() + 120000);
+        continue;
+      }
     }
+    if (!p && roomBlocked) throw Error("inventory full");
     if (!p && scout < 4) {
       const dirs = [
         [1, 0],
@@ -806,110 +957,269 @@ export class HomesteadBot {
       }
     }
     if (!p) throw Error("no isolated reachable tree in reviewed forest");
-    try {
-      await sk.go(
-        new goals.GoalNear(p.x + 0.5, p.y, p.z + 0.5, 1.1),
-        15000,
-        2500,
+    const root = p;
+    const dropStandSafe = (feet: Vec3) => {
+      if (!inside(sk.z.travel, feet)) return false;
+      if (!permitted(zones, feet, "forest")) return false;
+      if (!air(this.read(feet)) || !air(this.read(feet.offset(0, 1, 0))))
+        return false;
+      const floor = b.blockAt(feet.minus(up));
+      return (
+        !!floor &&
+        floor.boundingBox === "block" &&
+        !unsafeStand.test(floor.name)
       );
-      sk.check();
-      const aim = (v: Vec3) => {
-        const eye = b.entity.position.offset(0, 1.62, 0),
-          center = v.offset(0.5, 0.5, 0.5);
-        const dx = eye.x - center.x,
-          dz = eye.z - center.z;
-        return Math.abs(dx) > Math.abs(dz)
-          ? center.offset(Math.sign(dx) * 0.49, 0, 0)
-          : center.offset(0, 0, Math.sign(dz) * 0.49);
+    };
+    const standsForDrop = (drop: Vec3, from: Vec3) => {
+      const q = drop.floored();
+      const seen = new Set<string>();
+      const out: Vec3[] = [];
+      for (const dy of [0, -1, 1])
+        for (let dx = -1; dx <= 1; dx++)
+          for (let dz = -1; dz <= 1; dz++) {
+            const stand = q.offset(dx, dy, dz);
+            const key = stand.toString();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (
+              !dropStandSafe(stand) ||
+              Math.abs(stand.x + 0.5 - drop.x) > 1.4 ||
+              Math.abs(stand.z + 0.5 - drop.z) > 1.4 ||
+              Math.abs(stand.y + 0.5 - drop.y) > 1.8 ||
+              stand.offset(0.5, 0.5, 0.5).distanceTo(drop) > 2.8
+            )
+              continue;
+            out.push(stand);
+          }
+      out.sort(
+        (a, c) =>
+          a.offset(0.5, 0.5, 0.5).distanceTo(drop) -
+            c.offset(0.5, 0.5, 0.5).distanceTo(drop) ||
+          a.distanceTo(from) - c.distanceTo(from),
+      );
+      return out;
+    };
+    const before = sk.count(name);
+    let dug = 0;
+    let cutDone = false;
+    const pickupDrops = async (expected: number, positions: Vec3[]) => {
+      await delay(250);
+      type Drop = NonNullable<ReturnType<Bot["nearestEntity"]>>;
+      const failed = new Map<string, { pos: string; tries: number }>();
+      const keyOf = (e: Drop) =>
+        String(e.id ?? e.position.toString());
+      const isDrop = (e: Drop) =>
+        e.name === "item" &&
+        e.isValid !== false &&
+        e.getDroppedItem()?.name === name &&
+        inside(sk.z.travel, e.position) &&
+        (positions.some((v) => e.position.distanceTo(v) <= 8) ||
+          e.position.distanceTo(root) <= 10);
+      const retryable = (e: Drop) => {
+        const fail = failed.get(keyOf(e));
+        return (
+          !fail ||
+          (fail.tries < 2 && fail.pos !== e.position.toString())
+        );
       };
-      const column = plan(p);
-      if (
-        !column.length ||
-        column.some((v) => {
-          const block = b.blockAt(v);
-          return !block || !b.canDigBlock(block);
-        })
-      )
-        throw Error("whole tree not reachable");
-      const before = sk.count(name);
-      const tool = b.pathfinder.bestHarvestTool(b.blockAt(p)!);
+      let idle = 0;
+      const deadline = Date.now() + Math.min(12000, 2500 + expected * 650);
+      const maxAttempts = Math.min(32, expected * 3 + 4);
+      for (
+        let attempt = 0;
+        attempt < maxAttempts &&
+        Date.now() < deadline &&
+        sk.count(name) - before < expected;
+        attempt++
+      ) {
+        sk.check();
+        const drop = b.nearestEntity(
+          (e) => isDrop(e) && retryable(e),
+        );
+        if (!drop) {
+          if (++idle >= 4) break;
+          await delay(110);
+          continue;
+        }
+        idle = 0;
+        const posKey = drop.position.toString();
+        const fail = (why: string) => {
+          const old = failed.get(keyOf(drop));
+          const tries = (old?.tries ?? 0) + 1;
+          failed.set(keyOf(drop), { pos: posKey, tries });
+          console.log("TREE_DROP_SKIP", xyz(drop.position), why);
+        };
+        const stands = standsForDrop(drop.position, b.entity.position);
+        if (!stands.length) {
+          fail("no safe stand");
+          await delay(80);
+          continue;
+        }
+        const had = sk.count(name) - before;
+        let walked = false;
+        for (const stand of stands.slice(0, 3)) {
+          if (b.entity.position.floored().equals(stand)) {
+            walked = true;
+            break;
+          }
+          try {
+            await sk.go(
+              new goals.GoalBlock(...xyz(stand)),
+              4000,
+              800,
+            );
+            walked = true;
+            break;
+          } catch (error) {
+            if (/outside zone|stopped/.test(String(error))) throw error;
+            sk.check();
+          }
+        }
+        if (!walked) {
+          fail("path");
+          continue;
+        }
+        for (let wait = 0; wait < 6; wait++) {
+          if (sk.count(name) - before > had) break;
+          if (drop.isValid === false) break;
+          await delay(100);
+          sk.check();
+        }
+        if (sk.count(name) - before <= had) fail("not picked up");
+      }
+      const gained = sk.count(name) - before;
+      if (gained < expected)
+        throw Error(
+          "wood drop missed or incomplete: " +
+            gained +
+            "/" +
+            expected +
+            " " +
+            name,
+        );
+      console.log("WOOD", sk.count(name), sk.count(planks));
+    };
+    try {
+      const first = b.blockAt(root);
+      const tool = first && b.pathfinder?.bestHarvestTool?.(first);
       if (tool) await b.equip(tool, "hand");
       for (const v of column) {
         sk.check();
         const log = b.blockAt(v);
+        if (!log || log.name !== name || !canLog(v))
+          throw Error("tree changed");
+        const above = this.read(v.offset(0, 1, 0));
         if (
-          log?.name !== name ||
-          !permitted(zones, v, "forest") ||
-          cabin.has(v.toString()) ||
-          (!air(this.read(v.offset(0, 1, 0))) && v.y !== column[0].y) ||
-          !b.canDigBlock(log)
+          !air(above) &&
+          !above?.endsWith("_leaves") &&
+          above !== "vine" &&
+          v.y !== column[0].y
         )
           throw Error("tree changed");
-        sk.check();
+        const center = v.offset(0.5, 0.5, 0.5);
+        let eye = b.entity.position.offset(0, 1.62, 0);
+        if (eye.distanceTo(center) > 4.4) {
+          try {
+            await sk.go(
+              new goals.GoalNear(
+                v.x + 0.5,
+                b.entity.position.y,
+                v.z + 0.5,
+                1.2,
+              ),
+              6000,
+              1000,
+            );
+            sk.check();
+          } catch (error) {
+            if (/outside zone|stopped/.test(String(error))) throw error;
+            sk.check();
+          }
+          eye = b.entity.position.offset(0, 1.62, 0);
+        }
+        if (eye.distanceTo(center) > 4.4) throw Error("trunk too far");
+        const aim = (targetPos: Vec3) => {
+          const eyeNow = b.entity.position.offset(0, 1.62, 0);
+          const centerNow = targetPos.offset(0.5, 0.5, 0.5);
+          const dx = eyeNow.x - centerNow.x,
+            dz = eyeNow.z - centerNow.z;
+          return Math.abs(dx) > Math.abs(dz)
+            ? centerNow.offset(Math.sign(dx) * 0.49, 0, 0)
+            : centerNow.offset(0, 0, Math.sign(dz) * 0.49);
+        };
         let target = log;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          const eye = b.entity.position.offset(0, 1.62, 0);
-          if (eye.distanceTo(v.offset(0.5, 0.5, 0.5)) > 4.4)
+        let aimed = false;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          sk.check();
+          if (
+            b.entity.position
+              .offset(0, 1.62, 0)
+              .distanceTo(center) > 4.4
+          )
             throw Error("trunk too far");
           await b.lookAt(aim(v), true);
           await delay(120);
           sk.check();
           const hit = b.blockAtCursor(4.5);
-          if (hit?.position.equals(v)) break;
+          if (hit?.position.equals(v)) {
+            aimed = true;
+            break;
+          }
           if (
             hit &&
             (hit.name.endsWith("_leaves") || hit.name === "vine") &&
+            canLog(hit.position) &&
             b.canDigBlock(hit)
           ) {
             await b.dig(hit, true, "raycast");
             await delay(180);
             sk.check();
-            target = b.blockAt(v)!;
+            target = b.blockAt(v) ?? target;
             continue;
           }
-          throw Error("trunk obscured");
+          if (hit) throw Error("trunk obscured");
+          await delay(80);
         }
-        if (!b.blockAtCursor(4.5)?.position.equals(v))
-          throw Error("trunk obscured");
-        await b.dig(b.blockAt(v) ?? target, true, "raycast");
-        await delay(300);
-        if (!air(this.read(v))) throw Error("tree cut rejected " + xyz(v));
-      }
-      console.log("TREE_COMPLETE", xyz(p), column.length);
-      await delay(600);
-      for (
-        let attempt = 0;
-        attempt < 4 && sk.count(name) - before < column.length;
-        attempt++
-      ) {
+        if (!aimed) throw Error("trunk obscured");
+        const current = b.blockAt(v) ?? target;
+        if (!current || current.name !== name || !b.canDigBlock(current))
+          throw Error("whole tree not reachable");
         sk.check();
-        const loose = b.nearestEntity(
-          (e) =>
-            e.name === "item" &&
-            e.position.distanceTo(p) < 4 &&
-            e.getDroppedItem()?.name === name,
-        );
-        if (!loose) {
-          await delay(300);
-          continue;
+        try {
+          await b.dig(current, true, "raycast");
+        } catch (error) {
+          if (
+            !/Block not in view/.test(String(error)) ||
+            this.read(v) !== name
+          )
+            throw error;
+          await b.lookAt(center, true);
+          await delay(120);
+          sk.check();
+          await b.dig(current, true);
         }
-        const dest = loose.position.floored();
-        if (
-          !inside(sk.z.travel, dest) ||
-          !soil.test(this.read(dest.offset(0, -1, 0)) ?? "")
-        )
-          break;
-        await sk.go(new goals.GoalBlock(...xyz(dest)));
-        await delay(350);
+        for (let wait = 0; wait < 6 && this.read(v) === name; wait++)
+          await delay(50);
+        if (!air(this.read(v))) throw Error("tree cut rejected " + xyz(v));
+        dug++;
       }
-      if (sk.count(name) === before) throw Error("wood drop missed");
-      console.log("WOOD", sk.count(name), sk.count(planks));
+      cutDone = true;
+      console.log("TREE_COMPLETE", xyz(root), column.length);
+      await pickupDrops(column.length, column);
     } catch (e) {
       sk.check();
-      for (const log of logs)
-        if (log.x === p.x && log.z === p.z)
-          sk.skipped.set(log.toString(), Date.now() + 120000);
-      throw e;
+      if (dug > 0 && !cutDone) {
+        try {
+          await pickupDrops(
+            dug,
+            column.filter((v) => air(this.read(v))),
+          );
+        } catch (pickupError) {
+          console.log("TREE_DROP_PARTIAL", String(pickupError));
+        }
+      }
+      if (dug === 0 && !/inventory full|outside zone|stopped/.test(String(e)))
+        sk.skipped.set(root.toString(), Date.now() + 120000);
       throw e;
     }
   }

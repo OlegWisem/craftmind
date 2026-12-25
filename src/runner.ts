@@ -13,8 +13,13 @@ import { recentGrave } from "./graves.ts";
 import type { Point } from "./world.ts";
 import {
   DEATH_WINDOW_MS,
+  deathAccounting,
+  deathExpired,
+  inventorySnapshot,
+  recordRecovered,
   settleDeath,
   type Death,
+  type ItemStack,
   type RecoveryOutcome,
 } from "./death-record.ts";
 import type { ServerAdapter } from "./servers/adapter.ts";
@@ -37,6 +42,7 @@ import { runtimePath } from "./runtime-state.ts";
 import { Store } from "./store.ts";
 import { inventory, Skills, stop } from "./skills.ts";
 import { walkPauses } from "./walk.ts";
+import { createControlSupervisor } from "./supervisor.ts";
 import { serveLive } from "./live-control.ts";
 import type { Mission, MissionChoice, WorkshopAction } from "./mission.ts";
 import { updateWork, type WorkResult } from "./work-plan.ts";
@@ -125,8 +131,14 @@ export async function runProfile(profile: Profile) {
   let mission: Mission | undefined;
   let death: Death | undefined;
   let nextHomeAttemptAt = 0;
+  const supervisor = createControlSupervisor();
+  let stopLifecycleHalted = false;
   const requestStop = (source = "control") => {
-    if (!shutdown) console.log("SESSION_STOP", source);
+    if (!shutdown) {
+      console.log("SESSION_STOP", source);
+      if (!stopLifecycleHalted) supervisor.halt(source);
+      stopLifecycleHalted = true;
+    }
     shutdown = true;
     paused = true;
     controller?.abort();
@@ -211,7 +223,11 @@ export async function runProfile(profile: Profile) {
       console.error("CONNECTION_ERROR", e.message);
     });
     b.on("end", () => {
-      if (!shutdown) console.log("SESSION_STOP", "connection ended");
+      if (!shutdown) {
+        console.log("SESSION_STOP", "connection ended");
+        if (!stopLifecycleHalted) supervisor.halt("connection ended");
+        stopLifecycleHalted = true;
+      }
       connected = false;
       shutdown = true;
       currentHome?.halt();
@@ -228,10 +244,23 @@ export async function runProfile(profile: Profile) {
       if (profile.server.acceptResourcePack) b.acceptResourcePack();
     });
     b.on("death", () => {
+      supervisor.death("player died");
       currentHome?.halt();
       controller?.abort();
       if (b.entity) {
-        death = { at: Date.now(), position: xyz(b.entity.position) };
+        let carried: ItemStack[] | undefined;
+        try {
+          carried = inventorySnapshot(
+            Object.entries(inventory(b)).map(([name, count]) => ({ name, count })),
+          );
+        } catch {
+          carried = undefined;
+        }
+        death = {
+          at: Date.now(),
+          position: xyz(b.entity.position),
+          ...(carried?.length ? { inventory: carried } : {}),
+        };
         db!.set("death", death);
       }
       if (profile.autoRespawn === false) paused = true;
@@ -243,6 +272,7 @@ export async function runProfile(profile: Profile) {
     b.on("messagestr", (message, origin) => {
       if (origin === "system" && serverNotice(message, origin) && denied(message)) {
         paused = true;
+        supervisor.halt("server denied edit");
         currentHome?.halt();
         controller?.abort();
         stop(b);
@@ -259,6 +289,7 @@ export async function runProfile(profile: Profile) {
       suspendedTask: mission!.suspendedTask,
       work: mission!.work,
       activity: currentHome?.activity,
+      control: supervisor.snapshot(),
       homesteadWork: currentHome?.workStatus(),
       planning: !!controller,
       reason: mission!.reason,
@@ -266,7 +297,13 @@ export async function runProfile(profile: Profile) {
       position: b.entity ? xyz(b.entity.position) : null,
       health: b.health,
       food: b.food,
-      graveRecovery: death ? { attempts: death.tries ?? 0, retryAt: death.retryAt } : undefined,
+      graveRecovery: death
+        ? {
+            attempts: death.tries ?? 0,
+            retryAt: death.retryAt,
+            accounting: deathAccounting(death, deathExpired(death, Date.now())),
+          }
+        : undefined,
       inventory: b.entity ? inventory(b) : {},
       stored: currentHome?.life.inventoryKnown ? currentHome.life.bank : undefined,
       error,
@@ -276,11 +313,16 @@ export async function runProfile(profile: Profile) {
     control = await serveLive(runtimePath("control"), (command) => {
       if (command === "__state") return { ok: true, state: state() };
       if (command === "stop") {
+        if (!stopLifecycleHalted && !shutdown && !supervisor.closed) {
+          supervisor.halt("control stop");
+          stopLifecycleHalted = true;
+        }
         setTimeout(requestStop, 250);
         return { ok: true };
       }
       if (command === "halt") {
         paused = true;
+        if (!shutdown) supervisor.halt("control halt");
         controller?.abort();
         currentHome?.halt();
         stop(b);
@@ -310,6 +352,7 @@ export async function runProfile(profile: Profile) {
             error: "Finish or pause the active task before replacing it",
           };
         goalChange = command.slice(5).trim();
+        supervisor.replaceTask(`goal: ${goalChange}`);
         paused = false;
         return { ok: true };
       }
@@ -613,8 +656,15 @@ export async function runProfile(profile: Profile) {
       }
       const planning = new AbortController();
       controller = planning;
+      const token = supervisor.snapshot();
       void advisor.mission(snapshot, homestead, planning.signal).then((choice) => {
-        if (planning.signal.aborted || !active() || mission!.goal !== snapshot.goal) return;
+        if (
+          planning.signal.aborted ||
+          !supervisor.isCurrent(token) ||
+          !active() ||
+          mission!.goal !== snapshot.goal
+        )
+          return;
         preparedPlan = choice ?? (
           homestead && snapshot.goal === profile.goal && snapshot.project &&
           (cooldown.get("auto") ?? 0) <= Date.now()
@@ -638,6 +688,7 @@ export async function runProfile(profile: Profile) {
       const abort = new AbortController();
       recoveryController = abort;
       nextRecoveryAt = Date.now() + 45000;
+      const token = supervisor.snapshot();
       void advisor.recover({
         failedAction: request.action,
         failure: request.category,
@@ -647,7 +698,12 @@ export async function runProfile(profile: Profile) {
         stored: snapshot.stored,
         recent: snapshot.history.slice(-5),
       }, abort.signal).then((advice) => {
-        if (advice && !abort.signal.aborted && request === recovery) {
+        if (
+          advice &&
+          !abort.signal.aborted &&
+          request === recovery &&
+          supervisor.isCurrent(token)
+        ) {
           request.suggestion = advice.action;
           record("recovery", `${request.category}: ${advice.action}`);
         }
@@ -656,8 +712,15 @@ export async function runProfile(profile: Profile) {
       });
     };
     const idle = async () => {
-      const watch = guard(b, active, () => home.emergencyRetreat(),
-        (point) => inside(zone.travel, point));
+      const watch = guard(
+        b,
+        active,
+        () => home.emergencyRetreat(),
+        (point) => inside(zone.travel, point),
+        undefined,
+        undefined,
+        { supervisor },
+      );
       try {
         watch.tick();
         if (!watch.ok()) {
@@ -728,6 +791,7 @@ export async function runProfile(profile: Profile) {
         busy = true;
         const attempted = death;
         let outcome: RecoveryOutcome = "skipped";
+        let recoveryBefore: Record<string, number> | undefined;
         const allowed = (p: Vec3) =>
           inside(zone.travel, p) && !permissions.protected.some((box) => inside(box, p));
         const safe = () => active() && death === attempted &&
@@ -741,6 +805,7 @@ export async function runProfile(profile: Profile) {
           if (!active()) throw Error("Respawn unavailable");
           home.halted = false;
           skills = makeSkills();
+          if (attempted) recoveryBefore = inventory(b);
           if (attempted && Date.now() >= (attempted.retryAt ?? 0) &&
               Date.now() - attempted.at < DEATH_WINDOW_MS && allowed(pos(attempted.position))) {
             const where = pos(attempted.position);
@@ -803,13 +868,39 @@ export async function runProfile(profile: Profile) {
         } finally {
           // A manual halt leaves the retry budget intact.
           if (!paused && !shutdown && attempted && Date.now() >= (attempted.retryAt ?? 0)) {
-            const settled = settleDeath(attempted, death, outcome, Date.now());
+            let accounted = attempted;
+            if (recoveryBefore && death === attempted && active()) {
+              try {
+                const after = inventory(b);
+                const gained: ItemStack[] = [];
+                for (const [name, count] of Object.entries(after)) {
+                  const delta = count - (recoveryBefore[name] ?? 0);
+                  if (delta > 0) gained.push({ name, count: delta });
+                }
+                if (gained.length) accounted = recordRecovered(attempted, gained);
+              } catch {
+                // Keep the pre-attempt snapshot if the inventory changed state.
+              }
+            }
+            const settled = settleDeath(accounted, death, outcome, Date.now());
             death = settled.keep;
             db.set("death", death ?? null);
             if (death && death.at === attempted?.at && death.retryAt)
               record("recovery", `Grave retry in ${Math.ceil((death.retryAt - Date.now()) / 1000)}s`);
-            else if (!death && (outcome === "failed" || outcome === "unsafe"))
-              record("recovery", "Grave recovery retry budget exhausted");
+            else if (!death) {
+              const account = deathAccounting(
+                accounted,
+                outcome === "failed" || outcome === "unsafe",
+              );
+              record(
+                "recovery",
+                (outcome === "failed" || outcome === "unsafe"
+                  ? "Grave recovery retry budget exhausted"
+                  : "Grave recovery settled") +
+                  `; recovered ${account.totals.recovered}/${account.totals.carried}` +
+                  `, missing ${account.totals.missing}, expired ${account.totals.expired}`,
+              );
+            }
           }
           busy = false;
         }
@@ -1080,6 +1171,9 @@ export async function runProfile(profile: Profile) {
             paused = true;
           },
           (p) => inside(zone.travel, p),
+          undefined,
+          undefined,
+          { supervisor },
         );
         const prev = executor.guard;
         executor.guard = () => prev() && watch.ok();
@@ -1168,6 +1262,7 @@ export async function runProfile(profile: Profile) {
     }
   } finally {
     shutdown = true;
+    supervisor.close();
     controller?.abort();
     recoveryController?.abort();
     control?.close();

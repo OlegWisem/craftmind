@@ -52,21 +52,29 @@ export function orePath(
 
 export function pickupStands(from: Vec3, drop: Vec3, safe: Safe) {
   const candidates: Vec3[] = [];
+  const seen = new Set<string>();
   const q = drop.floored();
   // A low ceiling can rule out standing on the drop itself. Include nearby
-  // feet positions on the same level or one below, within pickup range.
-  for (const dy of [0, -1])
+  // feet positions on the same level, one below or one above (a drop in a
+  // shallow hole), within pickup reach and inside the caller's safe bounds.
+  for (const dy of [0, -1, 1])
     for (let dx = -1; dx <= 1; dx++)
       for (let dz = -1; dz <= 1; dz++) {
         const feet = q.offset(dx, dy, dz);
+        const key = feet.toString();
+        if (seen.has(key)) continue;
         if (
           !feet.equals(from) &&
           feet.distanceTo(from) <= 3.5 &&
           Math.abs(feet.x + 0.5 - drop.x) <= 1.4 &&
           Math.abs(feet.z + 0.5 - drop.z) <= 1.4 &&
+          Math.abs(feet.y + 0.5 - drop.y) <= 1.8 &&
+          feet.offset(0.5, 0.5, 0.5).distanceTo(drop) <= 2.8 &&
           safe(feet)
-        )
+        ) {
+          seen.add(key);
           candidates.push(feet);
+        }
       }
   return candidates;
 }
@@ -87,6 +95,25 @@ export function observeLatePickups(b: Bot, report: (item: string) => void) {
   return () => b.off("playerCollect", onCollect);
 }
 
+// Drops can fall below the ore, drift in flowing water, or be knocked a
+// little away. Match a bounded neighbourhood of both the ore and the current
+// player instead of only a tight radius around the original block.
+export function matchesLootDrop(
+  e: Entity | undefined,
+  loot: string,
+  ore: Vec3,
+  from?: Vec3,
+) {
+  if (!e || e.isValid === false || e.name !== "item") return false;
+  if (e.getDroppedItem()?.name !== loot) return false;
+  const center = ore.offset(0.5, 0.5, 0.5);
+  const d = e.position.minus(center);
+  const nearOre =
+    Math.hypot(d.x, d.z) <= 3.5 && d.y >= -4.5 && d.y <= 2;
+  const nearPlayer = !!from && e.position.distanceTo(from) <= 4;
+  return nearOre || nearPlayer;
+}
+
 export async function collectOre(
   s: Skills,
   ore: Vec3,
@@ -96,50 +123,58 @@ export async function collectOre(
 ) {
   const b = s.b;
   const gained = () => s.count(loot) > before;
-  const matches = (e: Entity) => {
-    if (e.name !== "item" || e.getDroppedItem()?.name !== loot) return false;
-    const d = e.position.minus(ore.offset(0.5, 0.5, 0.5));
-    return Math.hypot(d.x, d.z) < 1.65 && d.y >= -3.5 && d.y <= 1;
-  };
+  const matches = (e: Entity) =>
+    matchesLootDrop(e, loot, ore, b.entity.position);
   // Allow drops to settle and the normal pickup delay to elapse.
   let seen: Entity | undefined;
+  let walks = 0;
   for (let i = 0; i < 14 && !gained(); i++) {
     await delay(100);
     s.check();
     if (i < 4 || gained()) continue;
-    const drop = b.nearestEntity(matches);
+    // Keep tracking the same entity if it drifts while falling or in water.
+    const tracked = (e: Entity) =>
+      matches(e) ||
+      (!!seen &&
+        e === seen &&
+        e.isValid !== false &&
+        e.getDroppedItem()?.name === loot &&
+        e.position.distanceTo(b.entity.position) <= 6);
+    const drop = b.nearestEntity(tracked);
     if (!drop) continue;
     seen = drop;
+    if (walks >= 3) continue;
     const targets = pickupStands(
       b.entity.position.floored(),
       drop.position,
       safe,
     );
     if (!targets.length) continue;
+    walks++;
     try {
+      const goals = targets.map((p) => new pf.goals.GoalBlock(...xyz(p)));
       await walkGoal(
         b,
-        new pf.goals.GoalCompositeAny(
-          targets.map((p) => new pf.goals.GoalBlock(...xyz(p))),
-        ),
+        goals.length === 1
+          ? goals[0]
+          : new pf.goals.GoalCompositeAny(goals),
         () => s.check(),
         {
           timeoutMs: 3500,
-          stop: () => gained() || !drop.isValid || !matches(drop),
+          stop: () => gained() || drop.isValid === false || !tracked(drop),
           ...orePath(b, targets, safe, 5),
         },
       );
     } catch (error) {
       s.check();
-      if (!gained() && drop.isValid)
+      if (!gained() && drop.isValid !== false)
         console.log("DROP_SKIP", loot, String(error));
     }
     for (let j = 0; j < 6 && !gained(); j++) {
       await delay(100);
       s.check();
     }
-    break;
   }
-  if (!gained() && seen?.isValid) pending.set(seen, loot);
+  if (!gained() && seen && seen.isValid !== false) pending.set(seen, loot);
   return s.count(loot) - before;
 }

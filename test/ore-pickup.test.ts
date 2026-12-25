@@ -7,6 +7,7 @@ import pf from "mineflayer-pathfinder";
 import { offlineWorld } from "./offline-world.ts";
 import {
   collectOre,
+  matchesLootDrop,
   observeLatePickups,
   orePath,
   pickupStands,
@@ -33,6 +34,52 @@ test("the nearest drop voxel can be unreachable, so try nearby safe ledges", () 
   assert.deepEqual(
     pickupStands(feet, drop.offset(0, -6, 0), () => true),
     [],
+  );
+});
+
+test("pickupStands can use a safe ledge above a drop in a shallow hole", () => {
+  const from = new Vec3(0, 64, 0);
+  const drop = new Vec3(1.5, 63.1, 0.5);
+  const ledge = new Vec3(1, 64, 0);
+  assert.deepEqual(
+    pickupStands(from, drop, (q) => q.equals(ledge)),
+    [ledge],
+  );
+});
+
+test("loot drop matching tolerates nearby or falling drops and enforces bounds", () => {
+  const ore = new Vec3(2, 12, 3);
+  const near = new Vec3(2.5, 12, 3.5);
+  const entity = (
+    name: string,
+    position: Vec3,
+    valid = true,
+  ) =>
+    ({
+      name: "item",
+      isValid: valid,
+      position,
+      getDroppedItem: () => ({ name }),
+    }) as any;
+  assert.equal(
+    matchesLootDrop(entity("raw_iron", ore.offset(3, 0, 0)), "raw_iron", ore, near),
+    true,
+  );
+  assert.equal(
+    matchesLootDrop(entity("raw_iron", ore.offset(0.5, -3, 0.5)), "raw_iron", ore),
+    true,
+  );
+  assert.equal(
+    matchesLootDrop(entity("raw_iron", ore.offset(12, 0, 0)), "raw_iron", ore, near),
+    false,
+  );
+  assert.equal(
+    matchesLootDrop(entity("coal", near), "raw_iron", ore, near),
+    false,
+  );
+  assert.equal(
+    matchesLootDrop(entity("raw_iron", near, false), "raw_iron", ore, near),
+    false,
   );
 });
 

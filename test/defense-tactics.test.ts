@@ -215,3 +215,44 @@ test(
     watch.close();
   },
 );
+
+test("escape route search tries alternatives within the widened budget", async () => {
+  const { watch, bot, landings } = fight(enemy("skeleton", 12));
+  let calls = 0;
+  const finder = bot.pathfinder;
+  const original = finder.getPathTo;
+  finder.getPathTo = (_movements: unknown, goal: { x: number; y: number; z: number }) => {
+    calls++;
+    if (calls <= 3) {
+      const until = performance.now() + 55;
+      while (performance.now() < until) {}
+      return { status: "fail" as const, path: [] };
+    }
+    return original(_movements as never, goal as never);
+  };
+  watch.tick();
+  await watch.resolve();
+  assert.ok(calls >= 4, `expected alternative route search, got ${calls} call(s)`);
+  assert.equal(landings.length, 1);
+  assert.ok(watch.ok());
+  watch.close();
+});
+
+test("escape path validation rejects hazardous blocks such as soul campfires", async () => {
+  const { watch, bot, landings } = fight(enemy("skeleton", 12));
+  let calls = 0;
+  const finder = bot.pathfinder;
+  const original = finder.getPathTo;
+  finder.getPathTo = (_movements: unknown, goal: { x: number; y: number; z: number }) => {
+    calls++;
+    return original(_movements as never, goal as never);
+  };
+  (bot as unknown as { blockAt: (p: Vec3) => { name: string } }).blockAt = (p: Vec3) =>
+    p.x === -5 && p.z === 0 ? { name: "soul_campfire" } : { name: "air" };
+  watch.tick();
+  await watch.resolve();
+  assert.ok(calls >= 2, `hazard path should force an alternative, got ${calls}`);
+  assert.deepEqual(landings, [new Vec3(0, 0, -5)]);
+  assert.ok(watch.ok());
+  watch.close();
+});

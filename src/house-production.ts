@@ -15,12 +15,12 @@ type Recipes=Record<string,Operation>;
 
 /** Only workbench recipes, never the cheaper stonecutter yields. The live
  * recipe must have this exact input multiset and output before clicking. */
-export function houseRecipes(wood:string,accent=wood):Recipes {
+export function houseRecipes(wood:string,accent=wood,...extraWoods:string[]):Recipes {
   const recipes:Recipes={};
   function make(item:string,output:number,ingredients:Stock,kind:Operation["kind"]="craft"){
     recipes[item]={kind,item,output,ingredients};
   }
-  for(const species of new Set([wood,accent,"birch","jungle"])) {
+  for(const species of new Set([wood,accent,...extraWoods,"birch","jungle"])) {
     const log=species+"_log",planks=species+"_planks";
     const boards=(n:number)=>({[planks]:n});
     make(planks,4,{[log]:1});
@@ -62,10 +62,11 @@ export function houseRecipes(wood:string,accent=wood):Recipes {
   make("mud_bricks",4,{packed_mud:4});
   make("polished_deepslate",4,{cobbled_deepslate:4});
   make("deepslate_bricks",4,{polished_deepslate:4});
+  make("deepslate_tiles",4,{deepslate_bricks:4});
   make("polished_blackstone",4,{blackstone:4});
   make("polished_blackstone_bricks",4,{polished_blackstone:4});
-  for(const base of ["brick","stone_brick","granite","mud_brick","cobbled_deepslate","polished_deepslate","deepslate_brick","polished_blackstone_brick","cobblestone"]) {
-    const item=base.endsWith("brick")?base+"s":base;
+  for(const base of ["brick","stone_brick","granite","mud_brick","cobbled_deepslate","polished_deepslate","deepslate_brick","deepslate_tile","polished_blackstone_brick","cobblestone"]) {
+    const item=base.endsWith("brick")||base.endsWith("tile")?base+"s":base;
     make(base+"_stairs",4,{[item]:6});
     make(base+"_slab",6,{[item]:3});
     make(base+"_wall",6,{[item]:6});
@@ -169,13 +170,27 @@ export function nextBatch(goals:Stock,stock:Stock,recipes:Recipes,
   }
 }
 
+const HOUSE_WOODS=["oak","spruce","birch","jungle","acacia","dark_oak"];
+function houseLayoutWoods(layout:HouseLayout) {
+  const primary=layout.palette.wood;
+  const accent=layout.project?.palette?.wood?.alternative;
+  const found=new Set<string>();
+  if(typeof accent==="string" && HOUSE_WOODS.includes(accent) && accent!==primary) found.add(accent);
+  for(const cell of layout.cells) {
+    const match=/^(?:stripped_)?([a-z_]+?)_(?:planks|log|wood|stairs|slab|trapdoor|door|fence|fence_gate|shelf|sign|pressure_plate)$/.exec(cell.name);
+    if(match && HOUSE_WOODS.includes(match[1]) && match[1]!==primary) found.add(match[1]);
+  }
+  return [...found];
+}
+
 /** Prioritise reachable work, then frames and roofs. Disconnected late
  * decorations may be prefabricated once there is nothing else to place. */
 export function productionPlan(layout:HouseLayout,plan:BuildPlan,reader:HouseReader,
   stock:Stock,reserved:(cell:CompiledCell)=>boolean, accept?:(r:Operation)=>boolean) {
   const remaining=houseRemainder(plan,reader);
   if(remaining.unknown)throw Error("house stock needs a loaded survey");
-  const recipes=houseRecipes(layout.palette.wood);
+  const accents=houseLayoutWoods(layout);
+  const recipes=houseRecipes(layout.palette.wood,accents[0]??layout.palette.wood,...accents.slice(1));
   const ready:Stock={};
   for(const [i,c] of plan.cells.entries()){
     if(plan.meta[i].secondary || reserved(c) || !air(reader.read(c)?.name) ||

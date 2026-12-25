@@ -1,9 +1,10 @@
 import { Vec3 } from "vec3";
 import pf from "mineflayer-pathfinder";
 import { setTimeout as delay } from "node:timers/promises";
-import { Skills, food } from "./skills.ts";
+import { Skills, canMine, food } from "./skills.ts";
 import { air, inside, pos, xyz, type Point, type Zone } from "./world.ts";
 import { durable, isNight, pantryTransfer } from "./survival-policy.ts";
+import { oreForPick } from "./route-ore.ts";
 import { remaining } from "./progression.ts";
 import type { Store } from "./store.ts";
 
@@ -11,6 +12,24 @@ const { goals } = pf;
 const up = new Vec3(0, 1, 0);
 const plants = new Set(["short_grass", "tall_grass", "fern", "large_fern"]);
 const soil = new Set(["grass_block", "dirt", "farmland"]);
+export const quarryOreDrops: Record<string, string> = {
+  coal_ore: "coal",
+  deepslate_coal_ore: "coal",
+  copper_ore: "raw_copper",
+  deepslate_copper_ore: "raw_copper",
+  iron_ore: "raw_iron",
+  deepslate_iron_ore: "raw_iron",
+};
+const quarryDrops: Record<string, string> = {
+  ...quarryOreDrops,
+  stone: "cobblestone",
+  deepslate: "cobbled_deepslate",
+  andesite: "andesite",
+  granite: "granite",
+  diorite: "diorite",
+  dirt: "dirt",
+  grass_block: "dirt",
+};
 
 export type Homestead = {
   shelter: Point;
@@ -306,9 +325,13 @@ export class Survival {
       "diorite",
       "dirt",
       "grass_block",
+      "deepslate",
       "coal_ore",
       "copper_ore",
       "iron_ore",
+      "deepslate_coal_ore",
+      "deepslate_copper_ore",
+      "deepslate_iron_ore",
     ]);
     for (let i = 0; i < steps.length; i++) {
       const segment = steps[i];
@@ -350,18 +373,61 @@ export class Survival {
         )
       )
         throw Error("unsafe quarry face " + target);
-      const tool = b.pathfinder.bestHarvestTool(block);
+      const loot = quarryDrops[block.name];
+      const oreLoot = quarryOreDrops[block.name];
+      const requiresPick =
+        !!loot &&
+        (block.name.endsWith("_ore") ||
+          ["stone", "deepslate", "andesite", "granite", "diorite"].includes(
+            block.name,
+          ));
+      const harvests = (item: { name: string; type: number }) =>
+        typeof block.canHarvest === "function"
+          ? block.canHarvest(item.type)
+          : loot
+            ? canMine(loot, item.name)
+            : true;
+      const items = b.inventory.items();
+      const usablePick = (item: (typeof items)[number]) =>
+        item.name.endsWith("_pickaxe") &&
+        durable(item) &&
+        (!loot || canMine(loot, item.name)) &&
+        harvests(item);
+      const best = b.pathfinder?.bestHarvestTool?.(block);
+      let tool =
+        items.find(usablePick) ??
+        (best && usablePick(best) ? best : undefined);
+      if (!tool && !requiresPick) {
+        tool =
+          best && durable(best) && harvests(best)
+            ? best
+            : best && typeof block.canHarvest !== "function"
+              ? best
+              : undefined;
+      }
+      if (requiresPick && !tool)
+        throw Error("better pickaxe required for " + block.name);
       if (tool) await b.equip(tool, "hand");
       s.check();
+      const held = b.heldItem ?? tool;
+      if (
+        requiresPick &&
+        (!held ||
+          (typeof block.canHarvest === "function" && !block.canHarvest(held.type)) ||
+          (loot && !canMine(loot, held.name)))
+      )
+        throw Error("better pickaxe required for " + block.name);
       if (!b.canDigBlock(block) || this.read(target) !== block.name)
         throw Error("quarry face unreachable");
-      await b.dig(block, true, "raycast");
-      if (
-        block.name === "stone" &&
+      const digTarget = oreLoot
+        ? oreForPick(block, held ?? undefined)
+        : block;
+      await b.dig(digTarget, true, "raycast");
+      const complete =
         this.bot.blockAt(segment[0].minus(up))?.boundingBox === "block" &&
-        segment.every((p) => air(this.read(p)))
-      ) {
-        await pickup(this.skills, "cobblestone", target).catch(() => false);
+        segment.every((p) => air(this.read(p)));
+      if (loot && (oreLoot || complete)) {
+        await pickup(this.skills, loot, target).catch(() => false);
       }
       this.db.log("quarry", block.name + " " + target);
       return true;

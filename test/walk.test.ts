@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -9,7 +10,13 @@ import {
   passagePosition,
   farmSafeStep,
   steeringYaw,
+  isHazardousBlock,
+  groundStep,
 } from "../src/walk.ts";
+import {
+  ControlStaleError,
+  ControlSupervisor,
+} from "../src/supervisor.ts";
 
 function fixture(status: string) {
   const calls = { paths: 0, movements: 0, cleared: 0 };
@@ -414,4 +421,248 @@ test("open passage nodes sit on the ground instead of on a vertical plate", () =
   assert.deepEqual(passagePosition(b, node), { x: 1.5, y: 12, z: 0.5 });
   open = false;
   assert.equal(passagePosition(b, node), node);
+});
+
+test("shared hazard predicate classifies damaging blocks and groundStep rejects them", () => {
+  for (const name of [
+    "water",
+    "flowing_water",
+    "lava",
+    "bubble_column",
+    "powder_snow",
+    "magma_block",
+    "cactus",
+    "sweet_berry_bush",
+    "fire",
+    "soul_fire",
+    "campfire",
+    "soul_campfire",
+  ])
+    assert.equal(isHazardousBlock(name), true, name);
+  for (const name of [
+    "air",
+    "cave_air",
+    "grass_block",
+    "dirt",
+    "stone",
+    "farmland",
+    "oak_log",
+    "short_grass",
+    "firefly_bush",
+  ])
+    assert.equal(isHazardousBlock(name), false, name);
+  assert.equal(isHazardousBlock({ name: "soul_campfire" }), true);
+  assert.equal(isHazardousBlock(null), false);
+
+  const hazards = new Map<string, string>();
+  const b = {
+    blockAt(p: Vec3) {
+      const hazard = hazards.get(p.toString());
+      if (hazard) return { name: hazard, boundingBox: "empty" };
+      if (p.y <= 11) return { name: "grass_block", boundingBox: "block" };
+      return { name: "air", boundingBox: "empty" };
+    },
+  } as unknown as Bot;
+  const step = groundStep(b);
+  const move = (x: number, y: number, z: number) =>
+    ({
+      x: x + 0.5,
+      y,
+      z: z + 0.5,
+      toBreak: [],
+      toPlace: [],
+    }) as unknown as pf.Move;
+  assert.equal(step(move(0, 12, 0), move(1, 12, 0)), true);
+
+  let x = 4;
+  for (const name of [
+    "cactus",
+    "sweet_berry_bush",
+    "soul_fire",
+    "soul_campfire",
+    "bubble_column",
+    "powder_snow",
+    "magma_block",
+    "fire",
+    "campfire",
+    "lava",
+    "water",
+  ]) {
+    const target = move(x++, 12, 0);
+    hazards.set(new Vec3(Math.floor(target.x), 11, 0).toString(), name);
+    assert.equal(step(move(0, 12, 0), target), false, name);
+  }
+  const feet = move(x++, 12, 0);
+  hazards.set(new Vec3(Math.floor(feet.x), 12, 0).toString(), "soul_campfire");
+  assert.equal(step(move(0, 12, 0), feet), false, "feet hazard");
+});
+
+function walkingFixture() {
+  const self = {
+    position: new Vec3(0.5, 12, 0.5),
+    yaw: 0,
+    onGround: true,
+    isInWater: false,
+  };
+  const state = { cleared: 0, forward: false };
+  const b = Object.assign(new EventEmitter(), {
+    entity: self,
+    food: 20,
+    pathfinder: {
+      movements: {},
+      getPathTo: () => ({
+        status: "success",
+        path: [new Vec3(0.5, 12, -5.5)],
+      }),
+    },
+    blockAt: () => ({ name: "air", boundingBox: "empty" }),
+    clearControlStates() {
+      state.cleared++;
+      state.forward = false;
+    },
+    setControlState(key: string, on: boolean) {
+      if (key === "forward") state.forward = on;
+    },
+    look: async () => {},
+  }) as unknown as Bot;
+  return { b, state, goal: new pf.goals.GoalBlock(0, 12, -5) };
+}
+
+async function waitFor(condition: () => boolean, ms = 1000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail("condition was not met in time");
+}
+
+test("a pre-aborted signal stops before pathfinding and clears controls", async () => {
+  const { b, calls, goal } = fixture("success");
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    walkGoal(b, goal, () => {}, { signal: controller.signal }),
+    /abort/i,
+  );
+  assert.equal(calls.paths, 0);
+  assert.equal(calls.movements, 0);
+  assert.equal(calls.cleared, 1);
+});
+
+test("AbortSignal stops an active walk promptly and clears movement controls", async () => {
+  const { b, state, goal } = walkingFixture();
+  const controller = new AbortController();
+  const result = walkGoal(b, goal, () => {}, {
+    urgent: true,
+    timeoutMs: 5000,
+    signal: controller.signal,
+  }).then(
+    () => "resolved",
+    (error: unknown) => error,
+  );
+  await waitFor(() => state.forward);
+  const abortedAt = Date.now();
+  controller.abort();
+  const error = await result;
+  assert.match(String(error), /abort/i);
+  assert.ok(Date.now() - abortedAt < 500, "walk did not stop promptly");
+  assert.equal(state.forward, false);
+  assert.ok(state.cleared >= 1);
+  assert.equal(b.listenerCount("blockUpdate"), 0);
+});
+
+test("a held lease pauses walking and a stale lease stops it", async () => {
+  const { b, state, goal } = walkingFixture();
+  const supervisor = new ControlSupervisor();
+  const lease = supervisor.acquire({ owner: "runner", category: "move" });
+  let hookCalls = 0;
+  try {
+    const result = walkGoal(b, goal, () => {}, {
+      urgent: true,
+      timeoutMs: 5000,
+      lease,
+      check: () => {
+        hookCalls++;
+      },
+    }).then(
+      () => "resolved",
+      (error: unknown) => error,
+    );
+    await waitFor(() => state.forward);
+    assert.ok(hookCalls > 0);
+    lease.hold("chat");
+    await waitFor(() => !state.forward);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(state.forward, false);
+    lease.resume();
+    await waitFor(() => state.forward);
+    supervisor.halt();
+    const error = await result;
+    assert.ok(error instanceof ControlStaleError);
+    assert.equal(error.reason, "halted");
+    assert.equal(state.forward, false);
+    assert.ok(state.cleared >= 2);
+    assert.equal(b.listenerCount("blockUpdate"), 0);
+  } finally {
+    supervisor.close();
+  }
+});
+
+test("a block update on the next path node triggers a replan and listener cleanup", async () => {
+  let paths = 0;
+  let cleared = 0;
+  let emitted = false;
+  const self = {
+    position: new Vec3(0.5, 12, 0.5),
+    yaw: 0,
+    onGround: true,
+    isInWater: false,
+  };
+  const b = Object.assign(new EventEmitter(), {
+    entity: self,
+    food: 20,
+    blockAt: () => ({ name: "air", boundingBox: "empty" }),
+    clearControlStates() {
+      cleared++;
+    },
+    setControlState(key: string, on: boolean) {
+      if (key === "forward" && on && !emitted) {
+        emitted = true;
+        b.emit(
+          "blockUpdate",
+          { name: "air", position: new Vec3(0, 12, -2) } as never,
+          { name: "stone", position: new Vec3(0, 12, -2) } as never,
+        );
+      }
+    },
+    look: async () => {},
+    pathfinder: {
+      movements: {},
+      getPathTo() {
+        paths++;
+        return {
+          status: "success",
+          path: [
+            paths === 1
+              ? new Vec3(0.5, 12, -1.5)
+              : new Vec3(0.5, 12, 0.5),
+          ],
+        };
+      },
+    },
+  }) as unknown as Bot;
+  const goal = {
+    isEnd: (p: Vec3) => paths === 2 && p.x === 0 && p.y === 12 && p.z === 0,
+  } as unknown as pf.goals.Goal;
+  const logs: unknown[][] = [];
+  await walkGoal(b, goal, () => {}, {
+    urgent: true,
+    timeoutMs: 2000,
+    log: (...args) => logs.push(args),
+  });
+  assert.equal(paths, 2);
+  assert.ok(logs.some((args) => args[0] === "REPLAN"));
+  assert.ok(cleared >= 2);
+  assert.equal(b.listenerCount("blockUpdate"), 0);
 });

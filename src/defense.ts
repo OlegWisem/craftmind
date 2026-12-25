@@ -7,18 +7,25 @@ import { selectFood } from "./expedition.ts";
 import { durable } from "./survival-policy.ts";
 import { eating, eatOnce, interruptMeal } from "./meal.ts";
 import { stop } from "./skills.ts";
-import { walkGoal } from "./walk.ts";
+import { isHazardousBlock, walkGoal } from "./walk.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 import { hostile } from "./survival-policy.ts";
+import { equipBestArmor, equippedArmorPoints } from "./armor.ts";
 const { goals } = pf;
-const armorTable: Record<string, number[]> = {
-  leather: [1, 3, 2, 1],
-  golden: [2, 5, 3, 1],
-  chainmail: [2, 5, 4, 1],
-  copper: [2, 4, 3, 1],
-  iron: [2, 6, 5, 2],
-  diamond: [3, 8, 6, 3],
-  netherite: [3, 8, 6, 3],
-};
+// survival-policy's conservative list covers the common Overworld hostiles.
+// Add the remaining unambiguous hostile mobs without pulling in neutral mobs
+// (endermen, piglins, wolves, bees) that are only threats after being hit.
+const extraHostile =
+  /^(evoker|illusioner|vex|wither_skeleton|wither|blaze|ghast|hoglin|zoglin|piglin_brute|magma_cube|guardian|elder_guardian|shulker|tnt)$/;
+const isHostile = (name: string | undefined) =>
+  hostile.test(name ?? "") || extraHostile.test(name ?? "");
+// Guard routes share walk.ts's hazard classification, plus the acute
+// environment blocks defense treats as unsafe even if paths rarely use them.
+const extraHazardBlocks = /^(wither_rose|lava_cauldron|pointed_dripstone)$/;
+const hazardousBlock = (name: string | undefined) =>
+  isHazardousBlock(name) || extraHazardBlocks.test(name ?? "");
+const ESCAPE_PATH_BUDGET_MS = 360;
+const APPROACH_PATH_BUDGET_MS = 140;
 type WeaponStats = { damage: number; speed: number; cooldown: number };
 const weaponTable: Record<string, { sword: [number, number]; axe: [number, number]; pickaxe: [number, number] }> = {
   wooden: { sword: [4, 1.6], axe: [7, 0.8], pickaxe: [2, 1.2] },
@@ -50,36 +57,16 @@ export function weaponScore(name: string) {
   const stats = weaponStats(name);
   return stats.damage * stats.speed;
 }
-const armorSlots = ["head", "torso", "legs", "feet"] as const;
-const armorIndex: Record<string, number> = {
-  helmet: 0,
-  chestplate: 1,
-  leggings: 2,
-  boots: 3,
-};
-function armorPoints(b: Bot) {
-  let points = 0;
-  for (const slot of armorSlots) {
-    const dest = b.getEquipmentDestSlot?.(slot);
-    const item = dest == null ? null : b.inventory?.slots?.[dest];
-    if (!item?.name) continue;
-    const [tier, ...rest] = item.name.split("_");
-    const part = armorIndex[rest.join("_")];
-    if (part == null) continue;
-    points += armorTable[tier]?.[part] ?? 0;
-  }
-  return points;
-}
 const fightable =
-  /^(zombie|zombie_villager|husk|drowned|skeleton|stray|bogged|spider)$/;
+  /^(zombie|zombie_villager|husk|drowned|skeleton|stray|bogged|spider|silverfish|endermite|slime|magma_cube|wither_skeleton|hoglin|zoglin|piglin_brute)$/;
 // Keep melee pursuit short. A shooter or a confirmed attacker can still
 // interrupt work beyond that radius, but never draws us into a long chase.
-const ranged = /^(skeleton|stray|bogged|pillager|witch|breeze|drowned)$/;
+const ranged = /^(skeleton|stray|bogged|pillager|witch|breeze|drowned|blaze)$/;
 
 export function safeBed(bot: Bot, bed: Vec3, menu?: Bot["currentWindow"]) {
   return bot.health >= 16 && (!bot.currentWindow || bot.currentWindow === menu) && !eating(bot) &&
     !Object.values(bot.entities).some((e) => {
-      if (!e.isValid || e.type === "player" || !hostile.test(e.name ?? "")) return false;
+      if (!e.isValid || e.type === "player" || !isHostile(e.name)) return false;
       // Vanilla sleep safety only considers monsters within eight blocks of
       // the sleeper. The old 20-block ranged margin kept a full-health player
       // awake in a closed house whenever a skeleton roamed the yard.
@@ -118,21 +105,21 @@ export function response(
     .filter(
       (t) =>
         t.distance < alertRange(t.name, t.attacker) &&
-        (t.attacker || hostile.test(t.name)),
+        (t.attacker || isHostile(t.name)),
     )
     .sort((a, b) => a.distance - b.distance);
   if (!threats.length) return "work";
   const t = threats[0];
   // Players are never hunted pre-emptively. A confirmed close attacker can
   // be met with one retaliatory strike; longer threats are avoided locally.
-  if (threats.some(t=>t.name==="creeper"))return "escape";
+  if (threats.some(t=>t.name==="creeper" || t.name==="tnt")) return "escape";
   if (t.name === "player") {
     if (!t.attacker) return "work";
     if (health >= 12 && food >= 8 && threats.length === 1 && t.distance < 3)
       return "defend";
     return "escape";
   }
-  const explosiveOrBoss = /^(creeper|witch|warden|ravager|cave_spider)$/.test(
+  const explosiveOrBoss = /^(creeper|tnt|witch|warden|ravager|cave_spider|wither|elder_guardian|evoker|illusioner|vex|shulker)$/.test(
     t.name,
   );
   if (explosiveOrBoss || threats.length > 1 || health <= 10 || (health < 16 && armor < 6) || food < 7)
@@ -149,7 +136,9 @@ export function response(
       ? "wait"
       : shooter || t.attacker
         ? "escape"
-        : "work";
+        : isHostile(t.name)
+          ? "escape"
+          : "work";
   if (t.name === "spider" && !t.attacker && t.distance >= 3)
     return t.distance <= 5 ? "defend" : "work";
   if (shooter && !t.attacker && t.distance >= 6) return "escape";
@@ -181,6 +170,9 @@ export function guard(
     /** Last-resort shelter attempt for an escape decision (for example,
      * returning to a closed house at night). Return true once sheltered. */
     shelter?: (target: Entity) => Promise<boolean> | boolean;
+    /** Optional shared control supervisor; resolve owns a preempting attack
+     * lease while defending and releases it on every exit. */
+    supervisor?: ControlSupervisor;
   } = {},
 ) {
   const client = b as Bot & { [combatKey]?: Combat };
@@ -209,7 +201,7 @@ export function guard(
       victim === b.entity &&
       source &&
       source !== victim &&
-      (source.type === "player" || hostile.test(source.name ?? ""))
+      (source.type === "player" || isHostile(source.name))
     ) {
       combat.answered.delete(source);
       attackers.set(source, Date.now() + 4500);
@@ -249,7 +241,7 @@ export function guard(
           e.isValid &&
           e !== b.entity &&
           (attackers.has(e) ||
-            (e.type !== "player" && hostile.test(e.name ?? ""))) &&
+            (e.type !== "player" && isHostile(e.name))) &&
           feet.distanceTo(e.position) <
             alertRange(e.name ?? "", attackers.has(e)) &&
           !calmed(e, feet.distanceTo(e.position), attackers.has(e)) &&
@@ -277,7 +269,7 @@ export function guard(
       }))
       .sort((a, b) => a.distance - b.distance);
     // Route away from a blast even when a melee mob is closer.
-    const explosive = targets.findIndex(t=>t.name==="creeper");
+    const explosive = targets.findIndex(t=>t.name==="creeper" || t.name==="tnt");
     if (explosive>0) targets.unshift(...targets.splice(explosive,1));
     if (!targets.length) {
       // Without a visible threat let the campaign forage when food is exhausted.
@@ -296,18 +288,28 @@ export function guard(
     return {
       action: combat.answered.has(targets[0].e)
         ? ("escape" as const)
-        : response(b.health, b.food, targets, !!weapon(), armorPoints(b)),
+        : response(b.health, b.food, targets, !!weapon(), equippedArmorPoints(b)),
       target: targets[0]?.e,
       targets,
     };
   }
+  const acuteFeetHazards = new Set(["lava", "fire", "soul_fire"]);
+  const acuteBelowHazards = new Set([
+    "lava",
+    "magma_block",
+    "campfire",
+    "soul_campfire",
+  ]);
   function emergency() {
     // Low HP alone is never permission to teleport out of combat.
     const feet = b.entity.position,
       eye = feet.offset(0, 1.62, 0);
+    const atFeet = b.blockAt(feet)?.name;
+    const below = b.blockAt(feet.offset(0, -0.1, 0))?.name;
     return (
       (b.blockAt(eye)?.name === "water" && b.oxygenLevel <= 3) ||
-      b.blockAt(feet)?.name === "lava"
+      (isHazardousBlock(atFeet) && acuteFeetHazards.has(atFeet ?? "")) ||
+      (isHazardousBlock(below) && acuteBelowHazards.has(below ?? ""))
     );
   }
   function escape() {
@@ -318,11 +320,15 @@ export function guard(
     retreat();
     console.log("RETREAT", b.health);
   }
-  function route(goal: InstanceType<typeof goals.GoalNear>, approach: boolean) {
+  function route(
+    goal: InstanceType<typeof goals.GoalNear>,
+    approach: boolean,
+    timeout: number,
+  ) {
     const result = b.pathfinder.getPathTo(
       b.pathfinder.movements,
       goal,
-      approach ? 45 : 80,
+      Math.max(1, Math.floor(timeout)),
     );
     if (result.status !== "success" || !result.path.length) return;
     if (!safePath(result.path, approach)) return;
@@ -335,7 +341,7 @@ export function guard(
         e.isValid &&
         e !== b.entity &&
         b.entity.position.distanceTo(e.position) <= 20 &&
-        (e.type === "player" ? attackers.has(e) : hostile.test(e.name ?? "")),
+        (e.type === "player" ? attackers.has(e) : isHostile(e.name)),
     );
     for (const step of path) {
       const p = new Vec3(step.x, step.y, step.z);
@@ -346,19 +352,16 @@ export function guard(
         hazards.some(
           (e) =>
             p.distanceTo(e.position) <
-            Math.min(e.name==="creeper"?10:4, b.entity.position.distanceTo(e.position)) - 0.25,
+            Math.min(
+              e.name === "creeper" || e.name === "tnt" ? 10 : 4,
+              b.entity.position.distanceTo(e.position),
+            ) - 0.25,
         )
       )
         return false;
       for (const h of [-1, 0, 1]) {
         const block = b.blockAt(p.offset(0, h, 0));
-        if (
-          !block ||
-          /^(water|lava|fire|soul_fire|magma_block|cactus|powder_snow|campfire|sweet_berry_bush)$/.test(
-            block.name,
-          )
-        )
-          return false;
+        if (!block || hazardousBlock(block.name)) return false;
       }
     }
     return true;
@@ -387,11 +390,19 @@ export function guard(
       !approach && (ranged.test(target.name ?? "") || target.type === "player");
     let goal: InstanceType<typeof goals.GoalNear> | undefined;
     const searchStart = performance.now();
+    const budget = approach ? APPROACH_PATH_BUDGET_MS : ESCAPE_PATH_BUDGET_MS;
+    const perCandidate = approach ? 45 : 65;
     for (const dest of candidates) {
-      if (performance.now() - searchStart > 70) break;
+      if (!active() || escaped) break;
+      const remaining = budget - (performance.now() - searchStart);
+      if (remaining <= 1) break;
       if (!allowed(dest)) continue;
       const candidate = new goals.GoalNear(dest.x, dest.y, dest.z, 1);
-      const landing = route(candidate, approach);
+      const landing = route(
+        candidate,
+        approach,
+        Math.min(perCandidate, remaining),
+      );
       if (!landing) continue;
       const gain = target.position.distanceTo(landing) - delta.norm();
       // A sidestep behind cover can be safer than running straight back.
@@ -503,9 +514,23 @@ export function guard(
     }
   }
   let closed = false;
+  let nextArmor = 0;
   b.on("entityHurt", hurt);
   b.on("physicsTick", tick);
   async function runResolve() {
+    const lease = options.supervisor?.acquire({
+      owner: "guard",
+      category: "attack",
+      preempt: true,
+      label: "defense resolve",
+    });
+    try {
+      await resolveBody();
+    } finally {
+      lease?.release();
+    }
+  }
+  async function resolveBody() {
   if (b.currentWindow && assess().target) b.closeWindow(b.currentWindow);
   const end = Date.now() + 10000;
   let escapeMisses = 0;
@@ -536,6 +561,26 @@ export function guard(
         cancelMeal = undefined;
       }
       continue;
+    }
+    const explosiveFlee =
+      action === "escape" && /^(creeper|tnt)$/.test(target?.name ?? "");
+    if (
+      target &&
+      !explosiveFlee &&
+      Date.now() >= nextArmor &&
+      !b.currentWindow &&
+      !eating(b)
+    ) {
+      nextArmor = Date.now() + 1000;
+      try {
+        const worn = await equipBestArmor(
+          b,
+          () => active() && !escaped && !closed && !b.currentWindow && !eating(b),
+        );
+        if (worn.length) continue;
+      } catch (error) {
+        console.log("ARMOR_SKIP", String(error).slice(0, 120));
+      }
     }
     const item = weapon();
     if (!target) {
@@ -654,6 +699,7 @@ export function guard(
     reset() {
       cancelMeal?.();
       escaped = interrupted = false;
+      nextArmor = 0;
       reported = undefined;
       attackers.clear();
       calm.clear();
