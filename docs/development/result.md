@@ -52,3 +52,15 @@ The tests used Node.js 26.13.1, OpenJDK 27.0.1.1, and Minecraft Java 26.1 in pri
 A natural-world restart exercise used the same saved disposable profile. For the canopy regression, generate a fresh normal world with seed `1567`, set the respawn radius to zero and the synthetic world spawn to `7 111 40`, then run a fresh `homestead` profile with the local module-provider stub. The initial canopy spawn produced repeated `path noPath`. After the descent fix the player reached solid ground. A subsequent run with the route-budget fix scouted, selected a site with a proven route, reached it and established its claim. The first cabin attempt rejected all nearby trees due to leaf litter. After `4f02711` the same profile resumed at its saved site, harvested four five-log trees, crafted planks and progressed to 54/143 starter-house cells during a three-minute resume window. Health and food were both 20, and the saved claim was retained. The cabin and respawn binding were still pending when this bounded observation ended. The earlier failed starts remained in the task history.
 
 The normal runner smoke can be repeated in a fresh offline flat server with `lab/fixture.txt` applied. Create a disposable profile in `tasks` mode with a local command provider that chooses `collect oak_log` (one item), then `craft oak_planks` (four items), then `complete` only when the observed inventory contains at least four planks. Use the regular CLI for run, halt, status, resume and stop and check its verified task history.
+
+## Reuse reimplementation pass — 2026-12-25
+
+The reusable component comparison and adopted changes are recorded in [reuse-comparison.md](reuse-comparison.md). This pass added:
+
+- Versioned registry-backed recipe/acquisition planning (`src/recipes.ts`) with tag alternatives, batch/fuel/reversible conversions, typed errors and integration into `Skills.craft/smelt`, `brain.ts` and `house-production.ts`.
+- Connected-tree timber harvesting, safer collection/drop pickup, quarry tool checks and actual ore drops; prompt meal cancellation, carried-armor equipping, wider defense path/hazard handling and exact death recovery accounting wired into the runner.
+- Single-owner `ControlSupervisor` epochs/leases wired into runner lifecycle, stale AI-advice rejection and guard attack leases; shared walk hazard predicate, abort signals and block-change replanning.
+- Deterministic verified skill library/knowledge cards and bounded prompt context in `brain.ts`.
+- The optional local browser viewer (`prismarine-viewer`) profile setting and validation.
+
+Verification at this revision: `npm run check` passed; `npm test` passed 388/388; `bash lab/reuse-check` passed all 9 active scenarios; `bash lab/workshop-check --only --house-navigation` passed (`OPEN_PASSAGE_OK`, `LADDER_OK`). Long unaccelerated natural-world survival, full command leases across all workshop sites, stonecutter/smithing/brewing/loot coverage, advanced farms and multi-bot verification remain open.

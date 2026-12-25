@@ -41,6 +41,21 @@ Times are wall-clock milliseconds for the complete operation, including movement
 - `src/expedition.ts`: expanded safe-food set.
 - `test/reuse-lab.ts` + `lab/reuse-check`: reproducible paired local-world benchmark. MIT plugin packages used only by the benchmark (`mineflayer-collectblock`, `mineflayer-pvp`, `mineflayer-tool`) are pinned in devDependencies.
 
-## Not yet compared/integrated
+## Second pass — full reimplementation waves (2026-12-25)
 
-The remaining reuse-plan items need their own local benchmarks before adoption: Mindcraft's scripted-challenge harness and mock model (partly covered by this harness and `lab/workshop-check`), Voyager/MineBot verified skill libraries and knowledge cards, a registry-backed acquisition/crafting planner (`recipesAll`/`minecraft-data`) replacing static lists in `brain.ts`/`house-production.ts`, and the armor-manager best-armor helper. The next pass should benchmark those on fresh natural worlds and on arbitrary item orders before changing production code.
+The remaining reuse-plan blocks were implemented behind adapters and deterministic receipts:
+
+- **Collection/timber/ore/survival:** `Skills.collectMany`, safe drop stands and moving-drop matching, connected/2×2/branching log clusters with inventory-room checks and all-drop collection, `routeOre` support for `stone`/predicates/exact names, and quarry pickaxe-tier validation with actual ore drops. Tests cover partial drop failure and hazardous stands.
+- **Recipes/acquisition:** `src/recipes.ts` builds a versioned catalog from `minecraft-data` + `prismarine-recipe` (all 1,684 raw 26.1 crafting rows grouped into patterns, mixed/tagged plank alternatives, batch rounding, partial stock, reversible conversions, explicit smelting/fuel map and typed errors). `Skills.craft/smelt` use it for missing prerequisites/recipes and `recipesAll` fallback; `brain.ts` validates arbitrary registry items and exposes compact recipe summaries; `house-production.ts` keeps accent woods and deepslate tile recipes.
+- **Food/defense/death:** prompt meal cancellation and verified consumption in `meal.ts`; dependency-free armor helper (`armor.ts`) with copper/new tiers integrated into guard; wider escape path budgets, extra hostiles/TNT/hazards; durable carried-inventory snapshot and exact `recovered/missing/expired` accounting wired into the runner.
+- **Supervisor/movement:** `src/supervisor.ts` provides single-owner leases, epochs, preemption, hold/resume and stale-token checks. Runner lifecycle (`halt/death/replaceTask/close`) and late AI advice are epoch-guarded; guard acquires a preempting attack lease; `walk.ts` has a shared hazard predicate, AbortSignal/lease cancellation and block-change replanning.
+- **Skill library/knowledge:** deterministic verified skill registry (10 built-in skills, serialization, receipt validation, no code execution) and 8 operational knowledge cards in `docs/skills/`; compact bounded contexts are injected into `brain.ts` planning prompts with safe missing-docs degradation.
+
+### Second-pass verification
+
+- `npm run check` — passed.
+- `npm test` — **388/388 passing**.
+- `bash lab/reuse-check` — all 9 active local-world scenarios passed (short logs 5.6 s vs plugin 5.5 s, tall logs 10.7 s vs plugin 9.8 s, ore 16.8 s vs 17.6 s, zombie 3.7 s vs pvp 4.9 s, one-block step 2.4 s; optional Baritone arm skipped unless installed).
+- `bash lab/workshop-check --only --house-navigation` — `OPEN_PASSAGE_OK`, `LADDER_OK`.
+
+Remaining work is verification/integration depth rather than missing core blocks: wire move/dig/use leases through every workshop/HomesteadBot call site, run an unaccelerated natural-world survival scenario, extend acquisition coverage to stonecutter/smithing/brewing/loot/mob drops, and keep advanced farms/multi-bot coordination as separate architecture work.
