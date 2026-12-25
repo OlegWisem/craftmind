@@ -59,3 +59,17 @@ The remaining reuse-plan blocks were implemented behind adapters and determinist
 - `bash lab/workshop-check --only --house-navigation` — `OPEN_PASSAGE_OK`, `LADDER_OK`.
 
 Remaining work is verification/integration depth rather than missing core blocks: wire move/dig/use leases through every workshop/HomesteadBot call site, run an unaccelerated natural-world survival scenario, extend acquisition coverage to stonecutter/smithing/brewing/loot/mob drops, and keep advanced farms/multi-bot coordination as separate architecture work.
+
+## Third pass — closing the practical gap (2026-12-25)
+
+Additional gaps were implemented and verified:
+
+- **Control leases:** `Skills.go`, `HomesteadBot.walk`, workshop movement/control sites and runner-created Skills now share the session `ControlSupervisor` move lease; guard preemption, halt/death/task-replacement invalidation and nested lease reuse are covered by `test/lease-wiring.test.ts`. Dig/use/window/model/chat lease categories still remain to be wired in ordinary operations.
+- **Acquisition coverage:** `recipes-extra.test.ts` adds stonecutter, smithing (netherite upgrade), brewing with blaze-powder fuel, and honest `mob`/`loot`/`trade` raw-source provenance. Stonecutter/smithing/brewing execution paths in `Skills` are still explicitly unimplemented rather than falsely claimed.
+- **Verified skill execution:** `src/skill-executor.ts` runs registered skills through typed capability handlers with preconditions, sequential step receipts, cancellation/timeout/lease cleanup and forged-receipt rejection; it is ready for runner adapter wiring.
+- **Fast reflexes:** `src/reflex.ts` detects incoming projectiles (dodge/shield), dangerous falls, lava/fire, drowning and on-fire states with priorities/cooldowns; guard integrates them on physics ticks without taking a second pathfinder controller. Shield aiming, block placement/water-bucket clutch and nonlinear projectile prediction remain future work.
+- **Second renewable food source:** typed `wheat/carrot/potato/beetroot` cycles, reserve-preserving `chooseFoodCrop`, `tendCrop`/`harvestHomeCrop`, and workshop mixed-crop harvesting/planting integration; 13 crop tests.
+- **Natural-world evidence:** `lab/natural-check` starts a natural-generation seed-1567 private server and runs the ordinary runner with a deterministic local model stub. Observed: site surveyed with route/ground work, claimed, natural trees/leaves cleared, planks crafted, and starter cabin reached 2/143 verified blocks (`NATURAL_OK`) before the bounded smoke stopped. The full unaccelerated house/survival run remains open.
+- **Natural tree reachability:** timber repositioning now searches nearby safe stands around high logs, not just the player's current y.
+
+Final checks for this pass: `npm run check`; `npm test` **455/455**; `bash lab/reuse-check` (all CraftMind scenarios pass; the upstream collectblock tall-tree arm still intermittently times out); `bash lab/workshop-check --only --house-navigation` (`OPEN_PASSAGE_OK`, `LADDER_OK`); `bash lab/natural-check` (`NATURAL_OK`).

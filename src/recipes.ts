@@ -34,9 +34,42 @@ export class RecipeError extends Error {
 }
 
 export type Stock = Record<string, number>;
-export type RecipeKind = "craft" | "smelt";
-export type Station = "none" | "crafting_table" | "furnace";
-export type RecipeSource = "minecraft-data" | "smelting-map";
+export type RecipeKind = "craft" | "smelt" | "stonecutter" | "smithing" | "brew";
+export type Station =
+  | "none"
+  | "crafting_table"
+  | "furnace"
+  | "stonecutter"
+  | "smithing_table"
+  | "brewing_stand";
+export type RecipeSource =
+  | "minecraft-data"
+  | "smelting-map"
+  | "stonecutter-map"
+  | "smithing-map"
+  | "brewing-map";
+export type RawSourceKind = "mob" | "loot" | "trade";
+
+export type RawSourceInfo = {
+  item: string;
+  source: RawSourceKind;
+  /** Entity, block, structure/container or trader that provides the item. */
+  origin: string;
+  /** How the item is obtained, e.g. drop, shearing, block_loot, trade. */
+  method?: string;
+  chance?: number;
+  min?: number;
+  max?: number;
+  note?: string;
+};
+
+export type VirtualItemInfo = {
+  key: string;
+  /** Real registry item that represents this state in an inventory. */
+  baseItem: string;
+  variant: string;
+  description: string;
+};
 
 export type IngredientGroup = {
   /** Item units needed per recipe run for this group of equivalent slots. */
@@ -56,6 +89,10 @@ export type RecipePattern = {
   shaped: boolean;
   ingredientGroups: IngredientGroup[];
   source: RecipeSource;
+  /** Potion/state variant when the registry item alone does not distinguish it. */
+  variant?: string;
+  /** Real registry item for a virtual planning key (e.g. awkward_potion). */
+  baseItem?: string;
 };
 
 export type CompactRecipe = RecipePattern;
@@ -66,16 +103,31 @@ export type RecipeCoverage = {
   recipeItems: number;
   craftableItems: number;
   smeltableItems: number;
+  stonecutterItems: number;
+  smithableItems: number;
+  brewableItems: number;
   /** Number of concrete crafting recipe rows returned by Recipe.find. */
   rawCraftingRecipes: number;
   craftingPatterns: number;
   smeltingPatterns: number;
+  stonecutterPatterns: number;
+  smithingPatterns: number;
+  brewingPatterns: number;
   recipePatterns: number;
   shapedPatterns: number;
   shapelessPatterns: number;
   tablePatterns: number;
   smeltingRules: number;
+  stonecutterRules: number;
+  smithingRules: number;
   fuelItems: number;
+  brewingFuelItems: number;
+  rawSourceItems: number;
+  rawSourceEntries: number;
+  mobSourceItems: number;
+  lootSourceItems: number;
+  tradeSourceItems: number;
+  virtualItems: number;
   sources: string[];
   limitations: string[];
 };
@@ -85,6 +137,10 @@ export type RecipeQuery = {
   item?: string;
   known: boolean;
   recipes: CompactRecipe[];
+  /** Raw acquisition provenance for this item (never a fake crafting recipe). */
+  rawSources: RawSourceInfo[];
+  /** Present when the queried item is a virtual plan state (e.g. awkward_potion). */
+  virtual?: VirtualItemInfo;
   error?: PlannerIssue;
   coverage: RecipeCoverage;
   limitations: string[];
@@ -113,6 +169,10 @@ export type AcquisitionStep = {
   /** Concrete item inputs consumed by all runs of this step. */
   ingredients: Stock;
   source: RecipeSource;
+  /** Potion/state variant when the registry item alone does not distinguish it. */
+  variant?: string;
+  /** Real registry item for a virtual planning key (e.g. awkward_potion). */
+  baseItem?: string;
 };
 
 export type FuelUse = {
@@ -120,17 +180,24 @@ export type FuelUse = {
   count: number;
   fromStock: number;
   raw: number;
-  /** Maximum furnace smelts those items can complete. */
+  /** Maximum furnace smelts or brewing operations those items can complete. */
   capacity: number;
+  /** Present for non-furnace fuel (currently brewing_stand); omitted for furnace
+   * entries to keep the existing furnace result shape. */
+  station?: Exclude<Station, "none">;
 };
 
 export type PlanOptions = {
   /** Restrict what may be left as a raw need. Default: any no-recipe item,
    * plus known natural raw resources whose storage-block recipes are
-   * reversible (coal, raw ores, gems). */
+   * reversible (coal, raw ores, gems) and known raw-source materials. */
   raw?: boolean | readonly string[] | ((item: string) => boolean);
-  /** Explicit fuel item(s), in preference order, or false to ignore fuel. */
+  /** Explicit furnace fuel item(s), in preference order, or false to ignore
+   * fuel. A brewing plan also accepts blaze_powder here when explicitly named;
+   * otherwise brewing fuel defaults to auto (blaze_powder). */
   fuel?: string | readonly string[] | "auto" | false;
+  /** Explicit brewing fuel override. Falls back to fuel/catalog auto rules. */
+  brewingFuel?: string | readonly string[] | "auto" | false;
   /** False means the station is unavailable and a recipe requiring it fails. */
   stations?: Partial<Record<Exclude<Station, "none">, boolean>>;
   /** Check raw needs against a small common mining-tool policy. */
@@ -149,6 +216,9 @@ export type AcquisitionPlan = {
   goal: { item: string; count: number };
   steps: AcquisitionStep[];
   raw: Stock;
+  /** Provenance metadata for each raw need key; empty arrays for raw needs
+   * without a known mob/loot/trade source. Never invents recipe steps. */
+  rawSources: Record<string, RawSourceInfo[]>;
   fuel: FuelUse[];
   stations: Exclude<Station, "none">[];
   remainingStock: Stock;
@@ -161,8 +231,31 @@ const LIMITATIONS = [
   "Crafting data comes from minecraft-data 3.120.0 through prismarine-recipe Recipe.find/recipes; tag expansions present in that data are grouped as per-slot alternatives (e.g. plank species and coal/charcoal).",
   "minecraft-data does not expose furnace recipes through prismarine-recipe; smelting uses a small explicit table verified for 26.1 covering common ores, food, stone, glass, brick, terracotta and charcoal.",
   "minecraft-data 26.1 only lists the base log per wood species for the planks recipe; wood/stripped-log variants that are valid in-game tags are not claimed unless the registry recipe data contains them.",
-  "Stonecutter, smithing, brewing, trading, loot, mob drops and other non-crafting/non-furnace sources are not planned; such items become raw needs or typed errors depending on options.",
-  "Fuel comes from an explicit common-fuel table. Fuel is aggregated across smelt steps in a plan and is taken from stock first, then left as a raw need of the chosen fuel item; fuel itself is not recursively crafted.",
+  "Stonecutter planning uses an explicit common family map (stairs/slabs/walls from stone, cobblestone, stone bricks and deepslate families) verified for 26.1; it is not the full vanilla stonecutter recipe set and unsupported cuts remain unavailable.",
+  "Smithing planning uses an explicit netherite-upgrade map for classic diamond tools and armor; 1.20+ requires a netherite_upgrade_smithing_template while 1.16-1.19 omits it. Armor trims and other smithing transformations are not planned.",
+  "Brewing planning uses an explicit common potion chain over generic potion items plus virtual water_bottle/awkward_potion plan keys, because minecraft-data does not expose potion contents/components. Blaze powder is modeled as brewing fuel (20 brewing operations per powder; combining up to three bottles per operation is not modeled).",
+  "Raw-source metadata (mob drops, loot, trades) is provenance only; it does not plan combat, shearing, looting chests, villager trading, or guarantee drop rates. Items with recipes are only treated as raw when their option permits it or they are explicitly in the raw-source raw set.",
+  "Fuel comes from explicit common-fuel tables. Furnace fuel is aggregated across smelt steps and brewing fuel across brew steps; fuel is taken from stock first, then left as a raw need or planned from allowed ingredients when possible. Furnace fuel itself is not recursively crafted.",
+  "Execution limitation: the Skills executor currently performs craft and smelt steps only. Stonecutter, smithing and brewing steps are planning metadata and require station interaction not implemented by this module.",
+];
+
+const WOOL_COLORS = [
+  "white",
+  "orange",
+  "magenta",
+  "light_blue",
+  "yellow",
+  "lime",
+  "pink",
+  "gray",
+  "light_gray",
+  "cyan",
+  "purple",
+  "blue",
+  "brown",
+  "green",
+  "red",
+  "black",
 ];
 
 /** Natural raw resources whose reversible storage-block recipes would
@@ -193,6 +286,7 @@ const BASE_RAW_ITEMS = [
   "quartz",
   "amethyst_shard",
   "netherite_scrap",
+  "netherite_upgrade_smithing_template",
   "wheat",
   "sugar_cane",
   "string",
@@ -206,6 +300,7 @@ const BASE_RAW_ITEMS = [
   "honeycomb",
   "slime_ball",
   "gunpowder",
+  ...WOOL_COLORS.map((color) => `${color}_wool`),
 ];
 
 const DEFAULT_PREFERENCE = [
@@ -322,6 +417,169 @@ const AUTO_STOCK_FUEL_ORDER = [
   "lava_bucket",
 ];
 
+/** Brewing operations completed per fuel item (Java Edition: one blaze powder
+ * provides 20 brewing fuel points/operations). */
+const BREWING_FUEL: Record<string, number> = {
+  blaze_powder: 20,
+};
+
+const AUTO_BREWING_FUEL_ORDER = ["blaze_powder"];
+
+function parseReleaseVersion(version: string): number[] | undefined {
+  if (!/^\d+(?:\.\d+)+$/.test(version)) return undefined;
+  return version.split(".").map((part) => Number(part));
+}
+
+/** Compare numeric release versions. For unparseable snapshot/legacy strings,
+ * only the explicitly verified CURRENT_VERSION is treated as matching. */
+function versionAtLeast(version: string, minimum: string): boolean {
+  if (version === CURRENT_VERSION) return true;
+  const current = parseReleaseVersion(version);
+  const floor = parseReleaseVersion(minimum);
+  if (!current || !floor) return false;
+  const length = Math.max(current.length, floor.length);
+  for (let i = 0; i < length; i++) {
+    const a = current[i] ?? 0;
+    const b = floor[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return true;
+}
+
+/** Explicit common stonecutter families. Each base block can be cut into the
+ * listed stairs (1), slabs (2) and walls (1) per input block. Entries absent
+ * from a version's registry are skipped; this is intentionally smaller than
+ * the full vanilla stonecutter recipe data. */
+type StonecutterFamily = {
+  base: string;
+  stairs?: string;
+  slab?: string;
+  wall?: string;
+  since?: string;
+};
+
+const STONECUTTER_FAMILIES: StonecutterFamily[] = [
+  { base: "stone", stairs: "stone_stairs", slab: "stone_slab" },
+  { base: "smooth_stone", slab: "smooth_stone_slab" },
+  { base: "cobblestone", stairs: "cobblestone_stairs", slab: "cobblestone_slab", wall: "cobblestone_wall" },
+  { base: "mossy_cobblestone", stairs: "mossy_cobblestone_stairs", slab: "mossy_cobblestone_slab", wall: "mossy_cobblestone_wall" },
+  { base: "stone_bricks", stairs: "stone_brick_stairs", slab: "stone_brick_slab", wall: "stone_brick_wall" },
+  { base: "cobbled_deepslate", stairs: "cobbled_deepslate_stairs", slab: "cobbled_deepslate_slab", wall: "cobbled_deepslate_wall" },
+  { base: "polished_deepslate", stairs: "polished_deepslate_stairs", slab: "polished_deepslate_slab", wall: "polished_deepslate_wall" },
+  { base: "deepslate_bricks", stairs: "deepslate_brick_stairs", slab: "deepslate_brick_slab", wall: "deepslate_brick_wall" },
+  { base: "deepslate_tiles", stairs: "deepslate_tile_stairs", slab: "deepslate_tile_slab", wall: "deepslate_tile_wall" },
+  { base: "bricks", stairs: "brick_stairs", slab: "brick_slab", wall: "brick_wall" },
+  { base: "mud_bricks", stairs: "mud_brick_stairs", slab: "mud_brick_slab", wall: "mud_brick_wall" },
+  { base: "sandstone", stairs: "sandstone_stairs", slab: "sandstone_slab", wall: "sandstone_wall" },
+  { base: "red_sandstone", stairs: "red_sandstone_stairs", slab: "red_sandstone_slab", wall: "red_sandstone_wall" },
+  { base: "blackstone", stairs: "blackstone_stairs", slab: "blackstone_slab", wall: "blackstone_wall" },
+  { base: "polished_blackstone", stairs: "polished_blackstone_stairs", slab: "polished_blackstone_slab", wall: "polished_blackstone_wall" },
+  { base: "polished_blackstone_bricks", stairs: "polished_blackstone_brick_stairs", slab: "polished_blackstone_brick_slab", wall: "polished_blackstone_brick_wall" },
+  { base: "prismarine", stairs: "prismarine_stairs", slab: "prismarine_slab", wall: "prismarine_wall" },
+  { base: "prismarine_bricks", stairs: "prismarine_brick_stairs", slab: "prismarine_brick_slab" },
+  { base: "dark_prismarine", stairs: "dark_prismarine_stairs", slab: "dark_prismarine_slab" },
+];
+
+type StonecutterRule = { input: string; output: string; count: number; since?: string };
+
+const STONECUTTER_RULES: StonecutterRule[] = [
+  ...STONECUTTER_FAMILIES.flatMap((family) => {
+    const since = family.since ?? "1.14";
+    const rules: StonecutterRule[] = [];
+    if (family.stairs) rules.push({ input: family.base, output: family.stairs, count: 1, since });
+    if (family.slab) rules.push({ input: family.base, output: family.slab, count: 2, since });
+    if (family.wall) rules.push({ input: family.base, output: family.wall, count: 1, since });
+    return rules;
+  }),
+  // Verified deepslate chisel->brick conversions that keep the same 1:1
+  // material cost as crafting; direct cobbled->bricks/tiles shortcuts are not
+  // claimed so existing crafting-chain plans stay stable.
+  { input: "cobbled_deepslate", output: "polished_deepslate", count: 1, since: "1.14" },
+  { input: "polished_deepslate", output: "deepslate_bricks", count: 1, since: "1.14" },
+];
+
+/** Classic diamond tools/armor upgraded to netherite at a smithing table.
+ * Newer 26.1-only netherite variants are not claimed because vanilla smithing
+ * data is not present in minecraft-data. */
+const NETHERITE_SMITHING_PAIRS = [
+  ["diamond_sword", "netherite_sword"],
+  ["diamond_shovel", "netherite_shovel"],
+  ["diamond_pickaxe", "netherite_pickaxe"],
+  ["diamond_axe", "netherite_axe"],
+  ["diamond_hoe", "netherite_hoe"],
+  ["diamond_helmet", "netherite_helmet"],
+  ["diamond_chestplate", "netherite_chestplate"],
+  ["diamond_leggings", "netherite_leggings"],
+  ["diamond_boots", "netherite_boots"],
+] as const;
+
+type PotionEffectRule = { ingredient: string; effect: string };
+
+/** Direct awkward-potion brewing ingredients. Secondary fermented-eye
+ * transformations are represented separately for weakness only; other
+ * secondary transformations are not claimed. */
+const POTION_EFFECTS: PotionEffectRule[] = [
+  { ingredient: "glistering_melon_slice", effect: "healing" },
+  { ingredient: "ghast_tear", effect: "regeneration" },
+  { ingredient: "blaze_powder", effect: "strength" },
+  { ingredient: "sugar", effect: "swiftness" },
+  { ingredient: "magma_cream", effect: "fire_resistance" },
+  { ingredient: "golden_carrot", effect: "night_vision" },
+  { ingredient: "rabbit_foot", effect: "leaping" },
+  { ingredient: "pufferfish", effect: "water_breathing" },
+  { ingredient: "phantom_membrane", effect: "slow_falling" },
+  { ingredient: "turtle_helmet", effect: "turtle_master" },
+  { ingredient: "spider_eye", effect: "poison" },
+];
+
+const EXPLICIT_LOOT_SOURCES: Omit<RawSourceInfo, "item">[] = [
+  { source: "loot", origin: "clay", method: "block_loot", min: 4, max: 4, note: "without Silk Touch" },
+  { source: "loot", origin: "gravel", method: "block_loot", note: "without Silk Touch" },
+  { source: "loot", origin: "stone", method: "block_loot", note: "without Silk Touch" },
+  { source: "loot", origin: "deepslate", method: "block_loot", note: "without Silk Touch" },
+  { source: "loot", origin: "bastion_remnant", method: "chest_loot", note: "netherite upgrade template" },
+  { source: "loot", origin: "end_city_ship", method: "item_frame", note: "elytra" },
+];
+
+const EXPLICIT_LOOT_ITEMS: Record<string, Omit<RawSourceInfo, "item">[]> = {
+  clay_ball: [EXPLICIT_LOOT_SOURCES[0]],
+  flint: [EXPLICIT_LOOT_SOURCES[1]],
+  cobblestone: [EXPLICIT_LOOT_SOURCES[2]],
+  cobbled_deepslate: [EXPLICIT_LOOT_SOURCES[3]],
+  netherite_upgrade_smithing_template: [EXPLICIT_LOOT_SOURCES[4]],
+  elytra: [EXPLICIT_LOOT_SOURCES[5]],
+  nether_star: [{ source: "mob", origin: "wither", method: "boss_drop" }],
+  totem_of_undying: [{ source: "mob", origin: "evoker", method: "drop" }],
+  dragon_egg: [{ source: "mob", origin: "ender_dragon", method: "boss_drop" }],
+  dragon_breath: [{ source: "mob", origin: "ender_dragon", method: "breath_collection", min: 1, max: 1, note: "collect dragon breath with a glass bottle" }],
+  turtle_scute: [{ source: "mob", origin: "turtle", method: "growth_drop", note: "baby turtle reaching adulthood" }],
+  armadillo_scute: [{ source: "mob", origin: "armadillo", method: "brush", note: "brush an armadillo" }],
+};
+
+const EXPLICIT_SHEARING_SOURCES: Record<string, Omit<RawSourceInfo, "item">[]> = {};
+for (const color of WOOL_COLORS) {
+  EXPLICIT_SHEARING_SOURCES[`${color}_wool`] = [
+    {
+      source: "mob",
+      origin: "sheep",
+      method: "shearing",
+      min: 1,
+      max: 3,
+      note: color === "white" ? "white sheep" : "dyed sheep of this color",
+    },
+  ];
+}
+
+const EXPLICIT_TRADE_SOURCES: Record<string, Omit<RawSourceInfo, "item">[]> = {
+  emerald: [{ source: "trade", origin: "villager_trading", method: "trade", note: "sell crops/goods to villagers" }],
+  bread: [{ source: "trade", origin: "farmer_villager", method: "trade" }],
+  apple: [{ source: "trade", origin: "farmer_villager", method: "trade" }],
+  ender_pearl: [{ source: "trade", origin: "cleric_villager", method: "trade" }],
+  arrow: [{ source: "trade", origin: "fletcher_villager", method: "trade" }],
+  bow: [{ source: "trade", origin: "fletcher_villager", method: "trade" }],
+  crossbow: [{ source: "trade", origin: "fletcher_villager", method: "trade" }],
+};
+
 const RAW_TOOL_REQUIREMENTS: Record<string, string> = {
   cobblestone: "wooden_pickaxe",
   cobbled_deepslate: "wooden_pickaxe",
@@ -369,6 +627,16 @@ type RegistryLike = {
   items: Record<number, { id: number; name: string } | undefined>;
   itemsByName: Record<string, { id: number; name: string } | undefined>;
   recipes: Record<string, unknown[]>;
+  entityLoot?: Record<
+    string,
+    {
+      drops?: {
+        item: string;
+        dropChance?: number;
+        stackSizeRange?: (number | null)[];
+      }[];
+    }
+  >;
 };
 
 type RawRecipeLike = {
@@ -382,9 +650,12 @@ type Catalog = {
   version: string;
   registry: RegistryLike;
   knownItems: Set<string>;
+  virtualItems: Map<string, VirtualItemInfo>;
   recipesByOutput: Map<string, RecipePattern[]>;
   rawBase: Set<string>;
+  rawSourcesByItem: Map<string, RawSourceInfo[]>;
   fuel: Record<string, number>;
+  brewingFuel: Record<string, number>;
   coverage: RecipeCoverage;
   limitations: string[];
 };
@@ -424,7 +695,7 @@ function cloneStock(input: Stock): Stock {
 }
 
 function clonePattern(pattern: RecipePattern): CompactRecipe {
-  return {
+  const cloned: CompactRecipe = {
     output: pattern.output,
     outputCount: pattern.outputCount,
     kind: pattern.kind,
@@ -437,6 +708,9 @@ function clonePattern(pattern: RecipePattern): CompactRecipe {
     })),
     source: pattern.source,
   };
+  if (pattern.variant !== undefined) cloned.variant = pattern.variant;
+  if (pattern.baseItem !== undefined) cloned.baseItem = pattern.baseItem;
+  return cloned;
 }
 
 function clonePatterns(patterns: readonly RecipePattern[]): CompactRecipe[] {
@@ -447,6 +721,9 @@ function patternSignature(pattern: RecipePattern): string {
   const groups = pattern.ingredientGroups
     .map((group) => `${group.count}:${group.alternatives.join(",")}`)
     .join(";");
+  const extra =
+    (pattern.variant !== undefined ? `|v:${pattern.variant}` : "") +
+    (pattern.baseItem !== undefined ? `|b:${pattern.baseItem}` : "");
   return [
     pattern.output,
     pattern.outputCount,
@@ -455,7 +732,7 @@ function patternSignature(pattern: RecipePattern): string {
     pattern.requiresTable ? "T" : "F",
     pattern.shaped ? "S" : "L",
     groups,
-  ].join("|");
+  ].join("|") + extra;
 }
 
 function alignShapelessColumns(columns: Set<string>[], items: string[]) {
@@ -647,6 +924,69 @@ function buildCraftPatternsFor(
   return { patterns, rawCount: rawRecipes.length };
 }
 
+function cloneRawSources(sources: readonly RawSourceInfo[]): RawSourceInfo[] {
+  return sources.map((source) => ({ ...source }));
+}
+
+function buildRawSources(
+  registry: RegistryLike,
+  knownItems: Set<string>,
+): Map<string, RawSourceInfo[]> {
+  const map = new Map<string, RawSourceInfo[]>();
+  const seen = new Set<string>();
+  const add = (item: string, info: Omit<RawSourceInfo, "item">) => {
+    if (!knownItems.has(item)) return;
+    const key = [item, info.source, info.origin, info.method ?? ""].join("|");
+    if (seen.has(key)) return;
+    seen.add(key);
+    const list = map.get(item) ?? [];
+    list.push({ item, ...info });
+    map.set(item, list);
+  };
+  for (const [item, sources] of Object.entries(EXPLICIT_LOOT_ITEMS)) {
+    for (const info of sources) add(item, info);
+  }
+  for (const [item, sources] of Object.entries(EXPLICIT_SHEARING_SOURCES)) {
+    for (const info of sources) add(item, info);
+  }
+  for (const [item, sources] of Object.entries(EXPLICIT_TRADE_SOURCES)) {
+    for (const info of sources) add(item, info);
+  }
+  const entityLoot = registry.entityLoot ?? {};
+  for (const mob of Object.keys(entityLoot).sort()) {
+    for (const drop of entityLoot[mob]?.drops ?? []) {
+      if (!drop.item || !knownItems.has(drop.item)) continue;
+      if (typeof drop.dropChance === "number" && drop.dropChance <= 0) continue;
+      const [rawMin, rawMax] = drop.stackSizeRange ?? [];
+      const info: Omit<RawSourceInfo, "item"> = {
+        source: "mob",
+        origin: mob,
+        method: "drop",
+      };
+      if (typeof drop.dropChance === "number") info.chance = drop.dropChance;
+      if (typeof rawMin === "number") info.min = rawMin;
+      if (typeof rawMax === "number") info.max = rawMax;
+      add(drop.item, info);
+    }
+  }
+  for (const sources of map.values()) {
+    sources.sort((a, b) =>
+      a.source.localeCompare(b.source) ||
+      a.origin.localeCompare(b.origin) ||
+      (a.method ?? "").localeCompare(b.method ?? ""),
+    );
+  }
+  return map;
+}
+
+function kindRank(kind: RecipeKind): number {
+  if (kind === "craft") return 0;
+  if (kind === "smelt") return 1;
+  if (kind === "stonecutter") return 2;
+  if (kind === "smithing") return 3;
+  return 4;
+}
+
 function buildCatalog(version: string): Catalog {
   assertSupportedVersion(version);
   let registry: RegistryLike;
@@ -663,7 +1003,32 @@ function buildCatalog(version: string): Catalog {
     Recipe: { find(id: number, metadata: number | null): RawRecipeLike[] };
   };
   const { Recipe } = loader(registry);
-  const knownItems = new Set(Object.keys(registry.itemsByName));
+  const registryKnownItems = new Set(Object.keys(registry.itemsByName));
+  const virtualItems = new Map<string, VirtualItemInfo>();
+  const brewingBaseAvailable =
+    versionAtLeast(version, "1.9") &&
+    registryKnownItems.has("potion") &&
+    registryKnownItems.has("nether_wart");
+  if (brewingBaseAvailable) {
+    virtualItems.set("water_bottle", {
+      key: "water_bottle",
+      baseItem: "potion",
+      variant: "water",
+      description:
+        "Virtual plan key for a glass bottle filled with water (real item: potion with water contents).",
+    });
+    virtualItems.set("awkward_potion", {
+      key: "awkward_potion",
+      baseItem: "potion",
+      variant: "awkward",
+      description:
+        "Virtual plan key for an awkward potion (real item: potion with awkward contents).",
+    });
+  }
+  const knownItems = new Set<string>([
+    ...registryKnownItems,
+    ...virtualItems.keys(),
+  ]);
   const recipesByOutput = new Map<string, RecipePattern[]>();
   let rawCraftingRecipes = 0;
   let shapedPatterns = 0;
@@ -671,6 +1036,9 @@ function buildCatalog(version: string): Catalog {
   let tablePatterns = 0;
   const craftableItems = new Set<string>();
   const smeltableItems = new Set<string>();
+  const stonecutterItems = new Set<string>();
+  const smithableItems = new Set<string>();
+  const brewableItems = new Set<string>();
 
   for (const key of Object.keys(registry.recipes)) {
     const outputId = Number(key);
@@ -731,9 +1099,160 @@ function buildCatalog(version: string): Catalog {
     ]);
     smeltingPatterns++;
   }
+
+  let stonecutterRules = 0;
+  let stonecutterPatterns = 0;
+  for (const rule of STONECUTTER_RULES) {
+    if (!versionAtLeast(version, rule.since ?? "1.14")) continue;
+    if (!knownItems.has(rule.input) || !knownItems.has(rule.output)) continue;
+    stonecutterRules++;
+    stonecutterItems.add(rule.output);
+    const pattern: RecipePattern = {
+      output: rule.output,
+      outputCount: rule.count,
+      kind: "stonecutter",
+      station: "stonecutter",
+      requiresTable: false,
+      shaped: false,
+      ingredientGroups: [{ count: 1, alternatives: [rule.input] }],
+      source: "stonecutter-map",
+    };
+    recipesByOutput.set(rule.output, [
+      ...(recipesByOutput.get(rule.output) ?? []),
+      pattern,
+    ]);
+    stonecutterPatterns++;
+  }
+
+  let smithingRules = 0;
+  let smithingPatterns = 0;
+  if (versionAtLeast(version, "1.16")) {
+    for (const [diamondItem, netheriteItem] of NETHERITE_SMITHING_PAIRS) {
+      if (!knownItems.has(diamondItem) || !knownItems.has(netheriteItem)) continue;
+      if (!knownItems.has("netherite_ingot")) continue;
+      const groups: IngredientGroup[] = [
+        { count: 1, alternatives: [diamondItem] },
+        { count: 1, alternatives: ["netherite_ingot"] },
+      ];
+      if (versionAtLeast(version, "1.20")) {
+        if (!knownItems.has("netherite_upgrade_smithing_template")) continue;
+        groups.push({
+          count: 1,
+          alternatives: ["netherite_upgrade_smithing_template"],
+        });
+      }
+      smithingRules++;
+      smithableItems.add(netheriteItem);
+      const pattern: RecipePattern = {
+        output: netheriteItem,
+        outputCount: 1,
+        kind: "smithing",
+        station: "smithing_table",
+        requiresTable: false,
+        shaped: false,
+        ingredientGroups: groups,
+        source: "smithing-map",
+      };
+      recipesByOutput.set(netheriteItem, [
+        ...(recipesByOutput.get(netheriteItem) ?? []),
+        pattern,
+      ]);
+      smithingPatterns++;
+    }
+  }
+
+  let brewingPatterns = 0;
+  if (brewingBaseAvailable) {
+    const addBrewPattern = (
+      output: string,
+      groups: IngredientGroup[],
+      variant: string,
+      baseItem?: string,
+    ) => {
+      if (!knownItems.has(output)) return;
+      if (
+        groups.some((group) =>
+          group.alternatives.some((alt) => !knownItems.has(alt)),
+        )
+      )
+        return;
+      brewableItems.add(output);
+      const pattern: RecipePattern = {
+        output,
+        outputCount: 1,
+        kind: "brew",
+        station: "brewing_stand",
+        requiresTable: false,
+        shaped: false,
+        ingredientGroups: groups,
+        source: "brewing-map",
+        variant,
+      };
+      if (baseItem !== undefined) pattern.baseItem = baseItem;
+      recipesByOutput.set(output, [
+        ...(recipesByOutput.get(output) ?? []),
+        pattern,
+      ]);
+      brewingPatterns++;
+    };
+    const awkwardGroups: IngredientGroup[] = [
+      // Generic potion is accepted as a water-bottle alias from stock because
+      // minecraft-data does not expose potion contents/components.
+      { count: 1, alternatives: ["water_bottle", "potion"] },
+      { count: 1, alternatives: ["nether_wart"] },
+    ];
+    addBrewPattern("awkward_potion", awkwardGroups, "awkward", "potion");
+    addBrewPattern("potion", awkwardGroups, "awkward", "potion");
+    for (const rule of POTION_EFFECTS) {
+      if (!knownItems.has(rule.ingredient)) continue;
+      addBrewPattern(
+        "potion",
+        [
+          { count: 1, alternatives: ["awkward_potion"] },
+          { count: 1, alternatives: [rule.ingredient] },
+        ],
+        rule.effect,
+        "potion",
+      );
+    }
+    if (knownItems.has("fermented_spider_eye")) {
+      addBrewPattern(
+        "potion",
+        [
+          { count: 1, alternatives: ["water_bottle"] },
+          { count: 1, alternatives: ["fermented_spider_eye"] },
+        ],
+        "weakness",
+        "potion",
+      );
+    }
+    if (knownItems.has("gunpowder")) {
+      addBrewPattern(
+        "splash_potion",
+        [
+          { count: 1, alternatives: ["potion"] },
+          { count: 1, alternatives: ["gunpowder"] },
+        ],
+        "splash",
+        "splash_potion",
+      );
+    }
+    if (knownItems.has("dragon_breath")) {
+      addBrewPattern(
+        "lingering_potion",
+        [
+          { count: 1, alternatives: ["splash_potion"] },
+          { count: 1, alternatives: ["dragon_breath"] },
+        ],
+        "lingering",
+        "lingering_potion",
+      );
+    }
+  }
+
   for (const patterns of recipesByOutput.values()) {
     patterns.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === "craft" ? -1 : 1;
+      if (a.kind !== b.kind) return kindRank(a.kind) - kindRank(b.kind);
       return patternSignature(a).localeCompare(patternSignature(b));
     });
   }
@@ -742,19 +1261,33 @@ function buildCatalog(version: string): Catalog {
   for (const [item, rate] of Object.entries(SMELTING_FUEL)) {
     if (knownItems.has(item) && rate > 0) fuel[item] = rate;
   }
+  const brewingFuel: Record<string, number> = {};
+  for (const [item, rate] of Object.entries(BREWING_FUEL)) {
+    if (knownItems.has(item) && rate > 0) brewingFuel[item] = rate;
+  }
+  const rawSourcesByItem = buildRawSources(registry, registryKnownItems);
+  const rawSourceItems = [...rawSourcesByItem.keys()].sort();
+  const countSource = (kind: RawSourceKind) =>
+    rawSourceItems.filter((item) =>
+      (rawSourcesByItem.get(item) ?? []).some((entry) => entry.source === kind),
+    ).length;
 
   const limitations = [...LIMITATIONS];
   const coverage: RecipeCoverage = {
     version,
-    registryItems: knownItems.size,
+    registryItems: registryKnownItems.size,
     recipeItems: recipesByOutput.size,
     craftableItems: craftableItems.size,
     smeltableItems: smeltableItems.size,
+    stonecutterItems: stonecutterItems.size,
+    smithableItems: smithableItems.size,
+    brewableItems: brewableItems.size,
     rawCraftingRecipes,
-    craftingPatterns:
-      shapedPatterns +
-      shapelessPatterns,
+    craftingPatterns: shapedPatterns + shapelessPatterns,
     smeltingPatterns,
+    stonecutterPatterns,
+    smithingPatterns,
+    brewingPatterns,
     recipePatterns: [...recipesByOutput.values()].reduce(
       (sum, patterns) => sum + patterns.length,
       0,
@@ -763,17 +1296,41 @@ function buildCatalog(version: string): Catalog {
     shapelessPatterns,
     tablePatterns,
     smeltingRules,
+    stonecutterRules,
+    smithingRules,
     fuelItems: Object.keys(fuel).length,
-    sources: ["minecraft-data", "prismarine-recipe", "explicit-smelting/26.1"],
+    brewingFuelItems: Object.keys(brewingFuel).length,
+    rawSourceItems: rawSourceItems.length,
+    rawSourceEntries: rawSourceItems.reduce(
+      (sum, item) => sum + (rawSourcesByItem.get(item)?.length ?? 0),
+      0,
+    ),
+    mobSourceItems: countSource("mob"),
+    lootSourceItems: countSource("loot"),
+    tradeSourceItems: countSource("trade"),
+    virtualItems: virtualItems.size,
+    sources: [
+      "minecraft-data",
+      "prismarine-recipe",
+      "explicit-smelting/26.1",
+      "explicit-stonecutter/26.1",
+      "explicit-smithing/26.1",
+      "explicit-brewing/26.1",
+      "minecraft-data-entity-loot",
+      "explicit-raw-sources/26.1",
+    ],
     limitations,
   };
   return {
     version,
     registry,
     knownItems,
+    virtualItems,
     recipesByOutput,
     rawBase: new Set(BASE_RAW_ITEMS),
+    rawSourcesByItem,
     fuel,
+    brewingFuel,
     coverage,
     limitations,
   };
@@ -788,7 +1345,8 @@ function getCatalog(versionInput?: string): Catalog {
   return built;
 }
 
-/** True when the item name exists in the registry for this version. */
+/** True when the item name exists in the registry for this version, or is a
+ * documented virtual planning state such as water_bottle/awkward_potion. */
 export function isKnownItem(version: string, item: string): boolean {
   const catalog = getCatalog(version);
   return typeof item === "string" && catalog.knownItems.has(item);
@@ -796,13 +1354,21 @@ export function isKnownItem(version: string, item: string): boolean {
 
 /** Compact recipe/catalog query. With no item it returns only coverage.
  * With an item it returns concrete patterns for that item (including
- * alternatives and smelting rules) without dumping the whole catalog. */
+ * alternatives, station conversions and raw provenance) without dumping the
+ * whole catalog. */
 export function recipeQuery(version: string = CURRENT_VERSION, item?: string): RecipeQuery {
   const catalog = getCatalog(version);
   const coverage = catalog.coverage;
   const limitations = [...catalog.limitations];
   if (item === undefined) {
-    return { version: catalog.version, known: false, recipes: [], coverage, limitations };
+    return {
+      version: catalog.version,
+      known: false,
+      recipes: [],
+      rawSources: [],
+      coverage,
+      limitations,
+    };
   }
   const known = catalog.knownItems.has(item);
   const patterns = known
@@ -813,9 +1379,12 @@ export function recipeQuery(version: string = CURRENT_VERSION, item?: string): R
     item,
     known,
     recipes: patterns,
+    rawSources: cloneRawSources(catalog.rawSourcesByItem.get(item) ?? []),
     coverage,
     limitations,
   };
+  const virtual = catalog.virtualItems.get(item);
+  if (virtual) query.virtual = { ...virtual };
   if (!known) {
     query.error = {
       code: "unknown_item",
@@ -838,6 +1407,9 @@ type PlanCandidate = {
   state: MutableState;
   score: PlanScore;
   issues: PlannerIssue[];
+  /** Pattern kind of the top-level step added by this candidate, used only
+   * for deterministic tie-breaking (stonecutter cuts over equivalent crafts). */
+  topKind?: RecipeKind;
 };
 
 type PlanScore = {
@@ -939,6 +1511,14 @@ function addStock(stock: Stock, item: string, amount: number) {
   stock[item] = (stock[item] ?? 0) + amount;
 }
 
+const STATION_LABELS: Record<Exclude<Station, "none">, string> = {
+  crafting_table: "a crafting table",
+  furnace: "a furnace",
+  stonecutter: "a stonecutter",
+  smithing_table: "a smithing table",
+  brewing_stand: "a brewing stand",
+};
+
 function produce(
   item: string,
   qty: number,
@@ -985,22 +1565,18 @@ function produce(
     } else {
       const patterns = ctx.catalog.recipesByOutput.get(item) ?? [];
       for (const pattern of patterns) {
-        if (pattern.requiresTable && ctx.options.stations?.crafting_table === false) {
+        const station: Exclude<Station, "none"> | undefined =
+          pattern.station !== "none"
+            ? pattern.station
+            : pattern.requiresTable
+              ? "crafting_table"
+              : undefined;
+        if (station && ctx.options.stations?.[station] === false) {
           failures.push(
-            makeIssue("missing_station", `${pattern.output} needs a crafting table`, {
+            makeIssue("missing_station", `${pattern.output} needs ${STATION_LABELS[station]}`, {
               item: pattern.output,
               ingredient: item,
-              station: "crafting_table",
-            }),
-          );
-          continue;
-        }
-        if (pattern.station === "furnace" && ctx.options.stations?.furnace === false) {
-          failures.push(
-            makeIssue("missing_station", `${pattern.output} needs a furnace`, {
-              item: pattern.output,
-              ingredient: item,
-              station: "furnace",
+              station,
             }),
           );
           continue;
@@ -1021,7 +1597,18 @@ function produce(
   if (candidates.length) {
     let best = candidates[0];
     for (let i = 1; i < candidates.length; i++) {
-      if (betterScore(candidates[i].score, best.score)) best = candidates[i];
+      const candidate = candidates[i];
+      if (betterScore(candidate.score, best.score)) {
+        best = candidate;
+      } else if (
+        candidate.score.rawTotal === best.score.rawTotal &&
+        candidate.score.rawTypes === best.score.rawTypes &&
+        candidate.score.steps === best.score.steps &&
+        candidate.topKind === "stonecutter" &&
+        best.topKind !== "stonecutter"
+      ) {
+        best = candidate;
+      }
     }
     return best;
   }
@@ -1133,7 +1720,7 @@ function tryPattern(
   }
 
   const producedCount = runs * pattern.outputCount;
-  state.steps.push({
+  const step: AcquisitionStep = {
     kind: pattern.kind,
     item: pattern.output,
     count: producedCount,
@@ -1143,11 +1730,14 @@ function tryPattern(
     requiresTable: pattern.requiresTable,
     ingredients: sortedStock(usedIngredients),
     source: pattern.source,
-  });
+  };
+  if (pattern.variant !== undefined) step.variant = pattern.variant;
+  if (pattern.baseItem !== undefined) step.baseItem = pattern.baseItem;
+  state.steps.push(step);
   state.produced[pattern.output] = (state.produced[pattern.output] ?? 0) + producedCount;
   addStock(state.stock, pattern.output, producedCount);
   takeStock(state.stock, pattern.output, remaining);
-  return { ok: true, state, score: scoreState(state), issues: [] };
+  return { ok: true, state, score: scoreState(state), issues: [], topKind: pattern.kind };
 }
 
 function fuelNeededFor(smelts: number, rate: number): number {
@@ -1290,6 +1880,192 @@ function applyFuel(
   return { fuel: fuelUses, issues };
 }
 
+function brewingFuelRawAllowed(ctx: PlanContext, item: string): boolean {
+  const rawOption = ctx.options.raw;
+  if (rawOption === false) return false;
+  if (rawOption === true || rawOption === undefined) {
+    // Fuel table items are explicit fuel needs and are not recursively
+    // crafted by default, mirroring the furnace fuel policy.
+    return true;
+  }
+  if (Array.isArray(rawOption)) return rawOption.includes(item);
+  if (typeof rawOption === "function") return rawOption(item) === true;
+  return false;
+}
+
+function resolveBrewingOption(ctx: PlanContext): {
+  disabled: boolean;
+  explicit?: string[];
+} {
+  const brewingOption = ctx.options.brewingFuel;
+  const fuelOption = ctx.options.fuel;
+  if (
+    brewingOption === false ||
+    (brewingOption === undefined && fuelOption === false)
+  ) {
+    return { disabled: true };
+  }
+  if (brewingOption !== undefined && brewingOption !== "auto") {
+    if (typeof brewingOption === "string") return { disabled: false, explicit: [brewingOption] };
+    if (Array.isArray(brewingOption)) {
+      return { disabled: false, explicit: [...brewingOption] };
+    }
+  }
+  if (brewingOption === "auto") return { disabled: false };
+  if (fuelOption && fuelOption !== "auto") {
+    if (typeof fuelOption === "string") {
+      if (ctx.catalog.brewingFuel[fuelOption]) {
+        return { disabled: false, explicit: [fuelOption] };
+      }
+    } else if (Array.isArray(fuelOption)) {
+      const valid = fuelOption.filter((item) => ctx.catalog.brewingFuel[item]);
+      if (valid.length) return { disabled: false, explicit: valid };
+    }
+  }
+  return { disabled: false };
+}
+
+function applyBrewingFuel(
+  state: MutableState,
+  operations: number,
+  ctx: PlanContext,
+): { fuel: FuelUse[]; issues: PlannerIssue[] } {
+  if (operations <= 0) return { fuel: [], issues: [] };
+  const option = resolveBrewingOption(ctx);
+  if (option.disabled) return { fuel: [], issues: [] };
+  const explicit = option.explicit;
+  const fuelUses: FuelUse[] = [];
+  const issues: PlannerIssue[] = [];
+  let remaining = operations;
+  const consumeFromStock = (item: string) => {
+    if (remaining <= 0) return;
+    const rate = ctx.catalog.brewingFuel[item];
+    if (!rate) return;
+    const have = state.stock[item] ?? 0;
+    if (have <= 0) return;
+    const needed = fuelNeededFor(remaining, rate);
+    const used = Math.min(have, needed);
+    if (used <= 0) return;
+    takeStock(state.stock, item, used);
+    const capacity = fuelCapacity(used, rate);
+    const covered = Math.min(remaining, capacity);
+    remaining -= covered;
+    fuelUses.push({
+      item,
+      count: used,
+      fromStock: used,
+      raw: 0,
+      capacity,
+      station: "brewing_stand",
+    });
+  };
+  const acquireFallback = (fallback: string) => {
+    const rate = ctx.catalog.brewingFuel[fallback];
+    const count = fuelNeededFor(remaining, rate);
+    const capacity = fuelCapacity(count, rate);
+    if (brewingFuelRawAllowed(ctx, fallback)) {
+      state.raw[fallback] = (state.raw[fallback] ?? 0) + count;
+      fuelUses.push({
+        item: fallback,
+        count,
+        fromStock: 0,
+        raw: count,
+        capacity,
+        station: "brewing_stand",
+      });
+      remaining = Math.max(0, remaining - Math.min(remaining, capacity));
+      return;
+    }
+    const startSteps = state.steps.length;
+    const candidate = produce(fallback, count, cloneState(state), [], ctx);
+    if (!candidate.ok) {
+      issues.push(
+        makeIssue(
+          "unavailable_ingredient",
+          `Brewing fuel ${fallback} is needed but not an allowed raw item`,
+          { item: fallback, ingredient: fallback, station: "brewing_stand" },
+        ),
+      );
+      return;
+    }
+    const newSteps = candidate.state.steps.slice(startSteps);
+    const merged = candidate.state;
+    if (newSteps.length) {
+      const existing = merged.steps.slice(0, startSteps);
+      const brewIndex = existing.findIndex((step) => step.kind === "brew");
+      const at = brewIndex >= 0 ? brewIndex : existing.length;
+      merged.steps = [
+        ...existing.slice(0, at),
+        ...newSteps,
+        ...existing.slice(at),
+      ];
+    }
+    state.stock = merged.stock;
+    state.steps = merged.steps;
+    state.raw = merged.raw;
+    state.produced = merged.produced;
+    fuelUses.push({
+      item: fallback,
+      count,
+      fromStock: 0,
+      raw: 0,
+      capacity,
+      station: "brewing_stand",
+    });
+    remaining = Math.max(0, remaining - Math.min(remaining, capacity));
+  };
+  if (explicit) {
+    for (const item of explicit) {
+      if (!ctx.catalog.brewingFuel[item]) {
+        issues.push(
+          makeIssue(
+            "unavailable_ingredient",
+            `${item} is not in the brewing fuel table`,
+            { item, ingredient: item, station: "brewing_stand" },
+          ),
+        );
+        continue;
+      }
+      consumeFromStock(item);
+    }
+    if (remaining > 0) {
+      const fallback = explicit.find((item) => ctx.catalog.brewingFuel[item]);
+      if (!fallback) {
+        issues.push(
+          makeIssue("missing_recipe", "No valid brewing fuel item was supplied", {
+            item: "blaze_powder",
+            station: "brewing_stand",
+          }),
+        );
+      } else {
+        acquireFallback(fallback);
+      }
+    }
+  } else {
+    for (const item of AUTO_BREWING_FUEL_ORDER) {
+      if (remaining <= 0) break;
+      if (ctx.catalog.brewingFuel[item]) consumeFromStock(item);
+    }
+    if (remaining > 0) {
+      const fallback = AUTO_BREWING_FUEL_ORDER.find(
+        (item) => ctx.catalog.brewingFuel[item],
+      );
+      if (!fallback) {
+        issues.push(
+          makeIssue("unavailable_ingredient", "Brewing fuel is not available", {
+            item: "blaze_powder",
+            ingredient: "blaze_powder",
+            station: "brewing_stand",
+          }),
+        );
+      } else {
+        acquireFallback(fallback);
+      }
+    }
+  }
+  return { fuel: fuelUses, issues };
+}
+
 function planFailure(
   version: string,
   goalItem: string,
@@ -1304,6 +2080,7 @@ function planFailure(
     goal: { item: goalItem, count },
     steps: [],
     raw: {},
+    rawSources: {},
     fuel: [],
     stations: [],
     remainingStock: sortedStock(remainingStock),
@@ -1369,6 +2146,7 @@ export function planAcquisition(
       goal: { item: goalItem, count },
       steps: [],
       raw: {},
+      rawSources: {},
       fuel: [],
       stations: [],
       remainingStock: sortedStock(stock),
@@ -1422,8 +2200,13 @@ export function planAcquisition(
   const smelts = state.steps
     .filter((step) => step.kind === "smelt")
     .reduce((sum, step) => sum + step.runs, 0);
+  const brewOperations = state.steps
+    .filter((step) => step.kind === "brew")
+    .reduce((sum, step) => sum + Math.ceil(step.runs / 3), 0);
   const fuelResult = applyFuel(state, smelts, ctx);
-  const fuelIssues = [...fuelResult.issues];
+  const brewingFuelResult = applyBrewingFuel(state, brewOperations, ctx);
+  const combinedFuel = [...fuelResult.fuel, ...brewingFuelResult.fuel];
+  const fuelIssues = [...fuelResult.issues, ...brewingFuelResult.issues];
   if (fuelIssues.length) errors.push(...fuelIssues);
 
   if (options.requireTools) {
@@ -1444,15 +2227,27 @@ export function planAcquisition(
   for (const step of state.steps) {
     if (step.station !== "none") stations.add(step.station);
   }
-  const stationOrder: Exclude<Station, "none">[] = ["crafting_table", "furnace"];
+  const stationOrder: Exclude<Station, "none">[] = [
+    "crafting_table",
+    "furnace",
+    "stonecutter",
+    "smithing_table",
+    "brewing_stand",
+  ];
   const finalErrors = dedupeIssues(errors);
+  const sortedRaw = sortedStock(state.raw);
+  const rawSources: Record<string, RawSourceInfo[]> = {};
+  for (const item of Object.keys(sortedRaw)) {
+    rawSources[item] = cloneRawSources(catalog.rawSourcesByItem.get(item) ?? []);
+  }
   return {
     ok: finalErrors.length === 0,
     version: requestedVersion,
     goal: { item: goalItem, count },
     steps: state.steps,
-    raw: sortedStock(state.raw),
-    fuel: fuelResult.fuel,
+    raw: sortedRaw,
+    rawSources,
+    fuel: combinedFuel,
     stations: stationOrder.filter((station) => stations.has(station)),
     remainingStock: sortedStock(state.stock),
     produced: sortedStock(state.produced),
@@ -1476,22 +2271,40 @@ export function recipeSummary(version: string = CURRENT_VERSION, item: string) {
     version: query.version,
     item,
     known: query.known,
+    virtual: query.virtual,
     recipeCount: query.recipes.length,
-    recipes: query.recipes.map((recipe) => ({
-      kind: recipe.kind,
-      output: recipe.output,
-      outputCount: recipe.outputCount,
-      station: recipe.station,
-      requiresTable: recipe.requiresTable,
-      shaped: recipe.shaped,
-      source: recipe.source,
-      ingredients: recipe.ingredientGroups.map((group) => ({
-        count: group.count,
-        alternatives: [...group.alternatives],
-      })),
-    })),
+    recipes: query.recipes.map((recipe) => {
+      const summary: {
+        kind: RecipeKind;
+        output: string;
+        outputCount: number;
+        station: Station;
+        requiresTable: boolean;
+        shaped: boolean;
+        source: RecipeSource;
+        variant?: string;
+        baseItem?: string;
+        ingredients: { count: number; alternatives: string[] }[];
+      } = {
+        kind: recipe.kind,
+        output: recipe.output,
+        outputCount: recipe.outputCount,
+        station: recipe.station,
+        requiresTable: recipe.requiresTable,
+        shaped: recipe.shaped,
+        source: recipe.source,
+        ingredients: recipe.ingredientGroups.map((group) => ({
+          count: group.count,
+          alternatives: [...group.alternatives],
+        })),
+      };
+      if (recipe.variant !== undefined) summary.variant = recipe.variant;
+      if (recipe.baseItem !== undefined) summary.baseItem = recipe.baseItem;
+      return summary;
+    }),
     alternatives,
+    rawSources: query.rawSources,
     error: query.error,
-    limitations: query.limitations.slice(0, 3),
+    limitations: [...query.limitations],
   };
 }

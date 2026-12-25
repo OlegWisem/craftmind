@@ -64,3 +64,15 @@ The reusable component comparison and adopted changes are recorded in [reuse-com
 - The optional local browser viewer (`prismarine-viewer`) profile setting and validation.
 
 Verification at this revision: `npm run check` passed; `npm test` passed 388/388; `bash lab/reuse-check` passed all 9 active scenarios; `bash lab/workshop-check --only --house-navigation` passed (`OPEN_PASSAGE_OK`, `LADDER_OK`). Long unaccelerated natural-world survival, full command leases across all workshop sites, stonecutter/smithing/brewing/loot coverage, advanced farms and multi-bot verification remain open.
+
+### Follow-up gap-closing pass — 2026-12-25
+
+- Wired session `ControlSupervisor` move leases through `Skills.go`, `HomesteadBot.walk` and workshop movement/control paths, with guard preemption, halt/death/task invalidation and nested reuse tests.
+- Added stonecutter/smithing/brewing planning, potion/station fuel rules and mob/loot/trade provenance to `recipes.ts`; planner coverage expands while execution for these stations remains explicitly unimplemented.
+- Added `skill-executor.ts`: deterministic capability handler execution, preconditions, sequential receipt verification, cancellation/timeout/lease cleanup; runner adapter wiring is next.
+- Added `reflex.ts`: incoming projectile dodge/shield, fall/lava/drowning/on-fire reflexes with priorities/cooldowns, integrated into guard on physics ticks without a second pathfinder controller.
+- Added renewable root-crop cycles (`carrot`/`potato`/`beetroot`) with seed reserve, `tendCrop`/`harvestHomeCrop`, and mixed-crop workshop farm paths.
+- Added `lab/natural-check`: natural-gen seed 1567 runner smoke passed (`NATURAL_OK`): a scout selects a nearby untouched natural ground spawn, the runner surveys a route-proven site, clears natural ground, confirms its claim, handles logs/planks and reaches 2/143 verified starter-cabin cells within a bounded run.
+- Added high-tree stand repositioning in `homestead.ts`.
+
+Verification: `npm run check`; `npm test` **455/455**; `bash lab/reuse-check`; `bash lab/workshop-check --only --house-navigation`; `bash lab/natural-check` (`NATURAL_OK`). Still open: dig/use/window/model/chat leases in ordinary operations, runtime execution of stonecutter/smithing/brewing, runner wiring of `skill-executor`, full unaccelerated natural-world house/survival completion, advanced farms and multi-bot coordination.

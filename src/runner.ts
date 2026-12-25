@@ -494,6 +494,7 @@ export async function runProfile(profile: Profile) {
     const awake = () => connected && !shutdown && !paused && b.health > 0;
     const active = () => awake() && b.game.dimension === zone.dimension;
     const home = (currentHome = new HomesteadBot(b, active, server, zone));
+    home.supervisor = supervisor;
     home.ai = advisor;
     home.goal = mission.goal;
     home.priorities = profile.priorities;
@@ -561,7 +562,7 @@ export async function runProfile(profile: Profile) {
     }
     const permissions = land();
     const makeSkills = () => {
-      const executor = new Skills(b, structuredClone(zone), active);
+      const executor = new Skills(b, structuredClone(zone), active, supervisor);
       executor.canChange = (p) => permitted(permissions, p, "home");
       executor.canHarvestAt = (p) =>
         inside(zone.mine, p) && permitted(permissions, p, "quarry");

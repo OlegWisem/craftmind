@@ -22,8 +22,19 @@ import {
 } from "./world.ts";
 import type { Job } from "./store.ts";
 import { hostile } from "./survival-policy.ts";
-import { farmSafeStep, openPassage, walkGoal } from "./walk.ts";
+import {
+  farmSafeStep,
+  openPassage,
+  walkGoal,
+  type WalkOptions,
+} from "./walk.ts";
 import { unsafeStand } from "./land.ts";
+import {
+  ControlConflictError,
+  ControlStaleError,
+  type ControlLease,
+  type ControlSupervisor,
+} from "./supervisor.ts";
 import {
   CURRENT_VERSION,
   RecipeError,
@@ -278,18 +289,82 @@ export function stop(b: Bot) {
   if (b.targetDigBlock) b.stopDigging();
   b.clearControlStates();
 }
+
+type MoveLeaseState = { lease?: ControlLease };
+const moveLeaseStates = new WeakMap<Bot, MoveLeaseState>();
+
+/** Run a movement operation under one bot-wide move lease. Nested movement
+ * calls on the same bot reuse the outer lease instead of conflicting with it.
+ * A guard's preempting attack lease cannot be stolen by ordinary movement. */
+export async function withMoveLease<T>(
+  bot: Bot,
+  supervisor: ControlSupervisor | undefined,
+  run: (lease: ControlLease | undefined) => Promise<T>,
+  options: { owner?: string; label?: string } = {},
+): Promise<T> {
+  let state = moveLeaseStates.get(bot);
+  if (!state) moveLeaseStates.set(bot, (state = {}));
+  if (state.lease?.isCurrent()) return run(state.lease);
+  if (state.lease) state.lease = undefined;
+  if (!supervisor) return run(undefined);
+  let lease: ControlLease;
+  try {
+    lease = supervisor.acquire({
+      owner: options.owner ?? "skills",
+      category: "move",
+      label: options.label ?? "move",
+      preempt: false,
+    });
+  } catch (error) {
+    if (error instanceof ControlConflictError) {
+      throw new Error(
+        `movement stopped: control conflict on ${error.resources.join(", ") || "bot"} owned by ${error.holder}`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  state.lease = lease;
+  try {
+    lease.check();
+    return await run(lease);
+  } catch (error) {
+    if (error instanceof ControlStaleError) {
+      // Keep the stale error type/reason for callers, while including the
+      // ordinary "stopped" wording used by existing movement catch paths.
+      throw new ControlStaleError(`movement stopped: ${error.message}`, {
+        reason: error.reason,
+        epoch: error.epoch,
+        lease: error.lease,
+        cause: error,
+      });
+    }
+    throw error;
+  } finally {
+    if (state.lease === lease) state.lease = undefined;
+    lease.release();
+  }
+}
+
 export class Skills {
   b: Bot;
   z: Zone;
   guard: () => boolean;
+  supervisor?: ControlSupervisor;
   radius = 22;
   timberCabin = false;
   wood = "oak";
   skipped = new Map<string, number>();
-  constructor(b: Bot, z: Zone, guard: () => boolean) {
+  constructor(
+    b: Bot,
+    z: Zone,
+    guard: () => boolean,
+    supervisor?: ControlSupervisor,
+  ) {
     this.b = b;
     this.z = z;
     this.guard = guard;
+    this.supervisor = supervisor;
     // Use the plugin registered on this client, including its protocol data.
     const MovementClass = b.pathfinder.movements
       .constructor as typeof Movements;
@@ -336,6 +411,32 @@ export class Skills {
       this.b.game.dimension !== this.z.dimension
     )
       throw Error("outside zone or stopped");
+    moveLeaseStates.get(this.b)?.lease?.check();
+  }
+  /** Run ordinary movement under this Skills supervisor, reusing an outer move
+   * lease for nested calls. */
+  withMove<T>(
+    run: (lease: ControlLease | undefined) => Promise<T>,
+    label = "move",
+  ): Promise<T> {
+    return withMoveLease(this.b, this.supervisor, run, { label });
+  }
+  /** walkGoal with supervisor lease/signal and the caller's safety check. */
+  async walkGoalWithLease(
+    goal: pf.goals.Goal,
+    check: () => void,
+    options: WalkOptions = {},
+    label = "move",
+  ): Promise<void> {
+    await this.withMove(async (lease) => {
+      const guarded = () => {
+        check();
+        lease?.check();
+      };
+      guarded();
+      await walkGoal(this.b, goal, guarded, { ...options, lease });
+      guarded();
+    }, label);
   }
   read = (v: Vec3) => this.b.blockAt(v, false)?.name;
   count = (s: string) => inventory(this.b)[s] ?? 0;
@@ -383,12 +484,17 @@ export class Skills {
   }
   async go(goal: pf.goals.Goal, timeoutMs = 30000, searchMs = 4000) {
     this.check();
-    await walkGoal(this.b, goal, () => this.check(), {
-      timeoutMs,
-      searchMs,
-      log: (...args) => console.log("WALK", ...args),
-    });
-    this.check();
+    await this.withMove(async (lease) => {
+      this.check();
+      await walkGoal(this.b, goal, () => this.check(), {
+        timeoutMs,
+        searchMs,
+        lease,
+        signal: lease?.signal,
+        log: (...args) => console.log("WALK", ...args),
+      });
+      this.check();
+    }, "move");
   }
   async home() {
     await this.go(new goals.GoalNear(...this.z.home, 1));

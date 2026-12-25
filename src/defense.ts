@@ -11,6 +11,11 @@ import { isHazardousBlock, walkGoal } from "./walk.ts";
 import type { ControlSupervisor } from "./supervisor.ts";
 import { hostile } from "./survival-policy.ts";
 import { equipBestArmor, equippedArmorPoints } from "./armor.ts";
+import {
+  createReflexController,
+  type ReflexController,
+  type ReflexResult,
+} from "./reflex.ts";
 const { goals } = pf;
 // survival-policy's conservative list covers the common Overworld hostiles.
 // Add the remaining unambiguous hostile mobs without pulling in neutral mobs
@@ -173,6 +178,10 @@ export function guard(
     /** Optional shared control supervisor; resolve owns a preempting attack
      * lease while defending and releases it on every exit. */
     supervisor?: ControlSupervisor;
+    /** Optional abort signal for urgent reflex control actions. */
+    signal?: AbortSignal;
+    /** Optional reflex controller; per-bot state is shared in a WeakMap. */
+    reflex?: ReflexController;
   } = {},
 ) {
   const client = b as Bot & { [combatKey]?: Combat };
@@ -196,6 +205,9 @@ export function guard(
     lastCheck = 0,
     reported: string | undefined,
     nextMeal = 0;
+  const reflexController = options.reflex ?? createReflexController();
+  let reflexOwner = false;
+  let reflexReported: string | undefined;
   const hurt = (victim: Entity, source: Entity) => {
     if (
       victim === b.entity &&
@@ -316,9 +328,61 @@ export function guard(
     if (escaped || !active()) return;
     escaped = true;
     interrupted = true;
+    reflexController.clear(b);
+    reflexOwner = false;
+    reflexReported = undefined;
     stop(b);
     retreat();
     console.log("RETREAT", b.health);
+  }
+  function reflexAllowed() {
+    return active() && !options.signal?.aborted;
+  }
+  function enterReflex() {
+    cancelMeal?.();
+    interruptMeal(b);
+    if (b.isSleeping && typeof b.wake === "function")
+      void b.wake().catch(() => {});
+    if (!interrupted) {
+      interrupted = true;
+      reflexOwner = true;
+    }
+    stop(b);
+  }
+  function reportReflex(action: ReflexResult) {
+    const name = action.sourceName ?? action.hazard ?? action.kind;
+    onThreat({
+      action: action.action,
+      names: [name],
+      nearest:
+        action.kind === "projectile"
+          ? { name, distance: action.distance ?? 0, attacker: true }
+          : undefined,
+      health: b.health,
+      food: b.food,
+    });
+  }
+  function reflexNow(): ReflexResult | undefined {
+    const triggered = reflexController.check(b, {
+      active: reflexAllowed,
+      signal: options.signal,
+      beforeApply: enterReflex,
+    });
+    if (triggered) {
+      if (triggered.id !== reflexReported) {
+        reflexReported = triggered.id;
+        reportReflex(triggered);
+      }
+      return triggered;
+    }
+    const current = reflexController.current(b);
+    if (!current) reflexReported = undefined;
+    return current;
+  }
+  function resetReflexGuard() {
+    reflexController.clear(b);
+    reflexOwner = false;
+    reflexReported = undefined;
   }
   function route(
     goal: InstanceType<typeof goals.GoalNear>,
@@ -421,7 +485,12 @@ export function guard(
         b,
         goal,
         () => {
-          if (!active() || escaped || !target.isValid) throw Error("stopped");
+          if (
+            !active() ||
+            escaped ||
+            !target.isValid ||
+            reflexController.current(b)
+          ) throw Error("stopped");
           const distance = target.position.distanceTo(b.entity.position);
           const state = assess();
           if (approach) {
@@ -457,7 +526,11 @@ export function guard(
           sprint: !approach && b.food>=15,
           acceptPath: (path) => safePath(path, approach),
           timeoutMs: approach ? 900 : 1600,
-          stop: () => !active() || escaped || !target.isValid,
+          stop: () =>
+            !active() ||
+            escaped ||
+            !target.isValid ||
+            !!reflexController.current(b),
         },
       );
     } catch {
@@ -466,6 +539,25 @@ export function guard(
     return origin.distanceTo(b.entity.position) > 0.1;
   }
   function inspect() {
+    if (emergency()) {
+      resetReflexGuard();
+      return assess();
+    }
+    const reflex = reflexNow();
+    if (reflex) {
+      return {
+        action: reflex.action,
+        target: undefined,
+        targets: [] as {
+          e: Entity;
+          name: string;
+          distance: number;
+          attacker: boolean;
+        }[],
+        meal: undefined,
+        reflex,
+      };
+    }
     const state = assess();
     if (
       state.target &&
@@ -490,7 +582,23 @@ export function guard(
   function tick() {
     if (!active() || escaped) {
       cancelMeal?.();
+      reflexController.clear(b);
+      reflexOwner = false;
       return;
+    }
+    if (emergency()) {
+      interruptMeal(b);
+      escape();
+      return;
+    }
+    const reflex = reflexNow();
+    if (reflex) {
+      // Urgent local reflex owns movement/blocking until the hazard clears.
+      return;
+    }
+    if (reflexOwner && !resolving) {
+      interrupted = false;
+      reflexOwner = false;
     }
     if (Date.now() - lastCheck < 150) return;
     lastCheck = Date.now();
@@ -511,6 +619,10 @@ export function guard(
         // Never leak a rejected promise from an event callback.
         console.log("GUARD_RETRY", String(error).slice(0, 120));
       });
+    } else if (!resolving) {
+      // A reflex may have interrupted a resolve loop that then yielded.
+      interrupted = false;
+      reflexOwner = false;
     }
   }
   let closed = false;
@@ -537,6 +649,15 @@ export function guard(
   let escapeTarget: Entity | undefined;
   let nextShelter = 0;
   while (active() && !escaped && !closed && Date.now() < end) {
+    if (emergency()) {
+      interruptMeal(b);
+      escape();
+      return;
+    }
+    if (reflexNow()) {
+      cancelMeal?.();
+      return;
+    }
     const state = inspect();
     const { action, target, meal } = state;
     if (target !== escapeTarget) {
@@ -556,7 +677,11 @@ export function guard(
       cancelMeal = () => interruptMeal(b);
       try {
         await eatOnce(b, meal, () =>
-          active() && !escaped && canEat() && assess().action === "work");
+          active() &&
+          !escaped &&
+          canEat() &&
+          !reflexController.current(b) &&
+          assess().action === "work");
       } finally {
         cancelMeal = undefined;
       }
@@ -575,7 +700,13 @@ export function guard(
       try {
         const worn = await equipBestArmor(
           b,
-          () => active() && !escaped && !closed && !b.currentWindow && !eating(b),
+          () =>
+            active() &&
+            !escaped &&
+            !closed &&
+            !b.currentWindow &&
+            !eating(b) &&
+            !reflexController.current(b),
         );
         if (worn.length) continue;
       } catch (error) {
@@ -688,16 +819,21 @@ export function guard(
   let resolving: Promise<void> | undefined;
   function startResolve() {
     if (closed) return Promise.resolve();
-    if (!resolving) {
-      resolving = runResolve().finally(() => {
-        resolving = undefined;
-      });
-    }
+    if (resolving) return resolving;
+    // Let an urgent reflex own the bot without taking the attack lease or
+    // starting a competing pathfinder/combat loop.
+    if (!emergency() && reflexNow()) return Promise.resolve();
+    resolving = runResolve().finally(() => {
+      resolving = undefined;
+    });
     return resolving;
   }
   return {
     reset() {
       cancelMeal?.();
+      reflexController.reset(b);
+      reflexOwner = false;
+      reflexReported = undefined;
       escaped = interrupted = false;
       nextArmor = 0;
       reported = undefined;
@@ -711,11 +847,13 @@ export function guard(
     resolve() {
       return startResolve();
     },
+    reflex: () => reflexController.current(b),
     close() {
       // The owner task is over. A resolve loop still in flight must stop
       // driving movement and combat controls for the next task.
       closed = true;
       cancelMeal?.();
+      resetReflexGuard();
       b.off("entityHurt", hurt);
       b.off("physicsTick", tick);
     },

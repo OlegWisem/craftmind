@@ -31,6 +31,323 @@ const quarryDrops: Record<string, string> = {
   grass_block: "dirt",
 };
 
+export type CropName = "wheat" | "carrot" | "potato" | "beetroot";
+export type CropDefinition = {
+  id: CropName;
+  name: CropName;
+  block: string;
+  seed: string;
+  produce: string;
+  /** Item consumed by one planting; equal to produce for root crops. */
+  replant: string;
+  age: number;
+  /** Extra seed item dropped by the mature block when distinct from produce. */
+  seedDrop?: string;
+};
+export const CROPS: Record<CropName, CropDefinition> = {
+  wheat: {
+    id: "wheat",
+    name: "wheat",
+    block: "wheat",
+    seed: "wheat_seeds",
+    produce: "wheat",
+    replant: "wheat_seeds",
+    age: 7,
+    seedDrop: "wheat_seeds",
+  },
+  carrot: {
+    id: "carrot",
+    name: "carrot",
+    block: "carrots",
+    seed: "carrot",
+    produce: "carrot",
+    replant: "carrot",
+    age: 7,
+  },
+  potato: {
+    id: "potato",
+    name: "potato",
+    block: "potatoes",
+    seed: "potato",
+    produce: "potato",
+    replant: "potato",
+    age: 7,
+  },
+  beetroot: {
+    id: "beetroot",
+    name: "beetroot",
+    block: "beetroots",
+    seed: "beetroot_seeds",
+    produce: "beetroot",
+    replant: "beetroot_seeds",
+    age: 7,
+    seedDrop: "beetroot_seeds",
+  },
+};
+export const CROP_LIST: CropDefinition[] = Object.values(CROPS);
+export const CROP_BLOCKS = new Set(CROP_LIST.map((crop) => crop.block));
+/** Root crops are preferred over wheat when wheat seed/food stock is low. */
+export const ROOT_CROP_PRIORITY: CropName[] = [
+  "potato",
+  "carrot",
+  "beetroot",
+];
+const cropAliases: Record<string, CropDefinition> = {
+  wheat: CROPS.wheat,
+  wheat_seeds: CROPS.wheat,
+  carrot: CROPS.carrot,
+  carrots: CROPS.carrot,
+  potato: CROPS.potato,
+  potatoes: CROPS.potato,
+  beetroot: CROPS.beetroot,
+  beetroots: CROPS.beetroot,
+  beetroot_seeds: CROPS.beetroot,
+};
+export function cropFor(name?: string | null): CropDefinition | undefined {
+  return name ? cropAliases[name.toLowerCase()] : undefined;
+}
+export function cropDefinition(
+  crop?: CropDefinition | CropName | string | null,
+): CropDefinition | undefined {
+  if (!crop) return undefined;
+  if (typeof crop === "string") return cropFor(crop);
+  return crop;
+}
+
+export type CropPlanReason =
+  | "existing"
+  | "root-seed"
+  | "wheat-seed"
+  | "reserve";
+export type CropPlan = {
+  crop: CropDefinition;
+  name: CropName;
+  id: CropName;
+  block: string;
+  seed: string;
+  produce: string;
+  replant: string;
+  age: number;
+  reason: CropPlanReason;
+  /** Planting stock for the selected crop before reserving seed. */
+  available: number;
+  /** Minimum seed/produce stock kept back for the next planting. */
+  reserve: number;
+  /** Per-crop reserve kept from the supplied stock. */
+  reserves: Record<CropName, number>;
+  /** Stock that may be consumed without touching the reserve. */
+  plantable: number;
+  /** Plot cap supplied by the caller, or plantable when omitted. */
+  plots: number;
+  /** Plantings this plan allows after applying both stock and plot caps. */
+  sow: number;
+  existing: number;
+  foodStock: number;
+};
+export type ChooseFoodCropInput = {
+  availableSeeds?:
+    | Record<string, number>
+    | ReadonlyArray<{ name: string; count: number }>;
+  existingCrops?:
+    | Record<string, number>
+    | ReadonlyArray<
+        string | { name?: string; block?: string; crop?: string; count?: number }
+      >;
+  foodStock?:
+    | number
+    | Record<string, number>
+    | ReadonlyArray<{ name: string; count: number }>;
+  plots?: number;
+  reserve?: number;
+};
+
+function normalizeStock(
+  input:
+    | Record<string, number>
+    | ReadonlyArray<{ name: string; count: number }>
+    | undefined,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item.name !== "string") continue;
+      const count = Number(item.count);
+      if (!Number.isFinite(count) || count <= 0) continue;
+      const key = item.name.toLowerCase();
+      out[key] = (out[key] ?? 0) + count;
+    }
+  } else if (input) {
+    for (const [name, value] of Object.entries(input)) {
+      const count = Number(value);
+      if (Number.isFinite(count) && count > 0)
+        out[name.toLowerCase()] = count;
+    }
+  }
+  return out;
+}
+function seedCount(stock: Record<string, number>, crop: CropDefinition) {
+  const keys = [crop.replant, crop.name, crop.block];
+  for (const key of keys) if (Object.hasOwn(stock, key)) return stock[key];
+  return 0;
+}
+function normalizeExistingCrops(
+  input: ChooseFoodCropInput["existingCrops"],
+): Record<CropName, number> {
+  const out: Record<CropName, number> = {
+    wheat: 0,
+    carrot: 0,
+    potato: 0,
+    beetroot: 0,
+  };
+  const add = (name: string | undefined, count: number) => {
+    const crop = cropFor(name);
+    if (crop && Number.isFinite(count) && count > 0)
+      out[crop.name] += count;
+  };
+  if (Array.isArray(input)) {
+    for (const entry of input) {
+      if (typeof entry === "string") add(entry, 1);
+      else if (entry && typeof entry === "object")
+        add(entry.block ?? entry.name ?? entry.crop, Number(entry.count ?? 1));
+    }
+  } else if (input) {
+    for (const [name, value] of Object.entries(input))
+      add(name, Number(value));
+  }
+  return out;
+}
+function normalizeFoodStock(input: ChooseFoodCropInput["foodStock"]) {
+  if (typeof input === "number")
+    return Number.isFinite(input) ? Math.max(0, input) : 0;
+  if (Array.isArray(input))
+    return input.reduce(
+      (sum, item) => sum + (Number.isFinite(Number(item.count)) ? Math.max(0, Number(item.count)) : 0),
+      0,
+    );
+  if (input)
+    return Object.values(input).reduce(
+      (sum, value) =>
+        sum + (Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0),
+      0,
+    );
+  return 0;
+}
+
+/** Pick a crop for the next planting while keeping at least one seed/produce
+ * for replanting. Existing crops win first (unless wheat lacks seed stock and
+ * a root crop is plantable), then root seeds, then wheat seeds. */
+export function chooseFoodCrop(
+  input: ChooseFoodCropInput,
+): CropPlan | null {
+  const stock = normalizeStock(input.availableSeeds);
+  const existing = normalizeExistingCrops(input.existingCrops);
+  const foodStock = normalizeFoodStock(input.foodStock);
+  const reserve = Math.max(1, Math.floor(Number(input.reserve ?? 1)));
+  const make = (
+    crop: CropDefinition,
+    reason: CropPlanReason,
+  ): CropPlan => {
+    const available = seedCount(stock, crop);
+    const plantable = Math.max(0, available - reserve);
+    const plots =
+      input.plots === undefined
+        ? plantable
+        : Math.max(0, Math.floor(Number(input.plots) || 0));
+    const sow = Math.min(plantable, plots);
+    const reserves = {} as Record<CropName, number>;
+    for (const item of CROP_LIST) {
+      const count = seedCount(stock, item);
+      reserves[item.name] = count > 0 ? Math.min(reserve, count) : 0;
+    }
+    return {
+      crop,
+      name: crop.name,
+      id: crop.id,
+      block: crop.block,
+      seed: crop.seed,
+      produce: crop.produce,
+      replant: crop.replant,
+      age: crop.age,
+      reason,
+      available,
+      reserve,
+      reserves,
+      plantable,
+      plots,
+      sow,
+      existing: existing[crop.name],
+      foodStock,
+    };
+  };
+  const rootCandidate = ROOT_CROP_PRIORITY.map((name) => CROPS[name]).find(
+    (crop) => seedCount(stock, crop) - reserve > 0,
+  );
+  const wheatCandidate =
+    seedCount(stock, CROPS.wheat) - reserve > 0 ? CROPS.wheat : undefined;
+  const cropPriority = (name: CropName) => {
+    const index = ROOT_CROP_PRIORITY.indexOf(name);
+    return index < 0 ? ROOT_CROP_PRIORITY.length + 1 : index + 1;
+  };
+  const existingCrops = CROP_LIST.filter(
+    (crop) => existing[crop.name] > 0,
+  ).sort(
+    (a, b) =>
+      existing[b.name] - existing[a.name] ||
+      cropPriority(a.name) - cropPriority(b.name),
+  );
+  for (const crop of existingCrops) {
+    // Do not lock the next planting to wheat when its seed stock is missing
+    // and a root crop can safely be planted instead.
+    if (
+      crop.name === "wheat" &&
+      seedCount(stock, crop) - reserve <= 0 &&
+      rootCandidate
+    )
+      continue;
+    return make(crop, "existing");
+  }
+  if (rootCandidate) return make(rootCandidate, "root-seed");
+  if (wheatCandidate) return make(wheatCandidate, "wheat-seed");
+  for (const crop of [
+    ...ROOT_CROP_PRIORITY.map((name) => CROPS[name]),
+    CROPS.wheat,
+  ]) {
+    if (seedCount(stock, crop) > 0) return make(crop, "reserve");
+  }
+  return null;
+}
+
+export type CropTally = {
+  harvested: number;
+  replanted: number;
+  skipped: number;
+  gained: number;
+};
+export type TendCropOptions = {
+  crop?: CropDefinition | CropName | string;
+  edible?: number;
+  foodStock?:
+    | number
+    | Record<string, number>
+    | ReadonlyArray<{ name: string; count: number }>;
+  clearPlant?: (p: Vec3) => Promise<void>;
+  log?: (kind: string, message: string) => void;
+  /** Craft bread when no crop work happened and wheat/edible thresholds allow. */
+  bake?: boolean;
+  /** Seed/produce units kept back from planting. Defaults to one. */
+  reserve?: number;
+  halted?: () => boolean;
+};
+export type TendCropResult = CropTally & {
+  crafted: number;
+  baked: number;
+  unplanted: number;
+  changed: boolean;
+  /** Actual inventory deltas for crop produce/seed/replant items. */
+  deltas: Record<string, number>;
+  byCrop: Record<CropName, CropTally>;
+};
+
 export type Homestead = {
   shelter: Point;
   farm: Point[];
@@ -164,7 +481,26 @@ export class Survival {
       .reduce((n, i) => n + i.count, 0);
   }
   get cropCount() {
-    return this.home.farm.filter((p) => this.read(pos(p)) === "wheat").length;
+    return this.home.farm.filter((p) => !!cropFor(this.read(pos(p)))).length;
+  }
+  get cropCounts() {
+    const counts: Record<CropName, number> = {
+      wheat: 0,
+      carrot: 0,
+      potato: 0,
+      beetroot: 0,
+    };
+    for (const p of this.home.farm) {
+      const crop = cropFor(this.read(pos(p)));
+      if (crop) counts[crop.name]++;
+    }
+    return counts;
+  }
+  get seedCount() {
+    return CROP_LIST.reduce(
+      (total, crop) => total + this.skills.count(crop.seed),
+      0,
+    );
   }
   status() {
     return {
@@ -172,6 +508,7 @@ export class Survival {
       shelter: this.secure,
       inside: this.inside,
       sown: this.cropCount,
+      crops: this.cropCounts,
       plots: this.home.farm.length,
       foodItems: this.edible,
       time: this.bot.time.timeOfDay,
@@ -609,16 +946,15 @@ export class Survival {
   async farm() {
     const s = this.skills,
       plots = this.home.farm.map(pos);
-    if (
-      await tendWheat(
-        s,
-        plots,
-        this.edible,
-        (p) => this.clearPlant(p),
-        (k, v) => this.db.log(k, v),
-      )
-    )
-      return true;
+    const result = await tendCrop(s, plots, {
+      crop: "mixed",
+      edible: this.edible,
+      clearPlant: (p) => this.clearPlant(p),
+      log: (k, v) => this.db.log(k, v),
+      bake: true,
+      reserve: 1,
+    });
+    if (result.changed) return true;
     const empty = plots.some(
       (p) =>
         soil.has(this.read(p.minus(up)) ?? "") &&
@@ -762,6 +1098,9 @@ export class Survival {
         (i) =>
           !protectedItems.has(i.name) &&
           !food.has(i.name) &&
+          !CROP_LIST.some(
+            (crop) => i.name === crop.seed || i.name === crop.produce,
+          ) &&
           !i.name.endsWith("_log") &&
           !i.name.endsWith("_planks") &&
           !i.name.endsWith("_sapling") &&
@@ -771,6 +1110,7 @@ export class Survival {
             "iron_ingot",
             "wheat",
             "wheat_seeds",
+            "beetroot_seeds",
             "stick",
             "coal",
             "torch",
@@ -1097,7 +1437,7 @@ export class Survival {
     if (
       (!hasJob || b.food <= 10) &&
       (!this.edible ||
-        (!s.count("wheat_seeds") && this.cropCount < this.home.farm.length)) &&
+        (!this.seedCount && this.cropCount < this.home.farm.length)) &&
       (await this.pantry(true))
     )
       return true;
@@ -1216,6 +1556,391 @@ export async function pickup(s: Skills, item: string, p: Vec3) {
   return s.count(item) > before;
 }
 
+function cropMature(
+  block: { name?: string; getProperties?: () => Record<string, unknown> } | null | undefined,
+  crop: CropDefinition,
+) {
+  if (!block || block.name !== crop.block) return false;
+  const age = Number(block.getProperties?.()?.age);
+  return Number.isFinite(age) && age >= crop.age;
+}
+
+async function clearPlotPlant(
+  s: Skills,
+  p: Vec3,
+  clearPlant?: (p: Vec3) => Promise<void>,
+) {
+  if (!plants.has(s.read(p) ?? "")) return;
+  if (clearPlant) {
+    await clearPlant(p);
+    return;
+  }
+  const block = s.b.blockAt(p);
+  if (block && s.b.canDigBlock(block)) {
+    await s.b.dig(block, true);
+    await delay(150);
+  }
+}
+
+async function sowCropAt(
+  s: Skills,
+  p: Vec3,
+  crop: CropDefinition,
+  clearPlant: ((p: Vec3) => Promise<void>) | undefined,
+  log: (kind: string, message: string) => void,
+): Promise<"planted" | "crafted" | "no-seed"> {
+  const b = s.b;
+  if (s.count(crop.replant) <= 0) return "no-seed";
+  if (plants.has(s.read(p) ?? "")) await clearPlotPlant(s, p, clearPlant);
+  const ground = p.minus(up);
+  await s.approach(ground);
+  if (s.read(ground) !== "farmland") {
+    const hoe = b.inventory
+      .items()
+      .find((i) => i.name.endsWith("_hoe") && durable(i));
+    if (!hoe) {
+      await s.craft(s.count("cobblestone") >= 2 ? "stone_hoe" : "wooden_hoe");
+      return "crafted";
+    }
+    await b.equip(hoe, "hand");
+    s.check();
+    const block = b.blockAt(ground);
+    if (!block || !soil.has(block.name) || !air(s.read(p)))
+      throw Error("plot changed");
+    await b.activateBlock(block, up);
+    await delay(220);
+  }
+  const seed = b.inventory.items().find((i) => i.name === crop.replant);
+  if (!seed) return "no-seed";
+  if (s.read(ground) !== "farmland") throw Error("ground was not tilled");
+  await b.equip(seed, "hand");
+  s.check();
+  if (!air(s.read(p))) throw Error("plot occupied");
+  await b.activateBlock(b.blockAt(ground)!, up);
+  await delay(230);
+  if (s.read(p) !== crop.block) throw Error("seed not planted");
+  log("sow", String(p));
+  return "planted";
+}
+
+async function harvestCropAt(
+  s: Skills,
+  p: Vec3,
+  crop: CropDefinition,
+  log: (kind: string, message: string) => void,
+) {
+  const b = s.b;
+  let block = b.blockAt(p);
+  if (!cropMature(block, crop)) throw Error("crop changed");
+  if (!b.canDigBlock(block!)) {
+    await s.go(new goals.GoalNear(...xyz(p), 2));
+    s.check();
+    block = b.blockAt(p);
+    if (!cropMature(block, crop)) throw Error("crop changed");
+    if (!b.canDigBlock(block!)) throw Error("crop out of reach");
+  }
+  const beforeProduce = s.count(crop.produce);
+  const beforeSeed = s.count(crop.seed);
+  await b.dig(block!, true);
+  if (s.count(crop.produce) <= beforeProduce)
+    await pickup(s, crop.produce, p);
+  if (crop.seed !== crop.produce && s.count(crop.seed) <= beforeSeed)
+    await pickup(s, crop.seed, p);
+  if (!air(s.read(p))) throw Error("harvest unconfirmed");
+  log("harvest", String(p));
+}
+
+function fieldCropCounts(
+  s: Skills,
+  plots: Vec3[],
+): Record<CropName, number> {
+  const out: Record<CropName, number> = {
+    wheat: 0,
+    carrot: 0,
+    potato: 0,
+    beetroot: 0,
+  };
+  for (const p of plots) {
+    const crop = cropFor(s.b.blockAt(p)?.name ?? s.read(p));
+    if (crop) out[crop.name]++;
+  }
+  return out;
+}
+
+function availableCropSeeds(s: Skills): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const crop of CROP_LIST) {
+    for (const item of new Set([crop.seed, crop.replant])) {
+      const count = s.count(item);
+      if (count > 0) out[item] = Math.max(out[item] ?? 0, count);
+    }
+  }
+  return out;
+}
+
+function emptyTally(): Record<CropName, CropTally> {
+  return {
+    wheat: { harvested: 0, replanted: 0, skipped: 0, gained: 0 },
+    carrot: { harvested: 0, replanted: 0, skipped: 0, gained: 0 },
+    potato: { harvested: 0, replanted: 0, skipped: 0, gained: 0 },
+    beetroot: { harvested: 0, replanted: 0, skipped: 0, gained: 0 },
+  };
+}
+
+export async function tendCrop(
+  s: Skills,
+  plots: Vec3[],
+  options: TendCropOptions,
+): Promise<TendCropResult>;
+export async function tendCrop(
+  s: Skills,
+  plots: Vec3[],
+  crop: CropDefinition | CropName | string,
+  options?: TendCropOptions,
+): Promise<TendCropResult>;
+export async function tendCrop(
+  s: Skills,
+  plots: Vec3[],
+  crop: CropDefinition | CropName | string,
+  edible: number,
+  clearPlant?: (p: Vec3) => Promise<void>,
+  log?: (kind: string, message: string) => void,
+  bake?: boolean,
+): Promise<TendCropResult>;
+export async function tendCrop(
+  s: Skills,
+  plots: Vec3[],
+  cropOrOptions?:
+    | CropDefinition
+    | CropName
+    | string
+    | TendCropOptions,
+  arg2?:
+    | number
+    | TendCropOptions
+    | ((p: Vec3) => Promise<void>),
+  arg3?:
+    | ((p: Vec3) => Promise<void>)
+    | ((kind: string, message: string) => void),
+  arg4?:
+    | ((kind: string, message: string) => void)
+    | boolean,
+  arg5?: boolean,
+): Promise<TendCropResult> {
+  const b = s.b;
+  let options: TendCropOptions = {};
+  if (typeof cropOrOptions === "string") options.crop = cropOrOptions;
+  else if (cropOrOptions && typeof cropOrOptions === "object") {
+    if ("block" in cropOrOptions && "seed" in cropOrOptions)
+      options.crop = cropOrOptions as CropDefinition;
+    else options = { ...(cropOrOptions as TendCropOptions) };
+  }
+  if (typeof arg2 === "number") {
+    options.edible = arg2;
+    if (typeof arg3 === "function")
+      options.clearPlant = arg3 as (p: Vec3) => Promise<void>;
+    if (typeof arg4 === "function")
+      options.log = arg4 as (kind: string, message: string) => void;
+    if (typeof arg4 === "boolean") options.bake = arg4;
+    if (typeof arg5 === "boolean") options.bake = arg5;
+  } else if (typeof arg2 === "function") {
+    options.clearPlant = arg2 as (p: Vec3) => Promise<void>;
+    if (typeof arg3 === "function")
+      options.log = arg3 as (kind: string, message: string) => void;
+    if (typeof arg4 === "boolean") options.bake = arg4;
+    if (typeof arg5 === "boolean") options.bake = arg5;
+  } else if (arg2 && typeof arg2 === "object") {
+    options = { ...options, ...arg2 };
+  }
+  s.check();
+  if (
+    plots.some(
+      (p) => !inside(s.z.build, p) || !inside(s.z.build, p.minus(up)),
+    )
+  )
+    throw Error("field outside plot");
+  let explicit: CropDefinition | undefined;
+  if (options.crop) {
+    const requested = String(
+      typeof options.crop === "string" ? options.crop : options.crop.name,
+    ).toLowerCase();
+    if (requested !== "mixed" && requested !== "auto") {
+      explicit =
+        typeof options.crop === "string"
+          ? cropDefinition(options.crop)
+          : options.crop;
+      if (!explicit) throw Error("unknown crop: " + String(options.crop));
+    }
+  }
+  const clearPlant = options.clearPlant;
+  const log = options.log ?? (() => {});
+  const reserve = Math.max(0, Math.floor(options.reserve ?? 1));
+  const bake = options.bake ?? false;
+  const trackedCrops = explicit ? [explicit] : CROP_LIST;
+  const trackedItems = new Set<string>();
+  for (const crop of trackedCrops) {
+    trackedItems.add(crop.seed);
+    trackedItems.add(crop.produce);
+    trackedItems.add(crop.replant);
+  }
+  const before = new Map<string, number>();
+  for (const item of trackedItems) before.set(item, s.count(item));
+  const result: TendCropResult = {
+    harvested: 0,
+    replanted: 0,
+    skipped: 0,
+    gained: 0,
+    crafted: 0,
+    baked: 0,
+    unplanted: 0,
+    changed: false,
+    deltas: {},
+    byCrop: emptyTally(),
+  };
+  let changed = false;
+  const ordered = [...plots].sort((a, c) => {
+    const blockA = b.blockAt(a);
+    const blockC = b.blockAt(c);
+    const cropA = cropFor(blockA?.name ?? s.read(a));
+    const cropC = cropFor(blockC?.name ?? s.read(c));
+    const matureA = cropA && cropMature(blockA, cropA) ? 1 : 0;
+    const matureC = cropC && cropMature(blockC, cropC) ? 1 : 0;
+    return (
+      matureC - matureA ||
+      a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position)
+    );
+  });
+  for (const p of ordered) {
+    if (options.halted?.()) break;
+    const raw = b.blockAt(p);
+    const name = s.read(p) ?? raw?.name ?? "air";
+    const crop = cropFor(raw?.name ?? name);
+    if (crop) {
+      if (explicit && crop.name !== explicit.name) {
+        result.skipped++;
+        result.byCrop[crop.name].skipped++;
+        continue;
+      }
+      if (!cropMature(raw, crop)) {
+        result.skipped++;
+        result.byCrop[crop.name].skipped++;
+        continue;
+      }
+      try {
+        await harvestCropAt(s, p, crop, log);
+        result.harvested++;
+        result.byCrop[crop.name].harvested++;
+        changed = true;
+      } catch {
+        result.skipped++;
+        result.byCrop[crop.name].skipped++;
+        continue;
+      }
+      if (s.count(crop.replant) > reserve) {
+        try {
+          const sown = await sowCropAt(s, p, crop, clearPlant, log);
+          if (sown === "planted") {
+            result.replanted++;
+            result.byCrop[crop.name].replanted++;
+            changed = true;
+          } else if (sown === "crafted") {
+            result.crafted++;
+            changed = true;
+          } else result.unplanted++;
+        } catch {
+          result.unplanted++;
+        }
+      } else result.unplanted++;
+      continue;
+    }
+    if (!air(name) && !plants.has(name)) {
+      result.skipped++;
+      continue;
+    }
+    const groundName = s.read(p.minus(up)) ?? "";
+    if (!soil.has(groundName)) {
+      result.skipped++;
+      continue;
+    }
+    let selected: CropDefinition | undefined = explicit;
+    if (!selected) {
+      const stockNow = availableCropSeeds(s);
+      const existing = fieldCropCounts(s, plots);
+      const foodStock = options.foodStock ?? options.edible ?? 0;
+      let plan = chooseFoodCrop({
+        availableSeeds: stockNow,
+        existingCrops: existing,
+        foodStock,
+        plots: 1,
+        reserve,
+      });
+      if (!plan || plan.plantable <= 0) {
+        plan = chooseFoodCrop({
+          availableSeeds: stockNow,
+          existingCrops: {},
+          foodStock,
+          plots: 1,
+          reserve,
+        });
+      }
+      if (!plan || plan.plantable <= 0) {
+        result.skipped++;
+        continue;
+      }
+      selected = plan.crop;
+    }
+    if (s.count(selected.replant) <= reserve) {
+      result.skipped++;
+      result.byCrop[selected.name].skipped++;
+      continue;
+    }
+    try {
+      const sown = await sowCropAt(s, p, selected, clearPlant, log);
+      if (sown === "planted") {
+        result.replanted++;
+        result.byCrop[selected.name].replanted++;
+        changed = true;
+      } else if (sown === "crafted") {
+        result.crafted++;
+        changed = true;
+      } else {
+        result.skipped++;
+        result.byCrop[selected.name].skipped++;
+      }
+    } catch {
+      result.skipped++;
+      result.byCrop[selected.name].skipped++;
+    }
+  }
+  if (
+    !changed &&
+    bake &&
+    s.count("wheat") >= 3 &&
+    Number(options.edible ?? 0) < 16
+  ) {
+    const beforeBread = s.count("bread");
+    await s.craft("bread");
+    if (s.count("bread") > beforeBread) {
+      log("bread", "crafted");
+      result.baked = s.count("bread") - beforeBread;
+      changed = true;
+    }
+  }
+  result.changed = changed;
+  for (const item of trackedItems) {
+    const delta = s.count(item) - (before.get(item) ?? 0);
+    if (delta !== 0) result.deltas[item] = delta;
+  }
+  const produceItems = new Set(trackedCrops.map((crop) => crop.produce));
+  for (const crop of trackedCrops) {
+    const gained = Math.max(0, result.deltas[crop.produce] ?? 0);
+    result.byCrop[crop.name].gained = gained;
+  }
+  for (const item of produceItems)
+    result.gained += Math.max(0, result.deltas[item] ?? 0);
+  return result;
+}
+
 export async function tendWheat(
   s: Skills,
   plots: Vec3[],
@@ -1225,6 +1950,7 @@ export async function tendWheat(
   bake = true,
 ) {
   const b = s.b;
+  const crop = CROPS.wheat;
   s.check();
   if (
     plots.some((p) => !inside(s.z.build, p) || !inside(s.z.build, p.minus(up)))
@@ -1235,43 +1961,28 @@ export async function tendWheat(
   );
   async function sow(p: Vec3) {
     if (!s.count("wheat_seeds")) return false;
-    if (plants.has(s.read(p) ?? "")) await clearPlant(p);
-    const ground = p.minus(up);
-    await s.approach(ground);
-    if (s.read(ground) !== "farmland") {
-      const hoe = b.inventory.items().find((i) => i.name.endsWith("_hoe") && durable(i));
-      if (!hoe) {
-        await s.craft(s.count("cobblestone") >= 2 ? "stone_hoe" : "wooden_hoe");
-        return true;
-      }
-      await b.equip(hoe, "hand");
-      s.check();
-      const block = b.blockAt(ground);
-      if (!block || !soil.has(block.name) || !air(s.read(p))) throw Error("plot changed");
-      await b.activateBlock(block, up);
-      await delay(220);
-    }
-    const seed = b.inventory.items().find((i) => i.name === "wheat_seeds");
-    if (!seed || s.read(ground) !== "farmland") throw Error("ground was not tilled");
-    await b.equip(seed, "hand");
-    s.check();
-    if (!air(s.read(p))) throw Error("plot occupied");
-    await b.activateBlock(b.blockAt(ground)!, up);
-    await delay(230);
-    if (s.read(p) !== "wheat") throw Error("seed not planted");
-    log("sow", String(p));
-    return true;
+    const sown = await sowCropAt(s, p, crop, clearPlant, log);
+    return sown !== "no-seed";
   }
-  const ripe = nearby.find((p) => b.blockAt(p)?.name === "wheat" &&
-    Number(b.blockAt(p)?.getProperties().age) === 7);
+  const ripe = nearby.find(
+    (p) =>
+      b.blockAt(p)?.name === "wheat" &&
+      Number(b.blockAt(p)?.getProperties().age) === 7,
+  );
   if (ripe) {
-    if (!b.canDigBlock(b.blockAt(ripe)!)) await s.go(new goals.GoalNear(...xyz(ripe), 2));
+    if (!b.canDigBlock(b.blockAt(ripe)!))
+      await s.go(new goals.GoalNear(...xyz(ripe), 2));
     s.check();
     const block = b.blockAt(ripe);
-    if (block?.name !== "wheat" || Number(block.getProperties().age) !== 7) return false;
+    if (block?.name !== "wheat" || Number(block.getProperties().age) !== 7)
+      return false;
+    const beforeProduce = s.count(crop.produce);
+    const beforeSeed = s.count(crop.seed);
     await b.dig(block, true);
-    await pickup(s, "wheat", ripe);
-    await pickup(s, "wheat_seeds", ripe);
+    if (s.count(crop.produce) <= beforeProduce)
+      await pickup(s, crop.produce, ripe);
+    if (s.count(crop.seed) <= beforeSeed)
+      await pickup(s, crop.seed, ripe);
     if (!air(s.read(ripe))) throw Error("harvest unconfirmed");
     log("harvest", String(ripe));
     if (s.count("wheat_seeds")) await sow(ripe);
@@ -1283,10 +1994,13 @@ export async function tendWheat(
     if (s.count("bread") > before) log("bread", "crafted");
     return s.count("bread") > before;
   }
-  const vacant = nearby.filter((p) => soil.has(s.read(p.minus(up)) ?? "") &&
-    (air(s.read(p)) || plants.has(s.read(p) ?? "")));
-  const empty = vacant.find((p) => s.read(p.minus(up)) === "farmland") ?? vacant[0];
+  const vacant = nearby.filter(
+    (p) =>
+      soil.has(s.read(p.minus(up)) ?? "") &&
+      (air(s.read(p)) || plants.has(s.read(p) ?? "")),
+  );
+  const empty =
+    vacant.find((p) => s.read(p.minus(up)) === "farmland") ?? vacant[0];
   if (empty && s.count("wheat_seeds")) return sow(empty);
-
   return false;
 }

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Isolated natural-generation survival smoke for the normal profile runner.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project="$PWD"
+d=$(mktemp -d /tmp/natural-lab.XXXXXXXX)
+echo "Natural lab $d"
+cp state/server/{eula.txt,server.properties} "$d/"
+ln -s "$project"/state/server/{server.jar,versions,libraries} "$d/"
+cd "$d"
+grep -q '^eula=true' eula.txt
+sed -i 's/^server-port=.*/server-port=25682/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=peaceful/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=natural/;s/^level-type=.*/level-type=minecraft\\:normal/;s/^level-seed=.*/level-seed=1567/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/;s/^view-distance=.*/view-distance=6/' server.properties
+grep -qx 'server-ip=127.0.0.1' server.properties
+grep -qx 'level-type=minecraft\\:normal' server.properties
+port=$(sed -n "s/^server-port=//p" server.properties)
+exec 4>"$project/state/natural-$port.lock"
+flock -w 300 4
+mkfifo -m 600 console
+exec 3<>console
+/usr/bin/java -Xms512M -Xmx1600M -jar server.jar nogui <&3 >test.log 2>&1 &
+server=$!
+finish_lab(){
+ if kill -0 "$server" 2>/dev/null; then printf 'stop\n' >&3; fi
+ wait "$server"
+}
+trap finish_lab EXIT
+for attempt in {1..180}; do
+ kill -0 "$server" || { tail -40 test.log; exit 1; }
+ if grep -Fq 'Done (' test.log; then break; fi
+ sleep 1
+done
+grep -Fq 'Done (' test.log
+cd "$project"
+NATURAL_TIMEOUT="${NATURAL_TIMEOUT:-300}" timeout "$((NATURAL_TIMEOUT + 60))" node test/natural-world-lab.ts "$d"

@@ -48,7 +48,7 @@ import {
 } from "./house-build.ts";
 import { placeHouseCell, runHouseBuildSlice, runtimeHouseReader } from "./house-place.ts";
 import { checkBuilder, dryStand, reachHouseBlock, sight, walkHouse } from "./house-approach.ts";
-import { harvestHomeWheat } from "./house-farm.ts";
+import { harvestHomeCrop } from "./house-farm.ts";
 import { houseTripGoal, observeRoofTrip, roofDrop, safeMaterialTrip, startRoofTrip } from "./house-procurement.ts";
 import { extendAccess, removeScaffold } from "./house-access.ts";
 import { deckOpenings, removableSupport, scaffoldBook, temporaryCell } from "./house-scaffold.ts";
@@ -65,12 +65,12 @@ import { constructionQueue, constructionSite, houseRemainder, houseRetries, inCo
 import { clearSite, nearHouse } from "./house-clearance.ts";
 import { migrateBuildJournal, previousSurvivalLayout, survivalLayout } from "./house-survival.ts";
 import { basinInReach, fetchWater } from "./irrigation.ts";
-import { tendWheat, pickup } from "./survival.ts";
+import { CROP_BLOCKS, CROP_LIST, cropFor, tendCrop, tendWheat, pickup } from "./survival.ts";
 import { homeArea, stationSites, type HomesteadBot } from "./homestead.ts";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { setTimeout as delay } from "node:timers/promises";
-import { inventory } from "./skills.ts";
+import { inventory, withMoveLease } from "./skills.ts";
 import type { Recovery } from "./brain.ts";
 import { failureCategory, failureDetail } from "./recovery.ts";
 import { air, house, inside, pos, xyz, type Point } from "./world.ts";
@@ -376,7 +376,7 @@ export async function workshop(
           );
           try {
             if (!(await s.reachable(goal, true, 1800))) continue;
-            await walkGoal(b, goal, () => s.check(), { timeoutMs: 12000 });
+            await walkWithSupervisor(goal, () => s.check(), { timeoutMs: 12000 });
             return;
           } catch (error) {
             if (/stopped|outside zone/.test(String(error))) throw error;
@@ -519,14 +519,48 @@ export async function workshop(
     woodSpecies.find((w) => (src[w + "_log"] ?? 0) > 0);
   const plankSpecies = (src = inventory(b)) =>
     woodSpecies.find((w) => (src[w + "_planks"] ?? 0) > 0);
+  const walkWithSupervisor = async (
+    goal: pf.goals.Goal,
+    check: () => void,
+    options: Parameters<typeof walkGoal>[3] = {},
+    label = "move",
+  ): Promise<void> => {
+    await withMoveLease(
+      b,
+      home.supervisor ?? s.supervisor,
+      async (lease) => {
+        const guarded = () => {
+          check();
+          lease?.check();
+        };
+        guarded();
+        await walkGoal(b, goal, guarded, { ...options, lease });
+        guarded();
+      },
+      { label },
+    );
+  };
   async function robustWalk(goal: pf.goals.Goal): Promise<void> {
     s.check();
-    await walkLegs(b, goal, () => s.check());
-    await walkGoal(b, goal, () => s.check(), {
-      timeoutMs: 40000,
-      log: (...args) => console.log("WALK", ...args),
-    });
-    s.check();
+    await withMoveLease(
+      b,
+      home.supervisor ?? s.supervisor,
+      async (lease) => {
+        const check = () => {
+          s.check();
+          lease?.check();
+        };
+        check();
+        await walkLegs(b, goal, check);
+        await walkGoal(b, goal, check, {
+          timeoutMs: 40000,
+          lease,
+          log: (...args) => console.log("WALK", ...args),
+        });
+        check();
+      },
+      { label: "walk" },
+    );
   }
   s.go = robustWalk;
   const walk = async (p: Vec3, r = 0) =>
@@ -1011,7 +1045,14 @@ export async function workshop(
     await toggle(false);
   }
   async function enter() {
-    return safeTask(enterInner);
+    return safeTask(() =>
+      withMoveLease(
+        b,
+        home.supervisor ?? s.supervisor,
+        () => enterInner(),
+        { label: "enter" },
+      ),
+    );
   }
   async function exitInner() {
     if (!insideRoom()) return;
@@ -1043,7 +1084,14 @@ export async function workshop(
     if (b.blockAt(door)?.getProperties().open) await toggle(false);
   }
   async function leaveRoom() {
-    return safeTask(exitInner);
+    return safeTask(() =>
+      withMoveLease(
+        b,
+        home.supervisor ?? s.supervisor,
+        () => exitInner(),
+        { label: "leave-room" },
+      ),
+    );
   }
   async function setDoorFromInside(open: boolean) {
     const block = b.blockAt(door);
@@ -2058,19 +2106,24 @@ export async function workshop(
   };
   async function gatherHomeWheat(limit:number,radius=24,maxSeconds=35){
     if(!state.farm?.length||b.health<16||s.threat()||dusk(b.time.timeOfDay))return;
-    if(!s.count("wheat_seeds") && bank.wheat_seeds) await pullHouseItem("wheat_seeds",Math.min(bank.wheat_seeds,16));
+    for(const item of ["wheat_seeds","carrot","potato","beetroot_seeds"]){
+      const stored=bank[item]??0;
+      if(!s.count(item) && stored>0)
+        await pullHouseItem(item,Math.min(stored,16));
+    }
     if (insideRoom()) await leaveRoom();
     else if (b.entity.position.distanceTo(base) > 15) await home.returnHome(state);
     const house=inConstruction(houseProject)?currentHouse():undefined;
     const allowed=(p:Vec3)=>inside(farmSkills.z.build,p)&&permitted(zones,p,"home");
-    const result=await harvestHomeWheat({
+    const result=await harvestHomeCrop({
       skills:farmSkills,plots:state.farm,allowed,cooldowns:journey.delays,limit,radius,origin:base,
+      crop:"mixed",
       clear:house?(p)=>nearHouse(p,house.layout.bounds):undefined,
       halted:()=>home.halted||!home.ready()||dusk(b.time.timeOfDay),
       deadline:Date.now()+1000*maxSeconds,
     });
     if(result.gained>0)home.life.pantryChanged();
-    console.log("WHEAT_DONE",JSON.stringify({...result,wheat:s.count("wheat"),seeds:s.count("wheat_seeds")}));
+    console.log("CROPS_DONE",JSON.stringify({...result,wheat:s.count("wheat"),seeds:s.count("wheat_seeds"),carrot:s.count("carrot"),potato:s.count("potato"),beetroot:s.count("beetroot")}));
     return result;
   }
 
@@ -2374,8 +2427,7 @@ export async function workshop(
         const [x, z] = roam[journey.hunt++ % roam.length];
         roamIndex++;
         try {
-          await walkGoal(
-            b,
+          await walkWithSupervisor(
             new pf.goals.GoalNearXZ(x, z, 3),
             () => huntCheck(),
             {
@@ -2384,6 +2436,7 @@ export async function workshop(
               timeoutMs: 18000,
               log: (...a) => console.log("WALK", ...a),
             },
+            "hunt",
           );
         } catch (error) {
           if (/stopped|outside zone/.test(String(error))) throw error;
@@ -2420,8 +2473,7 @@ export async function workshop(
       if (tool && (!b.heldItem || b.heldItem.slot !== tool.slot))
         await b.equip(tool, "hand");
       try {
-        await walkGoal(
-          b,
+        await walkWithSupervisor(
           new pf.goals.GoalNear(
             animal.position.x,
             animal.position.y,
@@ -2435,6 +2487,7 @@ export async function workshop(
             timeoutMs: 15000,
             log: (...a) => console.log("WALK", ...a),
           },
+          "hunt",
         );
       } catch (error) {
         if (/stopped|outside zone/.test(String(error))) throw error;
@@ -2450,8 +2503,7 @@ export async function workshop(
         const dist = animal.position.distanceTo(b.entity.position);
         if (dist > 2.85) {
           try {
-            await walkGoal(
-              b,
+            await walkWithSupervisor(
               new pf.goals.GoalNear(
                 animal.position.x,
                 animal.position.y,
@@ -2460,6 +2512,7 @@ export async function workshop(
               ),
               () => huntCheck(),
               { acceptPath: dryPath, searchMs: 450, timeoutMs: 2200 },
+              "hunt",
             );
           } catch (error) {
             huntCheck();
@@ -2497,8 +2550,7 @@ export async function workshop(
           continue;
         }
         try {
-          await walkGoal(
-            b,
+          await walkWithSupervisor(
             new pf.goals.GoalNear(
               drop.position.x,
               drop.position.y,
@@ -2507,6 +2559,7 @@ export async function workshop(
             ),
             () => huntCheck(),
             { acceptPath: dryPath, searchMs: 450, timeoutMs: 4000 },
+            "hunt",
           );
         } catch (error) {
           if (/stopped|outside zone/.test(String(error))) throw error;
@@ -2627,11 +2680,11 @@ export async function workshop(
           24000,
           Math.max(6000, Math.ceil(b.entity.position.distanceTo(p) * 180)),
         );
-        await walkGoal(
-          b,
+        await walkWithSupervisor(
           new pf.goals.GoalLookAtBlock(p, b.world, { reach: 4.1 }),
           () => s.check(),
           { acceptPath: dryPath, timeoutMs: walkMs, log: (...a) => console.log("WALK", ...a) },
+          "gather",
         );
         s.check();
         const block = b.blockAt(p);
@@ -3491,11 +3544,11 @@ export async function workshop(
     if (!atMineDepth() || blockedMineArea(origin)) return false;
     avoidMineArea(origin);
     try {
-      await walkGoal(b, mineExitGoal, () => s.check(), {
+      await walkWithSupervisor(mineExitGoal, () => s.check(), {
         timeoutMs: 12000,
         searchMs: 2500,
         acceptPath: validMineExit,
-      });
+      }, "mine-exit");
       if (!atMineDepth()) return true;
     } catch (error) {
       s.check();
@@ -3975,10 +4028,10 @@ export async function workshop(
     }
     // Keep collection and combat walks independent of the mining route.
     const walk = async (p: Vec3) => {
-      await walkGoal(b, new pf.goals.GoalBlock(...xyz(p)), inspectRoute, {
+      await walkWithSupervisor(new pf.goals.GoalBlock(...xyz(p)), inspectRoute, {
         timeoutMs: 30000,
         log: (...args) => console.log("WALK", ...args),
-      });
+      }, "mine");
       inspectRoute();
     };
     const walkToOre = async (stand: Vec3, ore: Vec3) => {
@@ -4406,11 +4459,11 @@ export async function workshop(
         diamondApproach = true;
         try {
           if (!b.entity.position.floored().equals(stand)) {
-            await walkGoal(b, new pf.goals.GoalBlock(...xyz(stand)), inspectRoute, {
+            await walkWithSupervisor(new pf.goals.GoalBlock(...xyz(stand)), inspectRoute, {
               timeoutMs: 30000,
               searchMs: 5000,
               acceptPath: safeRelocation,
-            });
+            }, "diamond");
           }
           if (
             safe(stand) &&
@@ -4564,8 +4617,8 @@ export async function workshop(
           if (!options.length) continue;
           attempts++;
           try {
-            if (!stand.equals(here)) await walkGoal(b, new pf.goals.GoalBlock(...xyz(stand)), inspectRoute,
-              { timeoutMs: 12000, searchMs: 2500, acceptPath: safeRelocation });
+            if (!stand.equals(here)) await walkWithSupervisor(new pf.goals.GoalBlock(...xyz(stand)), inspectRoute,
+              { timeoutMs: 12000, searchMs: 2500, acceptPath: safeRelocation }, "new-mine");
           } catch (error) {
             if (error instanceof RouteOre || !watch.ok() || home.halted) throw error;
             surveySkipped.set(anchorKey, Date.now() + 180000);
@@ -4627,8 +4680,7 @@ export async function workshop(
         floorSolid(hub.offset(0, -1, 0))
       ) {
         try {
-          await walkGoal(
-            b,
+          await walkWithSupervisor(
             new pf.goals.GoalNear(...xyz(hub), 2),
             inspectRoute,
             {
@@ -4637,6 +4689,7 @@ export async function workshop(
               acceptPath: safeRelocation,
               log: (...a) => console.log("WALK", ...a),
             },
+            "hub",
           );
         } catch (error) {
           if (error instanceof RouteOre || !watch.ok() || home.halted)
@@ -4700,14 +4753,14 @@ export async function workshop(
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
           try {
-            await walkGoal(
-              b,
+            await walkWithSupervisor(
               new pf.goals.GoalBlock(...xyz(stand)),
               inspectRoute,
               {
                 timeoutMs: remaining,
                 ...orePath(b, [stand], safe),
               },
+              "ore",
             );
           } catch (error) {
             if (error instanceof RouteOre) throw error;
@@ -6202,11 +6255,11 @@ export async function workshop(
         const name = drop.getDroppedItem?.()?.name ?? "item";
         console.log("SAFE_ITEM", name, xyz(drop.position).join(","));
         try {
-          await walkGoal(
-            b,
+          await walkWithSupervisor(
             new pf.goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.4),
             () => s.check(),
             { timeoutMs: 3500 },
+            "pickup",
           );
           await delay(450);
           collected.push(name);
@@ -6315,24 +6368,31 @@ export async function workshop(
           aimX = door.x + free;
         }
       }
-      for (let attempt = 0; attempt < 3 && insideRoom(); attempt++) {
-        await alignTo(b, aimX, door.z + 1.6, () => s.check(), 0.075, 7000);
-        if (!b.blockAt(door)?.getProperties().open) await toggle(true);
-        await face(b, 0);
-        try {
-          const until = Date.now() + 3200;
-          while (Date.now() < until) {
-            s.check();
-            const p = b.entity.position;
-            if (!insideRoom() && p.z < door.z - 0.1) break;
-            b.setControlState("forward", true);
-            await delay(45);
+      await withMoveLease(
+        b,
+        home.supervisor ?? s.supervisor,
+        async () => {
+          for (let attempt = 0; attempt < 3 && insideRoom(); attempt++) {
+            await alignTo(b, aimX, door.z + 1.6, () => s.check(), 0.075, 7000);
+            if (!b.blockAt(door)?.getProperties().open) await toggle(true);
+            await face(b, 0);
+            try {
+              const until = Date.now() + 3200;
+              while (Date.now() < until) {
+                s.check();
+                const p = b.entity.position;
+                if (!insideRoom() && p.z < door.z - 0.1) break;
+                b.setControlState("forward", true);
+                await delay(45);
+              }
+            } finally {
+              b.clearControlStates();
+            }
+            await delay(220);
           }
-        } finally {
-          b.clearControlStates();
-        }
-        await delay(220);
-      }
+        },
+        { label: "house-exit" },
+      );
       if (insideRoom()) throw Error("exit blocked");
       if (b.blockAt(door)?.getProperties().open) await toggle(false);
       console.log("EXIT_OK", xyz(b.entity.position));
@@ -6509,7 +6569,7 @@ export async function workshop(
       console.log("GOTO_DRY", dry, xyz(b.entity.position), "target", xyz(target));
       if (!dry || args[4] === "dry") return;
       try {
-        await walkGoal(b, goal, () => s.check(), { timeoutMs: 25000 });
+        await walkWithSupervisor(goal, () => s.check(), { timeoutMs: 25000 }, "goto");
         console.log("GOTO_OK", xyz(b.entity.position));
       } catch (error) {
         console.log("GOTO_FAIL", xyz(b.entity.position), String(error).slice(0, 160));
@@ -7348,11 +7408,11 @@ export async function workshop(
         // Reach the closest shore point first; pathfinding intentionally
         // avoids water, then manual swimming covers the remaining blocks.
         try {
-          await walkGoal(
-            b,
+          await walkWithSupervisor(
             new pf.goals.GoalNear(...xyz(drop.position), 2),
             () => s.check(),
             { timeoutMs: 8000, log: (...a) => console.log("WALK", ...a) },
+            "swim",
           );
         } catch (error) {
           if (/stopped|outside zone/.test(String(error))) throw error;
@@ -7419,41 +7479,49 @@ export async function workshop(
         let route = swimPath();
         let routeIndex = 0;
         if (route) console.log("SWIM_PATH", itemName, route.length);
-        while (
-          drop.isValid &&
-          Date.now() - started < budget &&
-          b.health >= 12
-        ) {
-          const waypoint = route ? route[routeIndex] : undefined;
-          let target = waypoint ?? drop.position;
-          if (route && b.entity.position.distanceTo(waypoint!) <= 0.9) {
-            routeIndex++;
-            if (routeIndex >= route.length) route = undefined;
-            continue;
-          }
-          if (!route && b.entity.position.distanceTo(drop.position) <= 1.05) {
-            await delay(350);
-            break;
-          }
-          const feet = b.entity.position;
-          const liquid =
-            ["water", "bubble_column"].includes(home.read(feet) ?? "") ||
-            ["water", "bubble_column"].includes(
-              home.read(feet.offset(0, 1, 0)) ?? "",
-            );
-          await b.lookAt(target.offset(0, 0.15, 0), true);
-          b.setControlState("forward", true);
-          b.setControlState("sprint", !b.entity.onGround && liquid);
-          const targetAbove = target.y > feet.y + 0.15;
-          b.setControlState(
-            "jump",
-            liquid ? targetAbove : (!b.entity.onGround && targetAbove),
-          );
-          b.setControlState("sneak", liquid && !targetAbove && target.y < feet.y - 0.15);
-          await delay(90);
-        }
+        await withMoveLease(
+          b,
+          home.supervisor ?? s.supervisor,
+          async (lease) => {
+            while (
+              drop.isValid &&
+              Date.now() - started < budget &&
+              b.health >= 12
+            ) {
+              lease?.check();
+              const waypoint = route ? route[routeIndex] : undefined;
+              let target = waypoint ?? drop.position;
+              if (route && b.entity.position.distanceTo(waypoint!) <= 0.9) {
+                routeIndex++;
+                if (routeIndex >= route.length) route = undefined;
+                continue;
+              }
+              if (!route && b.entity.position.distanceTo(drop.position) <= 1.05) {
+                await delay(350);
+                break;
+              }
+              const feet = b.entity.position;
+              const liquid =
+                ["water", "bubble_column"].includes(home.read(feet) ?? "") ||
+                ["water", "bubble_column"].includes(
+                  home.read(feet.offset(0, 1, 0)) ?? "",
+                );
+              await b.lookAt(target.offset(0, 0.15, 0), true);
+              b.setControlState("forward", true);
+              b.setControlState("sprint", !b.entity.onGround && liquid);
+              const targetAbove = target.y > feet.y + 0.15;
+              b.setControlState(
+                "jump",
+                liquid ? targetAbove : (!b.entity.onGround && targetAbove),
+              );
+              b.setControlState("sneak", liquid && !targetAbove && target.y < feet.y - 0.15);
+              await delay(90);
+            }
+          },
+          { label: "swim" },
+        );
       } catch (error) {
-        if (/stopped|outside zone/.test(String(error))) {
+        if (/stopped|outside zone|control (?:lease|conflict|supervisor)/.test(String(error))) {
           b.clearControlStates();
           throw error;
         }
@@ -7493,11 +7561,11 @@ export async function workshop(
         xyz(drop.position).join(","),
       );
       try {
-        await walkGoal(
-          b,
+        await walkWithSupervisor(
           new pf.goals.GoalNear(...xyz(drop.position), 0.6),
           () => s.check(),
           { timeoutMs: 5000, log: (...a) => console.log("WALK", ...a) },
+          "pickup",
         );
         await delay(450);
       } catch (error) {
@@ -8387,13 +8455,23 @@ export async function workshop(
         inside(farmSkills.z.build, p) && permitted(zones, p, "home") &&
         (!field || !nearHouse(p, field)) &&
         (!state.farmExclusion || !nearHouse(p, state.farmExclusion));
-      const mature = (p: Vec3) => home.read(p) === "wheat" &&
-        Number(b.blockAt(p)?.getProperties().age) === 7;
+      const cropAt = (p: Vec3) => cropFor(home.read(p) ?? "");
+      const mature = (p: Vec3) => {
+        const crop = cropAt(p);
+        return !!crop && Number(b.blockAt(p)?.getProperties().age) >= crop.age;
+      };
+      const anySeed = (p?: Vec3) => {
+        if (p) {
+          const crop = cropAt(p);
+          if (crop && s.count(crop.replant) > 0) return true;
+        }
+        return CROP_LIST.some((crop) => s.count(crop.seed) > 0);
+      };
       const registered = (state.farm ?? []).map(pos);
       const readyPlots = () => registered.filter((p) =>
         allowed(p) && allowed(p.offset(0, -1, 0)) &&
         home.read(p.offset(0, -1, 0)) === "farmland" &&
-        (mature(p) || (s.count("wheat_seeds") > 0 && air(home.read(p)))) &&
+        (mature(p) || (anySeed() && air(home.read(p)))) &&
         kitReady("plot:" + p));
       let pass = state.farmPass;
       const pantryDue = () => s.count("bread") > fieldMeals &&
@@ -8412,7 +8490,7 @@ export async function workshop(
       if (pass.phase === "field") {
         if (dusk(b.time.timeOfDay) || s.threat() || b.health < 14 || b.food < 10)
           return false;
-        const canSowRemaining = () => !!pass.unsown?.length && s.count("wheat_seeds") > 0;
+        const canSowRemaining = () => !!pass.unsown?.length && anySeed();
         if (insideRoom() && (pass.pending.length || canSowRemaining())) await leaveRoom();
         while ((pass.pending.length || canSowRemaining()) && Date.now() < until) {
           if (!pass.pending.length && pass.unsown) {
@@ -8447,9 +8525,12 @@ export async function workshop(
           }
           if (allowed(p) && allowed(ground) && home.read(ground) === "farmland" &&
               (ripe || air(home.read(p)))) {
-            if (!s.count("wheat_seeds") && bank.wheat_seeds > 0 &&
-                await withdraw("wheat_seeds", Math.min(64, pass.pending.length), undefined, true))
-              continue;
+            if (!anySeed()) {
+              const storedSeed = CROP_LIST.find((crop) => (bank[crop.seed] ?? 0) > 0);
+              if (storedSeed &&
+                  await withdraw(storedSeed.seed, Math.min(64, pass.pending.length), undefined, true))
+                continue;
+            }
             if (!b.inventory.emptySlotCount()) {
               await storeGoods();
               if (b.inventory.emptySlotCount() > 0) continue;
@@ -8462,16 +8543,21 @@ export async function workshop(
                 pass.crop = { at: xyz(p), wheatBefore: s.count("wheat") };
                 home.save(state);
               }
-              await tendWheat(farmSkills, [p], s.count("bread"),
-                (at) => home.removePlant(at, farmSkills), (kind) => {
+              await tendCrop(farmSkills, [p], {
+                crop: "mixed",
+                edible: s.count("bread"),
+                clearPlant: (at) => home.removePlant(at, farmSkills),
+                log: (kind) => {
                   if (kind === "harvest") {
                     pass.harvested++;
                     delete pass.crop;
                     home.save(state);
                   }
                   if (kind === "sow") pass.replanted++;
-                }, false);
-              if (!s.count("wheat_seeds") && air(home.read(p)))
+                },
+                bake: false,
+              });
+              if (!anySeed() && air(home.read(p)))
                 (pass.unsown ??= []).push(xyz(p));
             } catch (error) {
               s.check();
@@ -8511,8 +8597,20 @@ export async function workshop(
           try {
             await farmSkills.go(new pf.goals.GoalBlock(...xyz(feet)), 3500);
             if (drop.isValid && allowed(feet) && dryStand(b, feet, allowed)) {
-              await alignTo(b, drop.position.x, drop.position.z,
-                () => farmSkills.check(), 0.22, 1000);
+              await withMoveLease(
+                b,
+                home.supervisor ?? s.supervisor,
+                async (lease) => {
+                  const check = () => {
+                    farmSkills.check();
+                    lease?.check();
+                  };
+                  check();
+                  await alignTo(b, drop.position.x, drop.position.z,
+                    check, 0.22, 1000);
+                },
+                { label: "farm-drop-align" },
+              );
             }
             await delay(260);
           } catch (error) {
@@ -8598,10 +8696,15 @@ export async function workshop(
         .filter((p) => kitReady("plot:" + p) && houseReady("wheat:" + p) &&
           (!bounds||!nearHouse(p,bounds)));
       if (!plots.length) return false;
-      const ripe = plots.filter((p) => home.read(p) === "wheat" &&
-        Number(b.blockAt(p)?.getProperties().age) === 7);
-      const growing = plots.filter((p) => home.read(p) === "wheat");
-      const vacant = plots.filter((p) => home.read(p) !== "wheat");
+      const cropAt = (p: Vec3) => cropFor(home.read(p) ?? "");
+      const mature = (p: Vec3) => {
+        const crop = cropAt(p);
+        return !!crop && Number(b.blockAt(p)?.getProperties().age) >= crop.age;
+      };
+      const hasSeed = () => CROP_LIST.some((crop) => s.count(crop.seed) > 0);
+      const ripe = plots.filter(mature);
+      const growing = plots.filter((p) => !!cropAt(p));
+      const vacant = plots.filter((p) => !CROP_BLOCKS.has(home.read(p) ?? ""));
       if (!ripe.length && (state.pendingWater || growing.length >= 8) && kitReady("irrigation")) {
         try {
           if (await irrigate(plots)) return true;
@@ -8613,10 +8716,12 @@ export async function workshop(
       }
       let task: Vec3 | undefined = ripe[0];
       if (!task && vacant.length) {
-        if (!s.count("wheat_seeds") && (bank.wheat_seeds ?? 0) > 0) {
-          return await withdraw("wheat_seeds", Math.min(64, vacant.length), undefined, true);
+        if (!hasSeed()) {
+          const storedSeed = CROP_LIST.find((crop) => (bank[crop.seed] ?? 0) > 0);
+          if (storedSeed)
+            return await withdraw(storedSeed.seed, Math.min(64, vacant.length), undefined, true);
         }
-        if (s.count("wheat_seeds")) {
+        if (hasSeed()) {
           if (!b.inventory.items().some((i) => i.name.endsWith("_hoe") && durable(i))) {
             if (!(await ensureSticks(2))) return false;
             if (s.count("cobblestone") >= 2) await craft("stone_hoe");
@@ -8631,14 +8736,23 @@ export async function workshop(
       if (task) {
         if (insideRoom()) await leaveRoom();
         try {
-          const changed = await tendWheat(farmSkills, [task], s.count("bread"),
-            (p) => home.removePlant(p, farmSkills), (k, v) => record("farm", k, v));
+          const tended = await tendCrop(farmSkills, [task], {
+            crop: "mixed",
+            edible: s.count("bread"),
+            clearPlant: (p) => home.removePlant(p, farmSkills),
+            log: (k, v) => record("farm", k, v),
+            bake: false,
+          });
+          const changed = tended.changed || tended.harvested > 0 ||
+            tended.replanted > 0 || tended.baked > 0;
           if (changed) {
             const planned = home.field(state, farmSkills, 64).map(xyz);
             state.farm = [...(state.farm??[]).filter(at=>state.farmExclusion &&
               nearHouse(pos(at),state.farmExclusion)),...planned];
             home.save(state);
-            if (s.count("wheat") >= 3 || mealCount()) life.pantryChanged();
+            if (s.count("wheat") >= 3 || mealCount() ||
+                s.count("carrot") + s.count("potato") + s.count("beetroot") > 0)
+              life.pantryChanged();
           }
           return changed;
         } catch (error) {
@@ -8649,7 +8763,7 @@ export async function workshop(
         }
       }
       // Grow the first few crops quickly to multiply the initial seed stock.
-      if (growing.length && growing.length < 48 && !s.count("wheat_seeds")) {
+      if (growing.length && growing.length < 48 && !hasSeed()) {
         if (!s.count("bone_meal") && !s.count("bone") && (bank.bone ?? 0) > 0)
           return await withdraw("bone", 4, undefined, true);
         if (!s.count("bone_meal") && s.count("bone")) {
@@ -9106,8 +9220,8 @@ export async function workshop(
           if(!animal || !shears)return;
           houseDelay("shear:"+animal.id,180000);
           const check=()=>checkBuilder(s,()=>dusk(b.time.timeOfDay)||(!constructionOnly && !!missingArmorIron()),13);
-          await walkGoal(b,new pf.goals.GoalNear(...xyz(animal.position.floored()),2),check,
-            {acceptPath:dryPath,searchMs:500,timeoutMs:10000});
+          await walkWithSupervisor(new pf.goals.GoalNear(...xyz(animal.position.floored()),2),check,
+            {acceptPath:dryPath,searchMs:500,timeoutMs:10000}, "shear");
           await b.equip(shears,"hand");
           await b.lookAt(animal.position.offset(0,0.8,0),true);
           check();
@@ -9158,8 +9272,7 @@ export async function workshop(
       }
       for (const p of waypoints(from, t.dest, base)) {
         try {
-          await walkGoal(
-            b,
+          await walkWithSupervisor(
             new pf.goals.GoalNearXZ(p.x, p.z, 2),
             () => {
               s.check();
@@ -9172,6 +9285,7 @@ export async function workshop(
               sprint: true,
               acceptPath: dryPath,
             },
+            "scout",
           );
         } catch {
           s.check();
@@ -11862,6 +11976,7 @@ export async function workshop(
     },
     () => !safeWork,
     {
+      supervisor: home.supervisor,
       shelter: async (target: { position?: Vec3 } | undefined) => {
         // A mob that got inside cannot be escaped by teleporting back home;
         // open the door so the normal escape path can leave the house.

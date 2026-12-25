@@ -31,8 +31,9 @@ import type { Wish } from "./house-brief.ts";
 import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-store.ts";
 import type { Decision, Recovery } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
-import { Skills, inventory, stop } from "./skills.ts";
+import { Skills, inventory, stop, withMoveLease } from "./skills.ts";
 import { alignTo, farmSafeStep, groundStep, walkGoal, walkLegs } from "./walk.ts";
+import type { ControlLease, ControlSupervisor } from "./supervisor.ts";
 import { entityTexts, isOwnGrave } from "./graves.ts";
 import type { Job } from "./store.ts";
 import type { FarmPass, MineTrip } from "./work-plan.ts";
@@ -255,6 +256,7 @@ export class HomesteadBot {
   houseWish?: Wish;
   ai?: Advisor;
   nightPolicy?: NightPolicy;
+  supervisor?: ControlSupervisor;
 
   retryAfter = 0;
   recoveryNextAt = 0;
@@ -277,12 +279,26 @@ export class HomesteadBot {
   private homeReturn?: Promise<void>;
   private homeReturnAttempts = 0;
   private homeReturnRetryAt = 0;
-  constructor(bot: Bot, ready: () => boolean, server: ServerAdapter = vanilla, allowedZone?: Zone) {
+  constructor(
+    bot: Bot,
+    ready: () => boolean,
+    server: ServerAdapter = vanilla,
+    allowedZone?: Zone,
+    supervisor?: ControlSupervisor,
+  ) {
     this.server = server;
     this.allowedZone = allowedZone;
     this.bot = bot;
     this.ready = ready;
+    this.supervisor = supervisor;
     quickFindBlocks(bot);
+  }
+
+  private withMove<T>(
+    run: (lease: ControlLease | undefined) => Promise<T>,
+    label = "move",
+  ): Promise<T> {
+    return withMoveLease(this.bot, this.supervisor, run, { label });
   }
 
   read = (p: Vec3) => this.bot.blockAt(p, false)?.name;
@@ -477,8 +493,13 @@ export class HomesteadBot {
   async findSite(index: number) {
     const b = this.bot;
     const permissions = land();
-    await climbDown(b, () => this.ready() && !this.halted, p =>
-      permitted(permissions,p,"home") && (!this.allowedZone || inside(this.allowedZone.build,p)));
+    await this.withMove(async (lease) => {
+      await climbDown(b, () => {
+        lease?.check();
+        return this.ready() && !this.halted;
+      }, p =>
+        permitted(permissions,p,"home") && (!this.allowedZone || inside(this.allowedZone.build,p)));
+    }, "climb-down");
     // Soon after joining, part of the surroundings is still on its way.
     if (b.waitForChunksToLoad) await Promise.race([b.waitForChunksToLoad(), delay(15000)]);
     const start = b.entity.position.clone();
@@ -509,10 +530,18 @@ export class HomesteadBot {
     for (const [drop, near] of [[4, range], [9, range + 14]]) {
       const step = groundStep(b, drop);
       try {
-        return await walkGoal(b, new goals.GoalNearXZ(x, z, near), check, {
-          timeoutMs: 60000, searchMs: 8000,
-          canStep: (from, to) => to.y >= floor && step(from, to),
-        });
+        return await this.withMove(async (lease) => {
+          const guarded = () => {
+            check();
+            lease?.check();
+          };
+          guarded();
+          return walkGoal(b, new goals.GoalNearXZ(x, z, near), guarded, {
+            timeoutMs: 60000, searchMs: 8000,
+            canStep: (from, to) => to.y >= floor && step(from, to),
+            lease,
+          });
+        }, "scout");
       } catch (error) {
         if (drop === 9 || b.health < 18 || !/path (noPath|timeout)/.test(String(error))) throw error;
       }
@@ -658,6 +687,7 @@ export class HomesteadBot {
       this.bot,
       zone,
       () => this.ready() && !this.halted,
+      this.supervisor,
     );
     sk.timberCabin = !!home.timber;
     sk.skipped = this.skipped;
@@ -790,16 +820,24 @@ export class HomesteadBot {
     let reached = false;
     for (const stage of stages.slice(0, 8)) {
       try {
-        await walkGoal(
-          b,
-          new goals.GoalNear(stage.x + 0.5, stage.y, stage.z + 0.5, 0.6),
-          () => sk.check(),
-          {
-            timeoutMs: 30000,
-            searchMs: 8000,
-            canStep: groundStep(b),
-          },
-        );
+        await this.withMove(async (lease) => {
+          const guarded = () => {
+            sk.check();
+            lease?.check();
+          };
+          guarded();
+          await walkGoal(
+            b,
+            new goals.GoalNear(stage.x + 0.5, stage.y, stage.z + 0.5, 0.6),
+            guarded,
+            {
+              timeoutMs: 30000,
+              searchMs: 8000,
+              canStep: groundStep(b),
+              lease,
+            },
+          );
+        }, "tree-stand");
         reached = true;
         break;
       } catch (error) {
@@ -1162,6 +1200,50 @@ export class HomesteadBot {
         );
       console.log("WOOD", sk.count(name), sk.count(planks));
     };
+    // Walk to a safe nearby stand whose eye can actually reach this log.
+    // A tall jungle branch may be several blocks above the original trunk
+    // stand; asking for a goal at the player's current y can never reach it.
+    const repositionFor = async (v: Vec3) => {
+      const center = v.offset(0.5, 0.5, 0.5);
+      const stands: { at: Vec3; eye: number }[] = [];
+      for (let dx = -2; dx <= 2; dx++)
+        for (let dz = -2; dz <= 2; dz++)
+          for (let dy = -3; dy <= 2; dy++) {
+            const feet = v.offset(dx, dy, dz);
+            if (feet.equals(v) || !inside(sk.z.travel, feet)) continue;
+            if (!permitted(zones, feet, "forest")) continue;
+            if (!air(this.read(feet)) || !air(this.read(feet.offset(0, 1, 0))))
+              continue;
+            const floor = b.blockAt(feet.offset(0, -1, 0));
+            if (!floor || floor.boundingBox !== "block" || unsafeStand.test(floor.name))
+              continue;
+            const eye = feet.offset(0.5, 1.62, 0.5).distanceTo(center);
+            if (eye <= 4.35) stands.push({ at: feet, eye });
+          }
+      stands.sort(
+        (a, c) =>
+          a.eye - c.eye ||
+          a.at.distanceTo(b.entity.position) - c.at.distanceTo(b.entity.position),
+      );
+      for (const stand of stands.slice(0, 12)) {
+        try {
+          await sk.go(
+            new goals.GoalNear(stand.at.x + 0.5, stand.at.y, stand.at.z + 0.5, 0.35),
+            5000,
+            1200,
+          );
+          sk.check();
+          if (
+            b.entity.position.offset(0, 1.62, 0).distanceTo(center) <= 4.35
+          )
+            return true;
+        } catch (error) {
+          if (/outside zone|stopped/.test(String(error))) throw error;
+          sk.check();
+        }
+      }
+      return false;
+    };
     try {
       const first = b.blockAt(root);
       const tool = first && b.pathfinder?.bestHarvestTool?.(first);
@@ -1200,7 +1282,8 @@ export class HomesteadBot {
           }
           eye = b.entity.position.offset(0, 1.62, 0);
         }
-        if (eye.distanceTo(center) > 4.4) throw Error("trunk too far");
+        if (eye.distanceTo(center) > 4.4 && !(await repositionFor(v)))
+          throw Error("trunk too far");
         const aim = (targetPos: Vec3) => {
           const eyeNow = b.entity.position.offset(0, 1.62, 0);
           const centerNow = targetPos.offset(0.5, 0.5, 0.5);
@@ -1217,7 +1300,8 @@ export class HomesteadBot {
           if (
             b.entity.position
               .offset(0, 1.62, 0)
-              .distanceTo(center) > 4.4
+              .distanceTo(center) > 4.4 &&
+            !(await repositionFor(v))
           )
             throw Error("trunk too far");
           await b.lookAt(aim(v), true);
@@ -1357,27 +1441,40 @@ export class HomesteadBot {
 
   async walk(sk: Skills, goal: pf.goals.Goal, timeoutMs = 30000, searchMs?: number) {
     sk.check();
-    for (let pits = 0; ; pits++) {
-      try {
-        await walkLegs(this.bot, goal, () => sk.check());
-        await walkGoal(this.bot, goal, () => sk.check(), {
-          timeoutMs,
-          searchMs,
-          log: (...args) => console.log("WALK", ...args),
-        });
-        break;
-      } catch (error) {
-        // Two blocks down is a walk, two blocks up is not.
-        if (pits >= 2 || !/path noPath/.test(String(error))) throw error;
-        const zones = land();
-        const free = (p: Vec3) =>
-          inside(sk.z.travel, p) &&
-          permitted(zones, p, "tunnel") &&
-          !builtNear(this.read, p, 2);
-        if (!await climbOut(this.bot, () => sk.check(), free)) throw error;
-      }
-    }
-    sk.check();
+    await withMoveLease(
+      this.bot,
+      this.supervisor ?? sk.supervisor,
+      async (lease) => {
+        const check = () => {
+          sk.check();
+          lease?.check();
+        };
+        check();
+        for (let pits = 0; ; pits++) {
+          try {
+            await walkLegs(this.bot, goal, check);
+            await walkGoal(this.bot, goal, check, {
+              timeoutMs,
+              searchMs,
+              lease,
+              log: (...args) => console.log("WALK", ...args),
+            });
+            break;
+          } catch (error) {
+            // Two blocks down is a walk, two blocks up is not.
+            if (pits >= 2 || !/path noPath/.test(String(error))) throw error;
+            const zones = land();
+            const free = (p: Vec3) =>
+              inside(sk.z.travel, p) &&
+              permitted(zones, p, "tunnel") &&
+              !builtNear(this.read, p, 2);
+            if (!await climbOut(this.bot, check, free)) throw error;
+          }
+        }
+        check();
+      },
+      { label: "walk" },
+    );
   }
 
   emergencyRetreat() {
@@ -1387,6 +1484,8 @@ export class HomesteadBot {
 
   halt() {
     this.halted = true;
+    if (this.supervisor?.leases.length)
+      this.supervisor.halt("homestead halted");
     stop(this.bot);
   }
 
@@ -1415,7 +1514,7 @@ export class HomesteadBot {
     try {
       // The site may have been seen from far off, beyond what is loaded here.
       if (b.entity.position.distanceTo(marker) > 24 || this.read(marker) === undefined)
-        await this.walk(sk, new goals.GoalNear(...xyz(marker), 6));
+        await this.walk(sk, new goals.GoalNear(...xyz(marker), 6), 90000, 6000);
       await this.prepareSite(home, sk);
     } catch (error) {
       // Nothing is claimed or built yet, so another site costs little.
@@ -1790,6 +1889,8 @@ export class HomesteadBot {
       },
       (p) => inside(sk.z.travel, p),
       () => this.life.danger(),
+      undefined,
+      { supervisor: this.supervisor },
     );
     const guard = sk.guard;
     sk.guard = () => guard() && watch.ok();
@@ -2058,8 +2159,15 @@ export class HomesteadBot {
     const [dx, dz] = [[1, 0], [0, 1], [-1, 0], [0, -1]][this.sheepSearch++ % 4];
     const seen = () => !!sk.woolSheep();
     try {
-      await walkGoal(b, new goals.GoalNearXZ(x + dx * 36, z + dz * 36, 5), () => sk.check(),
-        { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: seen });
+      await this.withMove(async (lease) => {
+        const check = () => {
+          sk.check();
+          lease?.check();
+        };
+        check();
+        await walkGoal(b, new goals.GoalNearXZ(x + dx * 36, z + dz * 36, 5), check,
+          { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: seen, lease });
+      }, "sheep");
     } catch (error) {
       if (!this.ready() || this.halted) throw error;
       console.log("SHEEP_SEARCH", dx, dz, seen(), String(error).slice(0, 100));
@@ -2150,21 +2258,26 @@ export class HomesteadBot {
     check();
     if (b.entity.position.distanceTo(target) <= radius) return;
     const home = existsSync(stateFile) ? this.load() : undefined;
-    const sk = home ? this.skills(home) : this.allowedZone ? new Skills(b, structuredClone(this.allowedZone), this.ready) : undefined;
+    const sk = home ? this.skills(home) : this.allowedZone ? new Skills(b, structuredClone(this.allowedZone), this.ready, this.supervisor) : undefined;
     if (!sk) throw Error("No recovery zone");
     // Use the profile-approved depths and travel bounds for recovery.
     if (!this.allowedZone) { sk.z.mine[1] = 1; sk.z.travel[1] = 1; }
     if (inside(sk.z.travel, target) && inside(sk.z.travel, b.entity.position)) {
       const go = async () =>
-        walkGoal(
-          b,
-          new goals.GoalNear(...xyz(target), radius),
-          () => {
+        this.withMove(async (lease) => {
+          const guarded = () => {
             check();
             sk.check();
-          },
-          { timeoutMs, log: (...args) => console.log("WALK", ...args) },
-        );
+            lease?.check();
+          };
+          guarded();
+          await walkGoal(
+            b,
+            new goals.GoalNear(...xyz(target), radius),
+            guarded,
+            { timeoutMs, log: (...args) => console.log("WALK", ...args), lease },
+          );
+        }, "recovery");
       try {
         await go();
       } catch (error) {
@@ -2217,10 +2330,18 @@ export class HomesteadBot {
     const previous = b.pathfinder.movements;
     b.pathfinder.setMovements(moves);
     try {
-      await walkGoal(b, new goals.GoalNear(...xyz(target), radius), check, {
-        timeoutMs: Math.min(timeoutMs, 45000),
-        log: (...args) => console.log("WALK", ...args),
-      });
+      await this.withMove(async (lease) => {
+        const guarded = () => {
+          check();
+          lease?.check();
+        };
+        guarded();
+        await walkGoal(b, new goals.GoalNear(...xyz(target), radius), guarded, {
+          timeoutMs: Math.min(timeoutMs, 45000),
+          lease,
+          log: (...args) => console.log("WALK", ...args),
+        });
+      }, "recovery");
     } finally {
       try {
         b.pathfinder.setMovements(previous);
@@ -2385,9 +2506,14 @@ export class HomesteadBot {
         // A path goal can finish upon entering the corner of a voxel.
         // Walk to the actual item when still outside pickup range.
         if (drop.isValid && active() && b.entity.position.floored().equals(cell)) {
-          await alignTo(b, drop.position.x, drop.position.z, () => {
-            if (!active()) throw Error("drop collection stopped");
-          }, 0.18, 2200);
+          await this.withMove(async (lease) => {
+            const check = () => {
+              if (!active()) throw Error("drop collection stopped");
+              lease?.check();
+            };
+            check();
+            await alignTo(b, drop.position.x, drop.position.z, check, 0.18, 2200);
+          }, "drop-align");
         }
       } catch (error) {
         console.log("GRAVE_DROP_WALK", String(error).slice(0, 140));
