@@ -57,6 +57,36 @@ export const unsafeStand =
   /^(water|lava|fire|soul_fire|magma_block|campfire|soul_campfire|powder_snow|cactus|sweet_berry_bush|wither_rose)$/;
 const wild =
   /^(sand|red_sand|vine|fern|short_grass|tall_grass|short_dry_grass|tall_dry_grass|dead_bush|bush|firefly_bush|sweet_berry_bush|cactus|sugar_cane|grass_block|bamboo|cocoa|podzol|rooted_dirt|coarse_dirt|moss_block|moss_carpet|pale_moss_block|pale_moss_carpet|water|snow|snow_layer|dandelion|poppy|leaf_litter|clay|mud|packed_mud|(\w+_)?terracotta|(\w+_)?sandstone|[a-z_]+_(log|leaves|sapling))$/;
+const made =
+  /^(?!(?:pale_)?moss_carpet$)(.*(_planks|_stairs|_slab|_fence|_fence_gate|_door|_trapdoor|_wall|_sign|_bed|_wool|_carpet|_concrete|_glazed_terracotta|glass|glass_pane|bricks|_button|_pressure_plate|_banner|lantern|torch|rail)|stripped_.*|cobblestone|chest|trapped_chest|barrel|furnace|bookshelf|ladder|farmland|dirt_path|hay_block)$/;
+/** Whether someone's building stands around a tree of this height. */
+export function builtNear(
+  read: Read,
+  root: Vec3,
+  height: number,
+  own: (p: Vec3) => boolean = () => false,
+) {
+  for (let y = -1; y <= height + 1; y++)
+    for (let x = -2; x <= 2; x++)
+      for (let z = -2; z <= 2; z++) {
+        const p = root.offset(x, y, z);
+        if (made.test(read(p) ?? "") && !own(p)) return true;
+      }
+  return false;
+}
+/** Whether other logs stand two blocks from this trunk. Under a shared crown a
+ * log pillar cannot be told from a tree, before or after the tree is felled. */
+export function crowded(read: Read, root: Vec3, height: number) {
+  for (let y = 0; y <= height; y++)
+    for (let x = -2; x <= 2; x++)
+      for (let z = -2; z <= 2; z++)
+        if (
+          Math.max(Math.abs(x), Math.abs(z)) === 2 &&
+          /_(log|wood)$/.test(read(root.offset(x, y, z)) ?? "")
+        )
+          return true;
+  return false;
+}
 export function clearArea(read: Read, p: Vec3, l: Land, surface = false) {
   const r = surface ? 3 : 2;
   for (let x = -r; x <= r; x++)

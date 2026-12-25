@@ -344,6 +344,14 @@ export async function placeHouseCell(
       if(!wasSneaking) bot.setControlState("sneak",false);
     }
     await delay(220);
+    // The block and the inventory arrive in separate packets, late on a busy
+    // server. Wait for both before calling the outcome ambiguous.
+    const refused = () => !accepted && /Server refused/.test(lastError);
+    for (const settled = Date.now()+2500; Date.now()<settled && !refused() &&
+        (skills.count(item)!==countBefore-1 || air(bot.blockAt(target)?.name ?? "air"));) {
+      await delay(50);
+      check();
+    }
     const placed = bot.blockAt(target);
     if (!placed) throw Error("house placement unloaded");
     if(air(placed.name)) {

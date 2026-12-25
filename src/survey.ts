@@ -83,6 +83,8 @@ export type SiteSurvey = {
   refreshedAt?: number;
 };
 export type SurveyInput = {
+  /** Whether the cabin builder would fell the tree on this root. */
+  fellable?: (wood: string, root: Vec3) => boolean;
   center: Vec3;
   radius: number;
   read: Read;
@@ -103,7 +105,7 @@ export type SurveyInput = {
   /** Small natural work that would make a spot fit, for one that is not flat. */
   prepare?: (origin: Vec3) => Ground | undefined;
   /** Whether a permanent house would find a plot near this site. */
-  spacious?: (base: Vec3) => boolean;
+  spacious?: (base: Vec3) => boolean | Promise<boolean>;
 };
 
 const padOffsets = [
@@ -267,13 +269,13 @@ export function refreshResources(
 
 /** Sites with room for the permanent house come first. Neighbouring spots share
  * the answer, and only the best few areas are looked at. */
-async function roomFirst(sites: Candidate[], spacious?: (base: Vec3) => boolean) {
+async function roomFirst(sites: Candidate[], spacious?: (base: Vec3) => boolean | Promise<boolean>) {
   if (!spacious) return sites;
   const areas = new Map<string, boolean>();
   for (const site of sites) {
     const [x, y, z] = site.base, area = [x >> 4, y >> 3, z >> 4].join();
     if (!areas.has(area) && areas.size < 12) {
-      areas.set(area, spacious(new Vec3(x, y, z)));
+      areas.set(area, await spacious(new Vec3(x, y, z)));
       await breathe();
     }
     site.spacious = areas.get(area);
@@ -400,7 +402,7 @@ function* scanSite(input: SurveyInput): Generator<void, SiteSurvey> {
     positions: positions.filter((p) => !blocked.has(String(p))),
   }));
   const usableTrees = (wood: string, at: Vec3) => (openTrees.find((t) => t.wood === wood)?.positions ?? []).filter((p) =>
-    Math.max(Math.abs(p.x - at.x), Math.abs(p.z - at.z)) <= 38 && p.y >= at.y - 8 && p.y <= at.y + 6).length;
+    Math.max(Math.abs(p.x - at.x), Math.abs(p.z - at.z)) <= 38 && p.y >= at.y - 8 && p.y <= at.y + 6 && (input.fellable?.(wood, p) ?? true)).length;
   const candidates: Candidate[] = [];
   const rejected: SiteSurvey["rejected"] = {};
   const reject = (reason: Reason, at: Vec3) => {
@@ -448,8 +450,9 @@ function* scanSite(input: SurveyInput): Generator<void, SiteSurvey> {
           continue;
         }
         found = true;
+        const trunks = input.height === undefined ? undefined : usableTrees(tree.wood, origin);
         const parts = {
-          ...(input.height !== undefined ? { trunks: usableTrees(tree.wood, origin) } : {}),
+          ...(trunks !== undefined ? { trunks } : {}),
           woodCount: tree.count,
           woodDistance: tree.distance,
           travel: origin.distanceTo(center),
@@ -466,7 +469,7 @@ function* scanSite(input: SurveyInput): Generator<void, SiteSurvey> {
             parts.woodCount * 0.9 -
             (ground ? groundWork(ground) * 0.4 : 0) -
             // A cabin takes several trees that can be felled from the ground.
-            (input.height !== undefined && usableTrees(tree.wood, origin) < 4 ? 40 : 0) -
+            (trunks !== undefined && trunks < 4 ? 40 : 0) -
             parts.woodDistance -
             parts.travel * 0.45 +
             parts.water +

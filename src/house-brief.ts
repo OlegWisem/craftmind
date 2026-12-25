@@ -34,7 +34,25 @@ export function supplyFrom(survey: Seen | undefined, stock: Record<string, numbe
 
 /** Valid designs for this supply, best first and with one of each style ahead
  * of near duplicates. The owner's wishes are binding when they can be met. */
-export function designOptions(supply: Supply, wish: Wish, registry: Parameters<typeof designProblems>[1], limit = 6): Option[] {
+export function designOptions(...input: Parameters<typeof optionSearch>): Option[] {
+  const search = optionSearch(...input);
+  for (;;) {
+    const step = search.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** The same, giving way after every design so that the connection stays alive. */
+export async function designOptionsSlowly(...input: Parameters<typeof optionSearch>): Promise<Option[]> {
+  const search = optionSearch(...input);
+  for (;;) {
+    const step = search.next();
+    if (step.done) return step.value;
+    await new Promise<void>((ok) => setImmediate(ok));
+  }
+}
+
+function* optionSearch(supply: Supply, wish: Wish, registry: Parameters<typeof designProblems>[1], limit = 6): Generator<void, Option[]> {
   const woods = wish.wood ? [wish.wood] : supply.woods.slice(0, 2);
   const found: Option[] = [];
   for (const style of wish.style ? [wish.style] : styles)
@@ -43,6 +61,7 @@ export function designOptions(supply: Supply, wish: Wish, registry: Parameters<t
         for (const wood of woods)
           for (const accent of wish.accent ? [wish.accent] : [undefined, ...supply.woods.filter((w) => w !== wood).slice(0, 2)]) {
             if ((wish.width && wish.width !== width) || (wish.depth && wish.depth !== depth)) continue;
+            yield;
             const design = designHouse({ style, width, depth, wood, accent, stone: supply.stone, glass: supply.sand, bed: supply.bedding });
             const raw = rawMaterials(design).raw;
             const source = (name: string) =>

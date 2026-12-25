@@ -54,10 +54,10 @@ import { extendAccess, removeScaffold } from "./house-access.ts";
 import { deckOpenings, removableSupport, scaffoldBook, temporaryCell } from "./house-scaffold.ts";
 import { inspectKiln,readKiln,saveKiln,type Kiln } from "./house-furnace.ts";
 import { productionPlan,productionStock,sameRecipe,type Operation,type Batch } from "./house-production.ts";
-import { describeOptions, designOptions, supplyFrom } from "./house-brief.ts";
+import { describeOptions, designOptionsSlowly, supplyFrom } from "./house-brief.ts";
 import { groundWork, grown } from "./house-ground.ts";
 import { dryRun } from "./house-schedule.ts";
-import { badPlots, buildPlannedHouse, choosePlot, designLayout, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
+import { badPlots, buildPlannedHouse, choosePlotSlowly, designLayout, plannedHouse, plannedNeeds, savePlannedHouse } from "./house-plot.ts";
 import { png, renderHouse, sheet } from "./house-preview.ts";
 import { houseRecipes, nextBatch, productionBill } from "./house-production.ts";
 import type { Box } from "./world.ts";
@@ -98,7 +98,7 @@ import {
   rock,
   directions,
 } from "./land.ts";
-import { alignTo, face, walkGoal } from "./walk.ts";
+import { alignTo, face, walkGoal, walkLegs } from "./walk.ts";
 import { entityTexts } from "./graves.ts";
 import { isNight, durable, hostile } from "./survival-policy.ts";
 import { safeBed } from "./defense.ts";
@@ -521,8 +521,9 @@ export async function workshop(
     woodSpecies.find((w) => (src[w + "_planks"] ?? 0) > 0);
   async function robustWalk(goal: pf.goals.Goal): Promise<void> {
     s.check();
+    await walkLegs(b, goal, () => s.check());
     await walkGoal(b, goal, () => s.check(), {
-      timeoutMs: 30000,
+      timeoutMs: 40000,
       log: (...args) => console.log("WALK", ...args),
     });
     s.check();
@@ -914,13 +915,19 @@ export async function workshop(
   async function toggle(open: boolean) {
     const block = b.blockAt(door);
     if (block?.name !== wood + "_door") throw Error("missing door");
-    if (block.getProperties().open === open) return;
+    const moved = () => b.blockAt(door)?.getProperties().open === open;
+    if (moved()) return;
     await emptyHand();
-    s.check();
-    await b.activateBlock(block);
-    await delay(450);
-    if (b.blockAt(door)?.getProperties().open !== open)
-      throw Error("door did not move");
+    // The answer can be late. Look again before clicking once more, since a
+    // second click on a door that did move would undo the first.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      s.check();
+      await b.activateBlock(b.blockAt(door) ?? block);
+      await delay(450);
+      for (let i = 0; i < 25 && !moved(); i++) await delay(100);
+      if (moved()) return;
+    }
+    throw Error("door did not move");
   }
   function doorAimX() {
     let aimX = door.x + 0.5;
@@ -1008,6 +1015,9 @@ export async function workshop(
   }
   async function exitInner() {
     if (!insideRoom()) return;
+    // From the far end of the room the door is out of reach.
+    if (b.entity.position.distanceTo(door.offset(0.5, 0, 0.5)) > 2.8)
+      await walk(door.offset(0, 0, 1));
     if (!b.blockAt(door)?.getProperties().open) await toggle(true);
     const aimX = doorAimX();
     for (let attempt = 0; attempt < 3 && insideRoom(); attempt++) {
@@ -7882,7 +7892,7 @@ export async function workshop(
     for (const [name, n] of Object.entries(inventory(b))) stock[name] = (stock[name] ?? 0) + n;
     const supply = supplyFrom(seen, stock, zones.quarry.length > 0);
     if (!supply.woods.length) supply.woods.push(wood);
-    const options = designOptions(supply, home.houseWish ?? {}, b.registry as never);
+    const options = await designOptionsSlowly(supply, home.houseWish ?? {}, b.registry as never);
     if (!options.length) throw Error("no house design fits the known materials");
     const picked = options.length > 1
       ? await home.ai?.design({ goal: home.goal, priorities: home.priorities, options: describeOptions(options) })
@@ -7891,7 +7901,7 @@ export async function workshop(
     const { design, raw } = options[picked?.number ?? 0];
     const avoid: Box[] = [homeArea(base), ...badPlots()];
     for (const at of [...(state.farm ?? []), ...(state.storage ?? [])]) avoid.push([...at, ...at] as Box);
-    const plot = choosePlot(design, base, home.read, zones, s.z.travel, avoid, stock.dirt ?? 0, (p) => grown(b, p));
+    const plot = await choosePlotSlowly(design, base, home.read, zones, s.z.travel, avoid, stock.dirt ?? 0, (p) => grown(b, p));
     const views = (["iso", "iso-back", "north", "east", "south", "west"] as const).map((v) => renderHouse(design.blueprint, v, 16));
     const plans = Array.from({ length: design.blueprint.bounds.size[1] }, (_, y) => renderHouse(design.blueprint, "plan", 8, y + 1));
     writeFileSync(runtimePath("house-design.png"), png(sheet(views, 2)), { mode: 0o600 });

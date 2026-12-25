@@ -82,7 +82,28 @@ export function designLayout(design: Design, origin: Point, rotation: number, id
 }
 
 /** `dirt` is the filling at hand; with stone about, cobblestone makes up the rest. */
-export function choosePlot(design: Design, base: Vec3, read: Read, land: Land, travel: Box, avoid: Box[], dirt = 0, wild?: (p: Vec3) => boolean) {
+export function choosePlot(...input: Parameters<typeof plotSearch>) {
+  const search = plotSearch(...input);
+  for (;;) {
+    const step = search.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** The same choice in short pieces, so that the connection stays alive. */
+export async function choosePlotSlowly(...input: Parameters<typeof plotSearch>) {
+  const search = plotSearch(...input);
+  let since = Date.now();
+  for (;;) {
+    const step = search.next();
+    if (step.done) return step.value;
+    if (Date.now() - since < 40) continue;
+    await new Promise<void>((ok) => setImmediate(ok));
+    since = Date.now();
+  }
+}
+
+function* plotSearch(design: Design, base: Vec3, read: Read, land: Land, travel: Box, avoid: Box[], dirt = 0, wild?: (p: Vec3) => boolean) {
   const options: { origin: Point; rotation: number; box: Box; score: number }[] = [];
   const reach = 40;
   for (const rotation of [0, 90, 180, 270]) {
@@ -106,6 +127,7 @@ export function choosePlot(design: Design, base: Vec3, read: Read, land: Land, t
   for (const { origin, rotation, box, score } of options) {
     // Earthwork only lowers a score, so the rest cannot win any more.
     if (best && score <= best.score) break;
+    yield;
     const ground = survey(box);
     const problem = typeof ground === "string" ? ground
       // Some of the dug earth is always lost.
@@ -139,14 +161,16 @@ export function openPlannedHouse(house: PlannedHouse, bot: Bot, land: Land) {
 /** Without stone nearby the steps are planks. */
 const stepBlock = (house: PlannedHouse) => house.brief.stone ? "cobblestone" : house.brief.wood + "_planks";
 
-/** Reconcile a saved placement intent without claiming an unconfirmed block. */
-export function reconcileTemporaryPlacement(house: PlannedHouse, actual: string | undefined, count: number) {
+/** Reconcile a saved placement intent without claiming an unconfirmed block.
+ * Once the server confirmed the placement, the count no longer matters: a
+ * dropped block may have been picked up on the way. */
+export function reconcileTemporaryPlacement(house: PlannedHouse, actual: string | undefined, count: number, confirmed = false) {
   const pending = house.temporaryPending;
   if (!pending) return false;
   if (!actual) throw Error("pending house step not loaded");
   const placed = actual === stepBlock(house);
   if (placed) {
-    if (count !== pending.before - 1) throw Error("house step inventory needs reconciliation");
+    if (!confirmed && count !== pending.before - 1) throw Error("house step inventory needs reconciliation");
     if (!house.temporary.some(p=>p.join()===pending.at.join())) house.temporary.push(pending.at);
   } else if (!air(actual)) throw Error("house step placement conflict");
   delete house.temporaryPending;
@@ -328,13 +352,13 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
 
   const journal = loadBuildJournal(plan, journalFile());
   const step = stepBlock(house);
-  const reconcileStep = () => {
+  const reconcileStep = (confirmed = false) => {
     const pending = house.temporaryPending;
     if (!pending) return;
     const at = pending.at, key = at.join();
     if (!mayEdit(at) || !stages.some(stage=>stage.up.some(p=>p.join()===key)))
       throw Error("unapproved pending house step");
-    if (reconcileTemporaryPlacement(house,bot.blockAt(pos(at),false)?.name,skills.count(step))) {
+    if (reconcileTemporaryPlacement(house,bot.blockAt(pos(at),false)?.name,skills.count(step),confirmed)) {
       stats.temporaryPeak = Math.max(stats.temporaryPeak, house.temporary.length);
       stats.temporaryPlaced++;
     }
@@ -449,10 +473,12 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
           check();
           house.temporaryPending = { at, before: skills.count(step) };
           savePlannedHouse(house);
+          let confirmed = false;
           try {
             await placeHouseCell(bot, skills, temporaryCell(layout, at, step), step, undefined, undefined, allowed, halted);
+            confirmed = true;
           } finally {
-            reconcileStep();
+            reconcileStep(confirmed);
           }
           progress++;
         }

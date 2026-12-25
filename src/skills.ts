@@ -381,7 +381,7 @@ export class Skills {
     );
     return out;
   }
-  async go(goal: pf.goals.Goal, timeoutMs = 30000, searchMs = 900) {
+  async go(goal: pf.goals.Goal, timeoutMs = 30000, searchMs = 4000) {
     this.check();
     await walkGoal(this.b, goal, () => this.check(), {
       timeoutMs,
@@ -845,6 +845,8 @@ export class Skills {
   preferredQuarry?: () => Promise<boolean>;
   canChange?: (point: Vec3) => boolean;
   canHarvestAt?: (point: Vec3) => boolean;
+  /** Where animals may be taken; the digging rule when absent. */
+  canHuntAt?: (point: Vec3) => boolean;
   async approach(p: Vec3, reach = 3.8) {
     this.check();
     const b = this.b;
@@ -940,7 +942,13 @@ export class Skills {
       const n = this.read(p) ?? "";
       return n !== "" && !air(n) && n !== "water" && n !== "lava";
     };
+    // Grass and fallen leaves do not keep anyone from standing there.
+    const clear = (p: Vec3) => {
+      const block = b.blockAt(p, false);
+      return !!block && block.boundingBox === "empty" && !/^(water|lava|powder_snow|cobweb|sweet_berry_bush|.*fire)$/.test(block.name);
+    };
     let w: NonNullable<typeof b.currentWindow> | undefined;
+    let reason = "no free side";
     for (const yOff of [-1, 0]) {
       const spots = faces
         .map((face) => ({
@@ -949,8 +957,8 @@ export class Skills {
         }))
         .filter(
           ({ feet }) =>
-            air(this.read(feet)) &&
-            air(this.read(feet.offset(0, 1, 0))) &&
+            clear(feet) &&
+            clear(feet.offset(0, 1, 0)) &&
             solid(feet.offset(0, -1, 0)),
         )
         .sort(
@@ -980,13 +988,16 @@ export class Skills {
             w = b.currentWindow;
             break;
           }
-        } catch {
+          reason = "no menu";
+        } catch (error) {
+          this.check();
+          reason = String(error).slice(0, 120);
           continue;
         }
       }
       if (w) break;
     }
-    if (!w) throw Error("workbench unavailable");
+    if (!w) throw Error("workbench unavailable: " + reason);
     const before = this.count(name);
     let crafted = false;
     try {
@@ -1372,12 +1383,17 @@ export class Skills {
     )
       throw Error("unconfirmed cursor transfer " + name);
   }
+  /** The sheep that gatherWool would use. */
+  woolSheep() {
+    const allowed = (p: Vec3) => inside(this.z.mine,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
+    return this.b.nearestEntity(e => e.name === "sheep" && e.isValid && allowed(e.position) && e.position.distanceTo(this.b.entity.position)<40) ?? undefined;
+  }
   async gatherWool() {
     this.check();
     const b = this.b;
     if (b.health < 14 || b.food < 10 || this.threat() || b.time.timeOfDay >= 12000) throw Error("Unsafe wool gathering conditions");
-    const allowed = (p: Vec3) => inside(this.z.mine,p) && this.canHarvestAt?.(p)!==false;
-    const sheep = b.nearestEntity(e => e.name === "sheep" && e.isValid && allowed(e.position) && e.position.distanceTo(b.entity.position)<40);
+    const allowed = (p: Vec3) => inside(this.z.mine,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
+    const sheep = this.woolSheep();
     if (!sheep) throw Error("No sheep found in the authorized gathering area");
     await this.go(new goals.GoalNear(...xyz(sheep.position),2));
     if (!sheep.isValid || !allowed(sheep.position) || sheep.position.distanceTo(b.entity.position)>3.5) throw Error("Sheep moved beyond reach");
@@ -1385,11 +1401,22 @@ export class Skills {
     const before = this.count("white_wool");
     if (shears) { await b.equip(shears,"hand"); await b.activateEntity(sheep); }
     else {
-      for (let i=0;i<6 && sheep.isValid;i++) {
+      const sword = b.inventory.items().find(item=>item.name.endsWith("_sword"));
+      if (sword) await b.equip(sword,"hand");
+      // Eight hits by hand, and a hurt sheep runs.
+      const until = Date.now()+45000;
+      for (let hits=0;hits<16 && sheep.isValid && Date.now()<until;) {
         this.check();
-        if (sheep.position.distanceTo(b.entity.position)>3.5 || !allowed(sheep.position) || this.threat()) break;
-        b.attack(sheep); await delay(700);
+        if (!allowed(sheep.position) || this.threat()) break;
+        if (sheep.position.distanceTo(b.entity.position)>3) {
+          try { await this.go(new goals.GoalNear(...xyz(sheep.position),2)); }
+          catch { this.check(); await delay(500); }
+          if (!sheep.isValid || sheep.position.distanceTo(b.entity.position)>3.5) continue;
+        }
+        await b.lookAt(sheep.position.offset(0,0.8,0),true);
+        b.attack(sheep); hits++; await delay(700);
       }
+      await delay(600);
     }
     const drop = b.nearestEntity(e=>e.name === "item" && e.getDroppedItem()?.name === "white_wool" && allowed(e.position) && e.position.distanceTo(sheep.position)<5);
     if (drop) await this.go(new goals.GoalNear(...xyz(drop.position),0));

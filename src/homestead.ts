@@ -1,15 +1,17 @@
 import { groundSurvey, grown, levelGround, type Ground } from "./house-ground.ts";
 import { designHouse } from "./house-design.ts";
-import { choosePlot } from "./house-plot.ts";
+import { choosePlotSlowly } from "./house-plot.ts";
 import { placeHouseCell } from "./house-place.ts";
 import { climbDown } from "./climb-down.ts";
+import { climbOut } from "./climb-out.ts";
+import { quickFindBlocks } from "./find-blocks.ts";
 import type { CompiledCell } from "./house.ts";
 import { vanilla, type ServerAdapter } from "./servers/adapter.ts";
 import { runtimePath } from "./runtime-state.ts";
 import { nearHouse } from "./house-clearance.ts";
 import { Life } from "./life.ts";
 import { guard as defend } from "./defense.ts";
-import { land, permitted, clearArea, soil, unsafeStand } from "./land.ts";
+import { builtNear, land, permitted, clearArea, soil, unsafeStand } from "./land.ts";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -30,7 +32,7 @@ import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-stor
 import type { Decision, Recovery } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
 import { Skills, inventory, stop } from "./skills.ts";
-import { alignTo, farmSafeStep, groundStep, walkGoal } from "./walk.ts";
+import { alignTo, farmSafeStep, groundStep, walkGoal, walkLegs } from "./walk.ts";
 import { entityTexts, isOwnGrave } from "./graves.ts";
 import type { Job } from "./store.ts";
 import type { FarmPass, MineTrip } from "./work-plan.ts";
@@ -280,6 +282,7 @@ export class HomesteadBot {
     this.allowedZone = allowedZone;
     this.bot = bot;
     this.ready = ready;
+    quickFindBlocks(bot);
   }
 
   read = (p: Vec3) => this.bot.blockAt(p, false)?.name;
@@ -305,16 +308,33 @@ export class HomesteadBot {
     // By hand and with nothing in stock: no rock, and no more filling than was dug.
     const level = groundSurvey(read, permissions, travel, [], { apron: 0, limit: 40, rock: false, use: "home", grown: wild });
     const house = designHouse({ style: "cottage", width: 7, depth: 9, wood: "oak", stone: true, glass: false, bed: false });
+    const fellable = new Map<string, boolean>();
     return {
       ...input,
       height: 48,
+      fellable: (wood, root) => {
+        const key = wood + ":" + root.toString();
+        let ok = fellable.get(key);
+        if (ok === undefined)
+          fellable.set(
+            key,
+            (ok =
+              this.treeColumn(
+                root,
+                wood + "_log",
+                (p) =>
+                  inside(travel, p) && permitted(permissions, p, "forest"),
+              ).length > 0),
+          );
+        return ok;
+      },
       prepare: ({ x, y, z }) => {
         const ground = level([x - 2, y, z - 2, x + width - 1, y + 5, z + length + 1]);
         return typeof ground === "string" || ground.fill.length > ground.cut.length * 0.7 ? undefined : ground;
       },
-      spacious: (base) => {
+      spacious: async (base) => {
         try {
-          choosePlot(house, base, read, permissions, travel, [homeArea(base)], 0, wild);
+          await choosePlotSlowly(house, base, read, permissions, travel, [homeArea(base)], 0, wild);
           return true;
         } catch { return false; }
       },
@@ -459,6 +479,8 @@ export class HomesteadBot {
     const permissions = land();
     await climbDown(b, () => this.ready() && !this.halted, p =>
       permitted(permissions,p,"home") && (!this.allowedZone || inside(this.allowedZone.build,p)));
+    // Soon after joining, part of the surroundings is still on its way.
+    if (b.waitForChunksToLoad) await Promise.race([b.waitForChunksToLoad(), delay(15000)]);
     const start = b.entity.position.clone();
     const skipped = badSites();
     const look = async () => {
@@ -480,6 +502,23 @@ export class HomesteadBot {
     }
   }
 
+  /** Walk some way in a direction. In steep country every way can pass a
+   * drop; then those that a healthy player survives are accepted. */
+  private async scoutTo(x: number, z: number, range: number, check: () => void, floor = -Infinity) {
+    const b = this.bot;
+    for (const [drop, near] of [[4, range], [9, range + 14]]) {
+      const step = groundStep(b, drop);
+      try {
+        return await walkGoal(b, new goals.GoalNearXZ(x, z, near), check, {
+          timeoutMs: 60000, searchMs: 8000,
+          canStep: (from, to) => to.y >= floor && step(from, to),
+        });
+      } catch (error) {
+        if (drop === 9 || b.health < 18 || !/path (noPath|timeout)/.test(String(error))) throw error;
+      }
+    }
+  }
+
   private async scoutSites(start: Vec3, survey: SiteSurvey, look: () => Promise<SiteSurvey>, good: (s: SiteSurvey) => boolean, died: () => boolean) {
     const b = this.bot;
     const zone = this.allowedZone!;
@@ -489,9 +528,9 @@ export class HomesteadBot {
       const goal = start.offset(dx * 56, 0, dz * 56);
       if (!inside(zone.travel, new Vec3(goal.x, start.y, goal.z)) || !inside(zone.build, new Vec3(goal.x, start.y, goal.z))) continue;
       try {
-        await walkGoal(b, new goals.GoalNearXZ(goal.x, goal.z, 6), () => {
+        await this.scoutTo(goal.x, goal.z, 6, () => {
           if (!this.ready() || this.halted || died()) throw Error("site search stopped");
-        }, { timeoutMs: 60000, searchMs: 8000, canStep: groundStep(b) });
+        });
       } catch (error) {
         console.log("SITE_SCOUT_SKIP", dx, dz, String(error).slice(0, 120));
       }
@@ -515,13 +554,19 @@ export class HomesteadBot {
     if (!inside(area, b.entity.position.floored())) await sk.go(new goals.GoalNear(x + 2, y, z + 4, 4));
     const until = Date.now() + 240000, stopped = () => !this.ready() || this.halted;
     const cell = (at: Point, name: string): CompiledCell => ({ at, local: at, name, state: {}, phase: "temporary" });
-    const result = await levelGround(ground, {
+    const level = () => levelGround(ground, {
       bot: b, skills: sk, floor: y, halted: stopped, over: () => Date.now() > until,
       stand: (p) => inside(area, p.floored()) && sk.canChange?.(p.floored()) !== false,
       filling: () => "dirt",
       place: (at, item, from) => placeHouseCell(b, sk, cell(at, item), item, undefined, undefined, from, stopped),
       gather: async () => { await this.collectDropsNear(new Vec3(x + 1, y, z + 3), 8, () => !stopped()); },
     });
+    let result = await level();
+    // Some of the dug earth is always lost; a little more is found nearby.
+    for (let i = 0; i < 8 && result?.error === "no filling" && !stopped(); i++) {
+      await sk.collect("dirt");
+      if (sk.count("dirt")) result = await level();
+    }
     if (result) throw Error("home site not ready: " + (result.error ?? "more to do"));
     delete home.site.ground;
     this.save(home);
@@ -624,6 +669,11 @@ export class HomesteadBot {
       permitted(zones, p, "quarry") &&
       clearArea(this.read, p, zones, true) &&
       !/(log|leaves|cobblestone)$/.test(this.read(p) ?? "");
+    // Animals off the plot and away from buildings; flowers do not matter.
+    sk.canHuntAt = (p) =>
+      !inside(homeArea(pos(home.site.base)), p) &&
+      permitted(zones, p, "tunnel") &&
+      !builtNear(this.read, p.floored(), 1);
     const collect = sk.collect.bind(sk);
     sk.collect = async (item) => {
       if (item.endsWith("_log")) {
@@ -658,23 +708,57 @@ export class HomesteadBot {
     let top = p;
     for (let i = 0; i < 32 && this.read(top.offset(0, 1, 0)) === name; i++)
       top = top.offset(0, 1, 0);
-    const leaves =
-      this.bot.registry.blocksByName[name.replace("_log", "_leaves")];
-    return (
-      !!leaves &&
-      this.bot.findBlocks({
-        point: top,
-        matching: leaves.id,
-        maxDistance: 4,
-        count: 1,
-        useExtraInfo: (block) => block.getProperties().persistent === false,
-      }).length > 0
-    );
+    const leaves = name.replace("_log", "_leaves");
+    const leaf = (x: number, y: number, z: number) => {
+      const at = top.offset(x, y, z);
+      return this.read(at) === leaves && grown(this.bot, at);
+    };
+    // Its own crown, not that of a tree nearby: a log pillar has none.
+    return leaf(0, 1, 0) &&
+      [leaf(1, 0, 0), leaf(-1, 0, 0), leaf(0, 0, 1), leaf(0, 0, -1)].filter(Boolean).length >= 2;
+  }
+
+  /** The logs of a tree that may be felled from this root, crown first: a
+   * natural one with nobody's building or second trunk beside it. */
+  treeColumn(
+    root: Vec3,
+    name: string,
+    can: (p: Vec3) => boolean,
+    own: (p: Vec3) => boolean = () => false,
+    read = this.read,
+  ) {
+    if (!soil.test(read(root.offset(0, -1, 0)) ?? "")) return [];
+    if (read(root) !== name || !can(root)) return [];
+    const component = connectedLogs(root, name, read, can);
+    if (!component.length) return [];
+    const tops = component
+      .filter((v) => !component.some((u) => u.equals(v.offset(0, 1, 0))))
+      .sort((a, c) => c.y - a.y)
+      .slice(0, 4);
+    const natural =
+      this.naturalTrunk(root, name) ||
+      tops.some((v) => !v.equals(root) && this.naturalTrunk(v, name));
+    if (!natural) return [];
+    if (builtNear(read, root, component.length, own)) return [];
+    // Leave a lone log pillar alone when another log stands exactly two
+    // blocks away, but allow multi-log connected clusters to include them.
+    const chosen = new Set(component.map((v) => v.toString()));
+    for (let y = 0; y <= component.length; y++)
+      for (let x = -2; x <= 2; x++)
+        for (let z = -2; z <= 2; z++)
+          if (Math.max(Math.abs(x), Math.abs(z)) === 2) {
+            const p = root.offset(x, y, z);
+            if (/_(log|wood)$/.test(read(p) ?? "") && !chosen.has(p.toString()))
+              return [];
+          }
+    return component;
   }
 
   async openTreeStand(sk: Skills, root: Vec3, name: string) {
     const b = this.bot;
-    const leaf = (n?: string) => !!n && n.endsWith("_leaves");
+    const zones = land();
+    // Leaves that a player placed are part of a building.
+    const leaf = (p: Vec3) => grown(b, p) && inside(sk.z.travel, p) && permitted(zones, p, "forest");
     const stages: Vec3[] = [];
     for (let dx = -5; dx <= 5; dx++)
       for (let dz = -5; dz <= 5; dz++) {
@@ -743,7 +827,7 @@ export class HomesteadBot {
         for (let dz = -2; dz <= 2; dz++)
           for (let dy = 0; dy <= 3; dy++) {
             const p = root.offset(dx, dy, dz);
-            if (!leaf(this.read(p))) continue;
+            if (!leaf(p)) continue;
             const distance = eye.distanceTo(p.offset(0.5, 0.5, 0.5));
             if (distance <= 4.4 && distance < best) {
               best = distance;
@@ -755,9 +839,9 @@ export class HomesteadBot {
         await b.lookAt(target.offset(0.5, 0.5, 0.5), true);
         await delay(150);
         let hit = b.blockAtCursor(4.5);
-        if (!hit || !leaf(hit.name) || !b.canDigBlock(hit))
+        if (!hit || !leaf(hit.position) || !b.canDigBlock(hit))
           hit = b.blockAt(target);
-        if (!hit || !leaf(hit.name) || !b.canDigBlock(hit)) break;
+        if (!hit || !leaf(hit.position) || !b.canDigBlock(hit)) break;
         await b.dig(hit, true, "raycast");
         await delay(250);
         console.log("TREE_CLEAR", xyz(hit.position));
@@ -808,24 +892,14 @@ export class HomesteadBot {
       inside(sk.z.travel, v) &&
       !cabin.has(v.toString()) &&
       permitted(zones, v, "forest");
-    const naturalTree = (root: Vec3, column: Vec3[]) => {
-      if (this.naturalTrunk(root, name)) return true;
-      const tops = column
-        .filter(
-          (v) => !column.some((u) => u.equals(v.offset(0, 1, 0))),
-        )
-        .sort((a, c) => c.y - a.y)
-        .slice(0, 4);
-      return tops.some(
-        (v) => !v.equals(root) && this.naturalTrunk(v, name),
-      );
-    };
     const plan = (root: Vec3) => {
-      if (!soil.test(this.read(root.offset(0, -1, 0)) ?? "")) return [];
-      if (!canLog(root)) return [];
-      const component = connectedLogs(root, name, this.read, canLog);
+      const component = this.treeColumn(
+        root,
+        name,
+        canLog,
+        (v) => inside(homeArea(pos(basePoint)), v),
+      );
       if (!component.length) return [];
-      if (!naturalTree(root, component)) return [];
       return fellingOrder(component, b.entity.position);
     };
     const logs = b.findBlocks({
@@ -845,10 +919,9 @@ export class HomesteadBot {
         );
       },
     });
-    logs.sort(
-      (a, c) =>
-        a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position),
-    );
+    // The way back counts too, or each tree leads farther from home.
+    const trip = (p: Vec3) => p.distanceTo(b.entity.position) + p.distanceTo(origin);
+    logs.sort((a, c) => trip(a) - trip(c));
     console.log("TREES", logs.length);
     let p: Vec3 | undefined;
     let column: Vec3[] = [];
@@ -937,17 +1010,7 @@ export class HomesteadBot {
         tried.add(key);
         console.log("WOOD_SCOUT", xyz(target));
         try {
-          await walkGoal(
-            b,
-            new goals.GoalNearXZ(target.x, target.z, 8),
-            () => sk.check(),
-            {
-              timeoutMs: 15000,
-              searchMs: 2500,
-              canStep: ((step) => (from, to) =>
-                to.y >= origin.y - 8 && step(from, to))(groundStep(b)),
-            },
-          );
+          await this.scoutTo(target.x, target.z, 8, () => sk.check(), origin.y - 8);
           await delay(500);
           return this.timber(sk, h, species, scout + 1);
         } catch (error) {
@@ -1294,11 +1357,26 @@ export class HomesteadBot {
 
   async walk(sk: Skills, goal: pf.goals.Goal, timeoutMs = 30000, searchMs?: number) {
     sk.check();
-    await walkGoal(this.bot, goal, () => sk.check(), {
-      timeoutMs,
-      searchMs,
-      log: (...args) => console.log("WALK", ...args),
-    });
+    for (let pits = 0; ; pits++) {
+      try {
+        await walkLegs(this.bot, goal, () => sk.check());
+        await walkGoal(this.bot, goal, () => sk.check(), {
+          timeoutMs,
+          searchMs,
+          log: (...args) => console.log("WALK", ...args),
+        });
+        break;
+      } catch (error) {
+        // Two blocks down is a walk, two blocks up is not.
+        if (pits >= 2 || !/path noPath/.test(String(error))) throw error;
+        const zones = land();
+        const free = (p: Vec3) =>
+          inside(sk.z.travel, p) &&
+          permitted(zones, p, "tunnel") &&
+          !builtNear(this.read, p, 2);
+        if (!await climbOut(this.bot, () => sk.check(), free)) throw error;
+      }
+    }
     sk.check();
   }
 
@@ -1335,10 +1413,15 @@ export class HomesteadBot {
       sk = this.skills(home),
       marker = pos(home.site.marker);
     try {
+      // The site may have been seen from far off, beyond what is loaded here.
+      if (b.entity.position.distanceTo(marker) > 24 || this.read(marker) === undefined)
+        await this.walk(sk, new goals.GoalNear(...xyz(marker), 6));
       await this.prepareSite(home, sk);
     } catch (error) {
       // Nothing is claimed or built yet, so another site costs little.
-      home.site.failures = (home.site.failures ?? 0) + 1;
+      // A walk that failed far from the site says little about the site.
+      const near = this.bot.entity.position.distanceTo(pos(home.site.base)) < 24;
+      home.site.failures = (home.site.failures ?? 0) + (near ? 1 : 0.5);
       if (home.site.failures < 3 || !this.ready() || this.halted) {
         this.save(home);
         throw error;
@@ -1973,7 +2056,7 @@ export class HomesteadBot {
   async seekSheep(home: Home, sk: Skills) {
     const b = this.bot, [x, , z] = home.site.marker;
     const [dx, dz] = [[1, 0], [0, 1], [-1, 0], [0, -1]][this.sheepSearch++ % 4];
-    const seen = () => Object.values(b.entities).some((e) => e.name === "sheep" && e.isValid && inside(sk.z.mine, e.position));
+    const seen = () => !!sk.woolSheep();
     try {
       await walkGoal(b, new goals.GoalNearXZ(x + dx * 36, z + dz * 36, 5), () => sk.check(),
         { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: seen });

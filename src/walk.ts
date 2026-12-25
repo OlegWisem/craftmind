@@ -1,6 +1,6 @@
 import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
-import type pf from "mineflayer-pathfinder";
+import pf from "mineflayer-pathfinder";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ControlLease } from "./supervisor.ts";
 
@@ -184,6 +184,34 @@ export async function face(b: Bot, yaw: number, pitch = 0) {
 class WalkStall extends Error {}
 class WalkReplan extends Error {}
 
+type Cell = { x: number; y: number; z: number };
+const cellKey = (p: Cell) => [Math.floor(p.x), Math.ceil(p.y - 0.01), Math.floor(p.z)].join();
+
+/** Steps that failed twice within two minutes. The same search from the same
+ * place returns the same route, so without this the bot repeats it forever. */
+export class BadSteps {
+  private failures = new Map<string, { count: number; at: number }>();
+  private live(key: string) {
+    const entry = this.failures.get(key);
+    if (entry && Date.now() - entry.at > 120000) this.failures.delete(key);
+    return this.failures.get(key);
+  }
+  fail(from: Cell, to: Cell) {
+    const key = cellKey(from) + ">" + cellKey(to);
+    this.failures.set(key, { count: (this.live(key)?.count ?? 0) + 1, at: Date.now() });
+  }
+  has(from: Cell, to: Cell) {
+    return this.failures.size > 0 && (this.live(cellKey(from) + ">" + cellKey(to))?.count ?? 0) >= 2;
+  }
+  get any() {
+    return [...this.failures.keys()].some((key) => (this.live(key)?.count ?? 0) >= 2);
+  }
+  clear() {
+    this.failures.clear();
+  }
+}
+const badSteps = new WeakMap<Bot, BadSteps>();
+
 // Match the start node used by pathfinder itself. On farmland and other
 // non-full blocks the feet are slightly above the floored block; pathfinder
 // offsets the start by one, so an empty "success" path can still mean the
@@ -296,6 +324,8 @@ async function walkNode(
       throw new WalkStall("walk stuck at " + p + " to " + [node.x, node.y, node.z].map((v) => Math.round(v * 100) / 100) +
         " ahead " + [0, 1, 2].map((y) => b.blockAt(ahead.offset(0, y, 0), false)?.name) + " above " + b.blockAt(p.floored().offset(0, 2, 0), false)?.name);
     };
+    // Slid off the route into a lower cell: no jump reaches the node from here.
+    if (dy > 1.3 && grounded && !inLadder && !ladder && !water) stall();
     // While falling keep the current heading and let momentum carry the bot
     // to the landing block; steering or running in mid-air overshoots the
     // path node and causes a visible turnaround on landing.
@@ -375,13 +405,18 @@ export function aroundCorner(b: Bot, node: { x: number; y: number; z: number }) 
   if (Math.abs(x - from.x) !== 1 || Math.abs(z - from.z) !== 1) return;
   const solid = (p: Vec3, dy: number) => b.blockAt(p.offset(0, dy, 0))?.boundingBox !== "empty";
   const sides = [new Vec3(x, from.y, from.z), new Vec3(from.x, from.y, z)];
-  const free = sides.filter((p) => !solid(p, 0) && !solid(p, 1) && solid(p, -1));
-  return free.length === 1 ? free[0].offset(0.5, 0, 0.5) : undefined;
+  // The free side may lie one step lower.
+  const free = sides.filter((p) => !solid(p, 0) && !solid(p, 1) && (solid(p, -1) || solid(p, -2)));
+  if (free.length !== 1) return;
+  const lower = !solid(free[0], -1);
+  // From the lower step a node above this level is out of reach.
+  if (lower && node.y > from.y + 0.3) return;
+  return free[0].offset(0.5, lower ? -1 : 0, 0.5);
 }
 
 /** For walks over unknown country: no digging, no water or powder snow, and no
- * step beside a drop that would hurt. */
-export function groundStep(b: Bot): NonNullable<WalkOptions["canStep"]> {
+ * step beside a drop of this many blocks or more. */
+export function groundStep(b: Bot, drop = 4): NonNullable<WalkOptions["canStep"]> {
   const known = new Map<string, boolean>();
   const open = (p: Vec3) => b.blockAt(p, false)?.boundingBox === "empty";
   const safe = (p: Vec3) => {
@@ -390,7 +425,7 @@ export function groundStep(b: Bot): NonNullable<WalkOptions["canStep"]> {
       if (!block || isHazardousBlock(block.name ?? "water")) return false;
     }
     return [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([x, z]) =>
-      ![0, -1, -2, -3, -4].every((y) => open(p.offset(x, y, z))));
+      !Array.from({ length: drop + 1 }, (_, y) => -y).every((y) => open(p.offset(x, y, z))));
   };
   return (from, to) => {
     if (to.toBreak.length || to.toPlace.length || to.parkour) return false;
@@ -453,6 +488,36 @@ async function settleForPath(
   }
 }
 
+/** In the air with nothing to hold on to. */
+export function airborne(b: Bot) {
+  if (b.entity.onGround !== false) return false;
+  const p = b.entity.position.floored();
+  return ![p, p.offset(0, -1, 0)].some((q) => /^(water|lava|ladder|vine|scaffolding)$/.test(b.blockAt(q, false)?.name ?? ""));
+}
+
+/** Go most of a long way in legs. A single search over natural ground runs
+ * out of time, and cannot see a goal beyond the loaded chunks at all. */
+export async function walkLegs(b: Bot, goal: pf.goals.Goal, check: () => void) {
+  const { x, z } = goal as unknown as { x?: number; z?: number };
+  if (x === undefined || z === undefined) return;
+  const left = () => Math.hypot(x - b.entity.position.x, z - b.entity.position.z);
+  for (let leg = 0; leg < 16 && left() > 56; leg++) {
+    const from = left(), p = b.entity.position.clone(), course = Math.atan2(z - p.z, x - p.x);
+    let failure: unknown;
+    for (const turn of [0, 0.6, -0.6, 1.2, -1.2]) {
+      const at = new pf.goals.GoalNearXZ(p.x + Math.cos(course + turn) * 36, p.z + Math.sin(course + turn) * 36, 8);
+      try {
+        await walkGoal(b, at, check, { timeoutMs: 45000, searchMs: 5000 });
+      } catch (error) {
+        check();
+        failure = error;
+      }
+      if (left() < from - 6) break;
+    }
+    if (left() >= from - 6) throw failure ?? Error("path noPath on a long way");
+  }
+}
+
 export async function walkGoal(
   b: Bot,
   goal: pf.goals.Goal,
@@ -462,6 +527,8 @@ export async function walkGoal(
   let deadline = Date.now() + (opts.timeoutMs ?? 30000);
   let attempts = 0;
   let replans = 0;
+  let bad = badSteps.get(b);
+  if (!bad) badSteps.set(b, bad = new BadSteps());
   const signal = combineSignals(opts.signal, opts.lease?.signal);
   let activeRoute:
     | { path: readonly pf.Move[]; from: number }
@@ -535,6 +602,11 @@ export async function walkGoal(
         return;
       }
       if (Date.now() > deadline) throw Error("path timeout");
+      // Seen from the top of a jump, a ledge two blocks up looks like one step.
+      for (let i = 0; i < 20 && airborne(b); i++) {
+        await delayOrAbort(50, signal);
+        checkAll();
+      }
       if (opts.lease?.held) {
         b.clearControlStates();
         await raceAbort(opts.lease.checkpoint(), signal);
@@ -552,8 +624,10 @@ export async function walkGoal(
       );
       const finder = b.pathfinder;
       let movements = finder.movements;
-      if (opts.canStep) {
-        const allowed = opts.canStep;
+      const avoiding = bad.any;
+      if (opts.canStep || avoiding) {
+        const allowed = (from: pf.Move, to: pf.Move) =>
+          !bad.has(from, to) && (opts.canStep?.(from, to) ?? true);
         const original = movements;
         // Keep the original movements, including the guard's risk filtering,
         // untouched for other walks and for emergency retreats.
@@ -572,7 +646,9 @@ export async function walkGoal(
         const origin = b.entity.position.clone();
         const until = Math.min(
           deadline,
-          Date.now() + (opts.searchMs ?? 900),
+          // The search gives way every tick, so a long one on natural ground
+          // costs nothing but time; an impossible goal ends sooner by itself.
+          Date.now() + (opts.searchMs ?? 4000),
         );
         let shifted = false;
         for (const step of finder.getPathFromTo(
@@ -589,7 +665,10 @@ export async function walkGoal(
           await delayOrAbort(1, signal);
           checkAll();
           if (opts.stop?.()) throw Error("walk stopped");
-          if (Date.now() >= until) throw Error("path timeout");
+          if (Date.now() >= until) {
+            if (avoiding) bad.clear();
+            throw Error("path timeout");
+          }
           if (b.entity.position.distanceTo(origin) > 0.4) {
             // Water currents or a shove moved the start while A* was slicing.
             // The computed prefix starts at a stale square; search again from
@@ -601,22 +680,30 @@ export async function walkGoal(
         if (shifted) continue;
         if (!result) throw Error("path unavailable");
       } else {
-        result = finder.getPathTo(movements, goal, opts.searchMs ?? 900);
+        result = finder.getPathTo(movements, goal, opts.searchMs ?? 4000);
       }
       // A* returns a path to the *closest* node even for noPath. Following
       // that prefix can take us away from shelter without reaching the goal.
       if (result.status !== "success" || !result.path.length) {
         if (result.status === "success" && atGoal()) return;
+        // A step that failed twice may still be the only way.
+        if (avoiding) {
+          bad.clear();
+          continue;
+        }
         throw Error("path " + result.status);
       }
       result.path = result.path.map((node) => passagePosition(b, node));
       if (opts.acceptPath && !opts.acceptPath(result.path)) throw Error("path rejected");
       activeRoute = { path: result.path, from: 0 };
       invalidRoute = undefined;
+      let last: Cell = pathStartNode(b), aim = last;
       try {
         for (let i = 0; i < result.path.length; i++) {
           activeRoute.from = i;
           let node = result.path[i];
+          last = i ? result.path[i - 1] : last;
+          aim = node;
           // On validated flat paths, hold the sprint key through a straight
           // run instead of braking at every block. Corners keep exact nodes.
           if (opts.sprint && b.food >= 15) {
@@ -680,6 +767,7 @@ export async function walkGoal(
         const message = String(error);
         // Never retry an exception from the caller's safety/abort checks.
         if (!(error instanceof WalkStall) || Date.now() > deadline) throw error;
+        bad.fail(last, aim);
         if (++attempts > 4) throw error;
         invalidRoute = undefined;
         opts.log?.("REPATH", message, b.entity.position.toString());

@@ -28,6 +28,11 @@ test("only a confirmed temporary placement enters the cleanup ledger", () => {
   assert.equal(reconcileTemporaryPlacement(success,"cobblestone",4),true);
   assert.deepEqual(success.temporary,[[1,1,1]]);
   assert.equal(success.temporaryPending,undefined);
+  // One picked up on the way there does not make a confirmed block foreign.
+  const refilled = pending();
+  assert.equal(reconcileTemporaryPlacement(refilled,"cobblestone",5,true),true);
+  assert.deepEqual(refilled.temporary,[[1,1,1]]);
+  assert.throws(()=>reconcileTemporaryPlacement(pending(),"gold_block",4,true),/conflict/);
   const absent = pending();
   assert.equal(reconcileTemporaryPlacement(absent,"air",5),false);
   assert.deepEqual(absent.temporary,[]);

@@ -150,29 +150,49 @@ export const scheduleProblems = (design: Design, layout: HouseLayout) => dryRun(
  * `plain` tries the same house without stages and temporary blocks. */
 export function dryRun(design: Design, layout: HouseLayout, { order = "sections" as BuildOrder, plain = false } = {}) {
   const plan = buildPlan(layout), ground = layout.origin[1];
-  const world = new Map<string, string>();
-  const read = (x: number, y: number, z: number) => y < ground ? "stone" : world.get([x, y, z].join()) ?? "air";
+  // Cells are looked up millions of times, so they are kept by number and
+  // what matters about a block is worked out once for its name.
+  const number = (x: number, y: number, z: number) => ((y + 512) * 8192 + x + 4096) * 8192 + z + 4096;
+  const cells = new Map<number, string>();
+  const world = {
+    has: ([x, y, z]: Point) => cells.has(number(x, y, z)),
+    set: ([x, y, z]: Point, name: string) => cells.set(number(x, y, z), name),
+    delete: ([x, y, z]: Point) => cells.delete(number(x, y, z)),
+  };
+  const remembered = <T>(work: (name: string) => T) => {
+    const known = new Map<string, T>();
+    return (name: string) => {
+      if (!known.has(name)) known.set(name, work(name));
+      return known.get(name)!;
+    };
+  };
+  const passable = remembered((name) => air(name) || soft.test(name));
+  const badFloor = remembered((name) => poorFloor.test(name));
+  const support = remembered((name) => isSupportName(name));
+  const read = (x: number, y: number, z: number) => y < ground ? "stone" : cells.get(number(x, y, z)) ?? "air";
   const [x0, , z0, x1, y1, z1] = layout.bounds;
-  const clear = (x: number, y: number, z: number) => air(read(x, y, z)) || soft.test(read(x, y, z));
+  const clear = (x: number, y: number, z: number) => passable(read(x, y, z));
   let allowed: Stage["stand"] = () => true;
   const stand = (x: number, y: number, z: number) =>
-    allowed(new Vec3(x, y, z)) &&
     x >= x0 - APRON && x <= x1 + APRON && z >= z0 - APRON && z <= z1 + APRON && y >= ground && y <= y1 + 2 &&
-    clear(x, y, z) && clear(x, y + 1, z) && !clear(x, y - 1, z) && !poorFloor.test(read(x, y - 1, z));
+    clear(x, y, z) && clear(x, y + 1, z) && !clear(x, y - 1, z) && !badFloor(read(x, y - 1, z)) &&
+    allowed(new Vec3(x, y, z));
   const start = turned(design, layout)(design.approach);
   const reachable = () => {
-    const seen = new Map<string, Point>(), queue: Point[] = [start];
-    while (queue.length) {
-      const [x, y, z] = queue.shift()!, key = [x, y, z].join();
-      if (seen.has(key) || !stand(x, y, z)) continue;
-      seen.set(key, [x, y, z]);
+    const seen = new Set<number>(), out: Point[] = [], queue: Point[] = [start];
+    for (let i = 0; i < queue.length; i++) {
+      const [x, y, z] = queue[i], key = number(x, y, z);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!stand(x, y, z)) continue;
+      out.push(queue[i]);
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
         queue.push([x + dx, y, z + dz]);
         if (clear(x + dx, y + 1, z + dz)) queue.push([x + dx, y - 1, z + dz]);
         if (clear(x, y + 2, z)) queue.push([x + dx, y + 1, z + dz]);
       }
     }
-    return [...seen.values()];
+    return out;
   };
   const eyes = ([x, y, z]: Point) => {
     const floor = read(x, y - 1, z);
@@ -184,7 +204,7 @@ export function dryRun(design: Design, layout: HouseLayout, { order = "sections"
     const target = pos(cell.at);
     for (const pose of placementCandidates(cell)) {
       const anchor = target.minus(pose.dir);
-      if (!isSupportName(read(anchor.x, anchor.y, anchor.z))) continue;
+      if (!support(read(anchor.x, anchor.y, anchor.z))) continue;
       const point = anchor.plus(clickDelta(pose));
       const from = stands.find((s) =>
         ![cell.at, ...also].some((p) => p[0] === s[0] && p[2] === s[2] && p[1] >= s[1] - 1 && p[1] <= s[1] + 1) &&
@@ -212,8 +232,8 @@ export function dryRun(design: Design, layout: HouseLayout, { order = "sections"
           record.items[item] = (record.items[item] ?? 0) + 1;
           if (!record.stands.some((p) => p.join() === at.join())) record.stands.push(at);
         }
-        world.set(cell.at.join(), cell.name);
-        if (other) world.set(other.at.join(), other.name);
+        world.set(cell.at, cell.name);
+        if (other) world.set(other.at, other.name);
         return false;
       });
       if (left.length === before) break;
@@ -223,7 +243,7 @@ export function dryRun(design: Design, layout: HouseLayout, { order = "sections"
   const report = (stage: string, left: CompiledCell[]) => {
     for (const cell of left) {
       problems.push(stage + ": no place to stand for " + cell.name + " " + cell.local);
-      world.set(cell.at.join(), cell.name);
+      world.set(cell.at, cell.name);
     }
   };
   const whole: Stage = { name: "lower", up: [], down: [], includes: () => true, stand: () => true };
@@ -234,13 +254,13 @@ export function dryRun(design: Design, layout: HouseLayout, { order = "sections"
       if (!reachable().some((s) => (stage.dig ?? stage.stand)(pos(s)) && !(s[0] === at[0] && s[2] === at[2] && s[1] === at[1] + 1) &&
         eyes(s).every((eye) => eye.offset(0, 0.35, 0).distanceTo(p) <= 4.3)))
         problems.push(stage.name + ": step cannot be removed " + at);
-      world.delete(at.join());
+      world.delete(at);
     }
     allowed = stage.stand;
     for (const at of stage.up)
-      if (world.has(at.join())) problems.push(stage.name + ": step overlaps the house " + at);
+      if (world.has(at)) problems.push(stage.name + ": step overlaps the house " + at);
     report(stage.name + " steps", lay(stage.name, stage.up.map((at) => temporaryCell(layout, at))));
-    const due = plan.cells.filter((c, i) => stage.includes(c) && !world.has(c.at.join()) && !plan.meta[i].secondary);
+    const due = plan.cells.filter((c, i) => stage.includes(c) && !world.has(c.at) && !plan.meta[i].secondary);
     const record: StageRecord = { name: stage.name, blocks: due.length, items: {}, up: stage.up.length, down: stage.down.length, stands: [] };
     // Layer by layer, only what needs a later block to hold on to waits.
     const levels = order === "layers" ? [...new Set(due.map((c) => c.at[1]))].sort((a, b) => a - b) : [Infinity];
