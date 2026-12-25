@@ -94,7 +94,9 @@ type Home = {
   tasks?: Job[];
   farm?: Point[];
   farmPass?: FarmPass;
+  pantryRetryAt?: number;
   mineTrip?: MineTrip;
+  blockedMineAreas?: { at: Point; retryAt: number }[];
   farmExclusion?: import("./world.ts").Box;
   cabinCleared?: boolean;
   siteFill?: Point;
@@ -132,6 +134,17 @@ export function stationSites(
   return { bench, furnace };
 }
 
+export class HomeReturnError extends Error {
+  readonly retryAt?: number;
+
+  constructor(retryAt?: number) {
+    super(retryAt
+      ? "Home transfer unconfirmed; retry scheduled"
+      : "Home transfer blocked after two unconfirmed attempts");
+    this.retryAt = retryAt;
+  }
+}
+
 export class HomesteadBot {
   bot: Bot;
   ready: () => boolean;
@@ -163,6 +176,9 @@ export class HomesteadBot {
   goal = "";
   priorities: string[] = [];
   progression: "basic" | "iron" | "diamond" = "basic";
+  private homeReturn?: Promise<void>;
+  private homeReturnAttempts = 0;
+  private homeReturnRetryAt = 0;
   constructor(bot: Bot, ready: () => boolean, server: ServerAdapter = vanilla, allowedZone?: Zone) {
     this.server = server;
     this.allowedZone = allowedZone;
@@ -1223,27 +1239,70 @@ export class HomesteadBot {
       throw lastError ?? Error("door placement failed");
   }
 
-  async returnHome(home: Home, reason = this.activity) {
+  resetHomeReturn() {
+    this.homeReturnAttempts = 0;
+    this.homeReturnRetryAt = 0;
+  }
+
+  async returnHome(home: Home, reason = this.activity, ready = this.ready) {
     const b = this.bot;
-    if (!home.respawn || !this.ready() || this.halted)
+    if (!home.respawn || !ready() || this.halted)
       throw Error("no verified return point");
     const marker = pos(home.site.marker);
     const bed = home.bed ? pos(home.bed) : undefined;
+    const zone = this.allowedZone;
+    const arrived = () => b.entity.position.distanceTo(marker) <= 12 &&
+      (!zone || b.game.dimension === zone.dimension && inside(zone.travel, b.entity.position));
     // Many routines call returnHome defensively after a blocked build step.
     // If the bot already stands at its confirmed bed, another /home packet
     // only produces a needless teleport and a visible "Ты дома" message.
     if (
       bed &&
       b.entity.position.distanceTo(bed) <= 1.2 &&
-      b.entity.position.distanceTo(marker) <= 12
+      arrived()
     ) {
+      this.resetHomeReturn();
       this.away = false;
       return;
     }
-    console.log("HOME_TELEPORT", xyz(b.entity.position), reason || "return to base");
-    if (this.server.homeCommand) {
-      b.chat(this.server.homeCommand);
-      await delay(2000);
+    const command = this.server.homeCommand;
+    if (command) {
+      if (this.homeReturn) return this.homeReturn;
+      if (this.homeReturnAttempts && arrived()) this.resetHomeReturn();
+      if (this.homeReturnAttempts >= 2) throw new HomeReturnError();
+      if (Date.now() < this.homeReturnRetryAt)
+        throw new HomeReturnError(this.homeReturnRetryAt);
+      this.homeReturn = (async () => {
+        console.log("HOME_TELEPORT", xyz(b.entity.position), reason || "return to base");
+        const from = b.entity.position.clone();
+        const dimension = b.game.dimension;
+        const deadline = Date.now() + 5000;
+        b.chat(command);
+        do {
+          await delay(200);
+          if (!ready() || this.halted) throw Error("Home transfer interrupted");
+          if (arrived() && (b.entity.position.distanceTo(from) > 0.25 ||
+              b.game.dimension !== dimension)) {
+            this.resetHomeReturn();
+            this.away = false;
+            return;
+          }
+        } while (Date.now() < deadline);
+        // A server can keep a player who is already beside the marker in place.
+        if (arrived()) {
+          this.resetHomeReturn();
+          this.away = false;
+          return;
+        }
+        this.homeReturnAttempts++;
+        this.homeReturnRetryAt = Date.now() + 15000;
+        throw new HomeReturnError(this.homeReturnAttempts < 2 ? this.homeReturnRetryAt : undefined);
+      })();
+      try {
+        return await this.homeReturn;
+      } finally {
+        this.homeReturn = undefined;
+      }
     } else {
       const skills = this.skills(home);
       const [x,y,z]=home.site.base;
@@ -1256,7 +1315,7 @@ export class HomesteadBot {
       }
       await skills.go(new goals.GoalNear(...xyz(marker), 2));
     }
-    if (b.entity.position.distanceTo(marker) > 12)
+    if (!arrived())
       throw Error("home transfer failed");
     this.away = false;
   }
@@ -2036,8 +2095,11 @@ export class HomesteadBot {
 
   workStatus() {
     if (!existsSync(stateFile)) return;
-    const { farmPass, mineTrip } = this.load();
+    const { farmPass, mineTrip, pantryRetryAt, blockedMineAreas } = this.load();
+    const now = Date.now();
     return {
+      pantryRetryAt: pantryRetryAt && pantryRetryAt > now ? pantryRetryAt : undefined,
+      blockedMineAreas: blockedMineAreas?.filter(({ retryAt }) => retryAt > now).length,
       farm: farmPass && {
         phase: farmPass.phase,
         pendingPlots: farmPass.pending.length,

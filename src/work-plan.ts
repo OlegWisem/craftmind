@@ -55,6 +55,7 @@ export type MineTrip = {
   best: number;
   startedAt: number;
   lastYieldAt: number;
+  routeStartedAt?: number;
 };
 
 export function tripStock(

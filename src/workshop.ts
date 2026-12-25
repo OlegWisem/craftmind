@@ -3237,7 +3237,7 @@ export async function workshop(
     // a bot with fewer than five free slots back to store/audit until space is
     // freed; without a release valve that becomes an endless store/audit loop.
     // Shed expendable surplus stacks until there is room to work again.
-    if (b.inventory.emptySlotCount() < 5) {
+    if (!pantryOnly && b.inventory.emptySlotCount() < 5) {
       const drops = overflowDrops(
         b.inventory.items(),
         b.inventory.emptySlotCount(),
@@ -3436,6 +3436,73 @@ export async function workshop(
             durable(i) &&
             b.blockAt(p)?.canHarvest(i.type),
         ));
+  let exitProof: { at: Vec3; until: number } | undefined;
+  const atMineDepth = () => b.entity.position.y < base.y - 7;
+  const blockedMineArea = (p: Vec3) => (state.blockedMineAreas ?? []).some(
+    ({ at, retryAt }) => retryAt > Date.now() && pos(at).distanceTo(p) <= 12,
+  );
+  const mineExitGoal = new pf.goals.GoalNear(...state.site.marker, 5);
+  const validMineExit = (path: readonly pf.Move[]) =>
+    (path.at(-1)?.y ?? -Infinity) >= base.y - 7 && dryPath(path) && safeRelocation(path);
+  async function proveMineExit(moves: pf.Movements) {
+    const origin = b.entity.position.clone();
+    for (const { result } of b.pathfinder.getPathFromTo(moves, origin, mineExitGoal, {
+      timeout: 2500,
+      tickTimeout: 30,
+      optimizePath: false,
+    })) {
+      if ((result.status as string) !== "partial")
+        return result.status === "success" && validMineExit(result.path);
+      await delay(1);
+      s.check();
+      if (b.entity.position.distanceTo(origin) > 0.4) throw Error("Mine exit check interrupted by movement");
+    }
+    return false;
+  }
+  const avoidMineArea = (origin: Vec3) => {
+    const now = Date.now();
+    const previous = (state.blockedMineAreas ?? []).filter(({ at, retryAt }) =>
+      retryAt > now && pos(at).distanceTo(origin) > 12);
+    state.blockedMineAreas = [...previous.slice(-7), { at: xyz(origin), retryAt: now + 600000 }];
+    if (state.mineTrip) state.mineTrip.routeStartedAt = now;
+    if (state.freshMine) {
+      const [start, next] = state.freshMine.path;
+      if (start && next) {
+        const key = "new:" + pos(start) + ":" + pos(next);
+        state.mineTried = [...(state.mineTried ?? []).filter((entry) => entry !== key), key].slice(-64);
+      }
+      delete state.freshMine;
+    }
+    exitProof = undefined;
+    home.save(state);
+  };
+  async function leaveBlockedMine() {
+    const origin = b.entity.position.floored();
+    if (!atMineDepth() || blockedMineArea(origin)) return false;
+    avoidMineArea(origin);
+    try {
+      await walkGoal(b, mineExitGoal, () => s.check(), {
+        timeoutMs: 12000,
+        searchMs: 2500,
+        acceptPath: validMineExit,
+      });
+      if (!atMineDepth()) return true;
+    } catch (error) {
+      s.check();
+      record("blocked", "mine-exit", failureDetail(error));
+    }
+    if (!b.entity.position.floored().equals(origin)) avoidMineArea(b.entity.position.floored());
+    if (home.server.homeCommand) {
+      try {
+        await home.returnHome(state, "blocked mine exit");
+        return !atMineDepth();
+      } catch (error) {
+        record("blocked", "mine-exit", failureDetail(error));
+      }
+    }
+    return false;
+  }
+
   async function mine(
     tier: "iron" | "diamond" = "iron",
     explore = false,
@@ -3443,17 +3510,30 @@ export async function workshop(
   ) {
     if (!s.threat()) await home.greet?.();
     s.check();
+    if (atMineDepth() && blockedMineArea(b.entity.position)) return true;
     // Restrict only production paths. Defense must remain free to flee.
     const moves = b.pathfinder.movements;
     const neighbors = moves.getNeighbors;
     moves.getNeighbors = (from) =>
       neighbors.call(moves, from).filter((to) => risk.canStep(from, to));
     try {
-      return await mineStep(
+      if (!priorityOnly && atMineDepth() && (state.mineTrip || (order?.amount ?? 0) >= 8) &&
+          (!exitProof || exitProof.until <= Date.now() ||
+            exitProof.at.distanceTo(b.entity.position) > 12)) {
+        if (!(await proveMineExit(moves))) {
+          record("blocked", "mine-exit", "No confirmed path from the mine to the surface");
+          return !(await leaveBlockedMine());
+        }
+        exitProof = { at: b.entity.position.clone(), until: Date.now() + 45000 };
+      }
+      const exhausted = await mineStep(
         state.diamondOre && !diamondPick() ? "iron" : tier,
         explore,
         priorityOnly,
       );
+      if (exhausted && !explore && !priorityOnly && atMineDepth() && Date.now() + 4000 < deadline)
+        return !(await leaveBlockedMine());
+      return exhausted;
     } catch (error) {
       if (!(error instanceof RouteOre)) throw error;
       await delay(180);
@@ -4371,7 +4451,7 @@ export async function workshop(
         clear: (p, surface) => clearArea(areaRead, p, zones, surface),
         directions,
       });
-      if (path && (path.length < 2 || path.some((p) => !mineBounds(p)) || !savedStartValid)) {
+      if (path && (path.length < 2 || path.some((p) => !mineBounds(p) || blockedMineArea(p)) || !savedStartValid)) {
         // A saved staircase whose first step is now blocked (or that never
         // passed the start check) made freshWork retry the same cell forever.
         console.log("FRESH_MINE_DROPPED", JSON.stringify({start: path[0]?.toString(),
@@ -4385,7 +4465,7 @@ export async function workshop(
       if (!path) {
         const here = b.entity.position.floored();
         const seeds = [here, ...mineRoute(base, "legacy").filter((p) => p.y >= base.y - 27)]
-          .filter((p) => safe(p) && !risk.dangerous(p, 5));
+          .filter((p) => safe(p) && !risk.dangerous(p, 5) && !blockedMineArea(p));
         const legacySeedCount = seeds.length;
         // If even the upper descent is inaccessible, open a separate staircase
         // in verified natural terrain. No shallow digging inside buildings or
@@ -4458,6 +4538,7 @@ export async function workshop(
               [new Vec3(0, 1, 0), new Vec3(0, -1, 0), ...directions].some((d) =>
                 air(home.read(p.plus(d)) ?? "")));
             const why = route.length < 5 ? "short" :
+              route.some(blockedMineArea) ? "blocked-exit" :
               (skippedBranches.get(keyOf(route)) ?? 0) > Date.now() ? "skipped" :
               state.mineTried?.includes(keyOf(route)) ? "tried" :
               !route[1] || routeCells.has(route[1].toString()) ? "routeCells" :
@@ -4510,7 +4591,8 @@ export async function workshop(
       record("new-mine", tier, result === "done" ? "extend from tip" : "change direction");
       return result === "done";
     }
-    if ((state.freshMine || replacesCabin || journey.mineFailures >= 2) &&
+    if ((state.freshMine || replacesCabin || journey.mineFailures >= 2 ||
+        state.blockedMineAreas?.some(({ retryAt }) => retryAt > Date.now())) &&
         await freshWork()) return false;
 
     // Walk down to the reviewed mine hub when on the surface.
@@ -4731,7 +4813,7 @@ export async function workshop(
       console.log("MINE_LIMIT", "route below world limit");
       return true;
     }
-    if (!mainDone.has(tier)) {
+    if (!mainDone.has(tier) && !main.some(blockedMineArea)) {
       // Main tunnels are already opened by earlier sessions; if a cell was
       // filled in later (for example by another player), do not break
       // through it blindly. Skip the blocked cell and continue with
@@ -4744,6 +4826,7 @@ export async function workshop(
       const first = branch.cells[0];
       const key = `${branch.entrance.x},${branch.entrance.y},${branch.entrance.z}>${first.x},${first.y},${first.z}`;
       if ((skippedBranches.get(key) ?? 0) > Date.now()) continue;
+      if ([branch.entrance, ...branch.cells].some(blockedMineArea)) continue;
       const result = await processPath(
         [branch.entrance, ...branch.cells],
         true,
@@ -4967,7 +5050,7 @@ export async function workshop(
   // Leave room for GoalNear's tolerance and the mob near an escape site.
   const dryHub = () =>
     selectGallery(base, surveySkipped, (p) =>
-      !risk.dangerous(p, 6) && mineBounds(p) && fieldStandable(p),
+      !risk.dangerous(p, 6) && !blockedMineArea(p) && mineBounds(p) && fieldStandable(p),
     );
   const safeRelocation = (path: readonly pf.Move[]) =>
     path.length > 0 && path.length < 600 &&
@@ -8303,11 +8386,13 @@ export async function workshop(
         (mature(p) || (s.count("wheat_seeds") > 0 && air(home.read(p)))) &&
         kitReady("plot:" + p));
       let pass = state.farmPass;
+      const pantryDue = () => s.count("bread") > fieldMeals &&
+        Date.now() >= (state.pantryRetryAt ?? 0);
       if (!pass) {
         const plots = readyPlots();
         if (!force && !plots.some(mature) && s.count("wheat") < 3 &&
-            s.count("bread") <= fieldMeals) return false;
-        if (!plots.length && s.count("wheat") < 3 && s.count("bread") <= fieldMeals) return false;
+            !pantryDue()) return false;
+        if (!plots.length && s.count("wheat") < 3 && !pantryDue()) return false;
         pass = state.farmPass = {
           phase: "field", pending: plots.map(xyz), harvested: 0,
           wheatBefore: s.count("wheat"), replanted: 0, baked: 0, skipped: 0,
@@ -8455,19 +8540,27 @@ export async function workshop(
         pass.phase = "store";
         home.save(state);
       }
-      if (s.count("bread") > fieldMeals) {
-        await storeGoods(false, true);
-        if (s.count("bread") > fieldMeals) {
-          deferFarm(20000);
-          report("waiting", "No accessible pantry space for bread");
-          return false;
+      const beforeStorage = s.count("bread");
+      if (pantryDue()) {
+        try {
+          await storeGoods(false, true);
+        } catch (error) {
+          s.check();
+          record("blocked", "pantry", failureCategory("store", error));
         }
+        if (s.count("bread") > fieldMeals) state.pantryRetryAt = Date.now() + 120000;
       }
-      const result = `Harvested ${pass.harvested}, replanted ${pass.replanted}, baked ${pass.baked}, skipped ${pass.skipped}`;
+      const surplus = Math.max(0, s.count("bread") - fieldMeals);
+      if (!surplus) delete state.pantryRetryAt;
+      const stored = Math.max(0, beforeStorage - s.count("bread"));
+      const result = `Harvested ${pass.harvested}, replanted ${pass.replanted}, baked ${pass.baked}, skipped ${pass.skipped}, stored ${stored}` +
+        (surplus ? `, kept ${surplus} surplus bread for later storage` : "");
       delete state.farmPass;
       home.save(state);
       record("farm", "batch", result);
-      report(mode === "farm" ? (pass.skipped ? "blocked" : "complete") : "progress", result);
+      const progressed = pass.harvested || pass.replanted || pass.baked || stored;
+      report(pass.skipped && mode === "farm" ? "blocked" :
+        progressed ? mode === "farm" ? "complete" : "progress" : "running", result);
       return true;
     }
 
@@ -9950,6 +10043,7 @@ export async function workshop(
           if (atBase &&
               Date.now() >= farmAfter &&
               (mode === "farm" || state.farmPass ||
+                (state.pantryRetryAt && Date.now() >= state.pantryRetryAt && s.count("bread") > fieldMeals) ||
                 (packedMeals() < fieldMeals && (bank.bread ?? 0) < pantryMeals))) {
             action = home.activity = "farm";
             if (await harvestPass(mode === "farm")) return;
@@ -11347,10 +11441,15 @@ export async function workshop(
               }
               preferBranches = false;
               if (order && orderFailure(order, saveOrder)) return;
-              if (state.mineTrip && Date.now() - state.mineTrip.lastYieldAt >= 600000) {
-                stopMineTrip("no yield after route changes");
-                report("blocked", "Mining frontiers exhausted without yield");
-                return;
+              const trip = state.mineTrip;
+              if (trip && Date.now() - Math.max(trip.lastYieldAt, trip.routeStartedAt ?? 0) >= 600000) {
+                if (atMineDepth()) {
+                  if (await leaveBlockedMine()) continue;
+                  report("blocked", "Mining route exhausted without yield; quota retained");
+                  return;
+                }
+                trip.routeStartedAt = Date.now();
+                home.save(state);
               }
             } else {
               if (!preferBranches && strategy === "branches") record("reroute", action, item);
@@ -11367,25 +11466,7 @@ export async function workshop(
               await delay(1200);
               continue;
             }
-            // The mining executor already tried local faces and new routes.
-            // End this slice with the failed faces cached and keep the position.
-            journey.mineFailures++;
             const reason = "No reachable mining face after trying alternate routes";
-            if (deep && kitReady("mine-exit") && Date.now() + 4000 < deadline) {
-              kitDelay("mine-exit", 120000);
-              try {
-                const marker = pos(state.site.marker);
-                await s.go(new pf.goals.GoalNear(...xyz(marker), 5),
-                  Math.min(12000, deadline - Date.now()), 2500);
-                if (b.entity.position.y >= base.y - 7) {
-                  record("reroute", action, "Try a different entrance from the surface");
-                  continue;
-                }
-              } catch (error) {
-                s.check();
-                record("blocked", "mine-exit", failureDetail(error));
-              }
-            }
             record("blocked", action, reason);
             if (order) {
               orderFailure(order, saveOrder);
@@ -11999,8 +12080,11 @@ export async function workshop(
             await campaign("diamondGear");
             if (Date.now() >= end || home.halted) break;
           }
-          if (await mine(mode === "deep" ? "diamond" : "iron", mode === "cave"))
+          if (await mine(mode === "deep" ? "diamond" : "iron", mode === "cave")) {
+            if (mode !== "cave" && Date.now() < deadline)
+              report("blocked", "No reachable mining face after trying alternate routes");
             break;
+          }
         } catch (error) {
           if (!watch.ok() && !watch.escaped() && !home.halted && home.ready()) {
             await watch.resolve();

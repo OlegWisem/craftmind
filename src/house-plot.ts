@@ -15,6 +15,7 @@ import { checkBuilder, dryStand, reachHouseBlock, walkHouse } from "./house-appr
 import { groundSurvey, groundWork, grown, levelGround, room, solid, weeds, type Ground } from "./house-ground.ts";
 import { APRON, buildStages, forecourt, late, type BuildOrder } from "./house-schedule.ts";
 import { temporaryCell } from "./house-scaffold.ts";
+import { houseRecipes, productionBill } from "./house-production.ts";
 import type { Skills } from "./skills.ts";
 
 type Read = (p: Vec3) => string | undefined;
@@ -153,8 +154,13 @@ export function reconcileTemporaryPlacement(house: PlannedHouse, actual: string 
 }
 
 /** Items still to be placed, including steps that are not up yet. */
-export function plannedNeeds(house: PlannedHouse, bot: Bot, land: Land) {
-  const { design, layout, plan, reader } = openPlannedHouse(house, bot, land);
+export function plannedNeeds(
+  house: PlannedHouse,
+  bot: Bot,
+  land: Land,
+  opened = openPlannedHouse(house, bot, land),
+) {
+  const { design, layout, plan, reader } = opened;
   const remaining = houseRemainder(plan, reader);
   if (remaining.unknown) throw Error("house volume not loaded");
   const items = { ...remaining.items };
@@ -182,6 +188,32 @@ export function plannedNeeds(house: PlannedHouse, bot: Bot, land: Land) {
     });
   }
   return { items, now: now ?? {}, placed: remaining.placed, total: plan.cells.length };
+}
+
+export function plannedHouseEvidence(house: PlannedHouse, bot: Bot, land: Land, stock?: Record<string, number>) {
+  const opened = openPlannedHouse(house, bot, land);
+  let placed: number | undefined;
+  try {
+    placed = loadBuildJournal(opened.plan, journalFile()).verified.length;
+  } catch {
+    // A journal for another layout cannot serve as a placement receipt.
+  }
+  const saved = {
+    placed,
+    total: opened.plan.cells.length,
+    phase: house.stats?.stage,
+    procurementTargets: undefined,
+  };
+  if (!stock || house.status === "done") return saved;
+  const { reader, plan } = opened;
+  if (plan.cells.some((cell) => !reader.allowed(cell) || !reader.read(cell))) return saved;
+  const needs = plannedNeeds(house, bot, land, opened);
+  return {
+    ...saved,
+    placed: needs.placed,
+    procurementTargets: productionBill(needs.now, stock,
+      houseRecipes(house.brief.wood, house.brief.accent)).raw,
+  };
 }
 
 /** One spell of work. The record is saved however it ends. */

@@ -353,7 +353,7 @@ try {
   } else if (process.argv.includes("--plan-house")) {
     // The ordinary campaign designs a house from the survey, then fetches,
     // crafts and places the first of its materials.
-    const { plannedHouse, plannedNeeds } = await import("../src/house-plot.ts");
+    const { plannedHouse, plannedNeeds, plannedHouseEvidence } = await import("../src/house-plot.ts");
     const permissions = JSON.parse(readFileSync("state/default/land.json", "utf8"));
     const estate = [-40, -61, -40, 40, -44, 40];
     writeFileSync("state/default/land.json", JSON.stringify({ ...permissions, forest: [], estate: [estate] }));
@@ -395,6 +395,10 @@ try {
     assert.ok(statSync("state/default/house-design-layers.png").size > 1000);
     const work = plannedNeeds(house, b, { ...permissions, estate: [estate] } as never);
     assert.ok(work.placed > 0, "nothing was placed");
+    const evidence = plannedHouseEvidence(house, b, { ...permissions, estate: [estate] } as never, {});
+    assert.equal(evidence.placed, work.placed);
+    assert.equal(evidence.total, work.total);
+    if (house.status === "building") assert.ok(evidence.procurementTargets);
     if (Number(process.env.PLAN_SECONDS) > 600) assert.equal(house.status, "done");
     console.log("PLAN_HOUSE_OK", house.status, house.brief.style, work.placed + "/" + work.total);
   } else if (process.argv.includes("--night-home")) {

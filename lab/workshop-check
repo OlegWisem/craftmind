@@ -65,7 +65,9 @@ if [[ "${1:-}" == "--team" ]]; then
  timeout 150 node test/team-lab.ts "$d"
  exit
 fi
-if [[ " ${only[*]} " == *" --work-dispatch "* ]]; then
+if [[ " ${only[*]} " == *" --night-blockers "* ]]; then
+ timeout "${LAB_TIMEOUT:-240}" node test/work-dispatch-lab.ts "$d" --night-blockers
+elif [[ " ${only[*]} " == *" --work-dispatch "* ]]; then
  timeout "${LAB_TIMEOUT:-180}" node test/work-dispatch-lab.ts "$d"
 fi
 # Building a whole house takes minutes, so these run only when asked for.

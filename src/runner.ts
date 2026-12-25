@@ -1,5 +1,5 @@
 import { surfaceAt } from "./survey.ts";
-import { plannedHouse } from "./house-plot.ts";
+import { plannedHouse, plannedHouseEvidence } from "./house-plot.ts";
 import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -28,7 +28,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { configureProvider, makeProvider } from "./ai-provider.ts";
 import { Advisor } from "./advisor.ts";
 import { localPlan } from "./brain.ts";
-import { HomesteadBot } from "./homestead.ts";
+import { HomeReturnError, HomesteadBot } from "./homestead.ts";
 import { ChatMemory } from "./chat-memory.ts";
 import { Courtesy } from "./courtesy.ts";
 import { guard } from "./defense.ts";
@@ -121,7 +121,9 @@ export async function runProfile(profile: Profile) {
   let recoveryController: AbortController | undefined;
   let mission: Mission | undefined;
   let death: Death | undefined;
-  const requestStop = () => {
+  let nextHomeAttemptAt = 0;
+  const requestStop = (source = "control") => {
+    if (!shutdown) console.log("SESSION_STOP", source);
     shutdown = true;
     paused = true;
     controller?.abort();
@@ -129,8 +131,10 @@ export async function runProfile(profile: Profile) {
     currentHome?.halt();
     if (bot) stop(bot);
   };
-  process.once("SIGINT", requestStop);
-  process.once("SIGTERM", requestStop);
+  const onInterrupt = () => requestStop("SIGINT");
+  const onTerminate = () => requestStop("SIGTERM");
+  process.once("SIGINT", onInterrupt);
+  process.once("SIGTERM", onTerminate);
   try {
     db = new Store(runtimePath("mission.db"));
     const previousIdentity = db.get<string>("identity", "");
@@ -204,6 +208,7 @@ export async function runProfile(profile: Profile) {
       console.error("CONNECTION_ERROR", e.message);
     });
     b.on("end", () => {
+      if (!shutdown) console.log("SESSION_STOP", "connection ended");
       connected = false;
       shutdown = true;
       currentHome?.halt();
@@ -279,11 +284,16 @@ export async function runProfile(profile: Profile) {
       }
       if (command === "resume") {
         paused = false;
+        nextHomeAttemptAt = 0;
         if (mission!.status === "blocked") {
           mission!.status = "running";
+          delete mission!.reason;
           save();
         }
-        if (currentHome) currentHome.halted = false;
+        if (currentHome) {
+          currentHome.halted = false;
+          currentHome.resetHomeReturn();
+        }
         return { ok: true };
       }
       if (command.startsWith("task ") && command.slice(5).trim()) {
@@ -353,36 +363,12 @@ export async function runProfile(profile: Profile) {
       profile.zone ??
       db.get<Zone>("zone", profile.server.randomTravel ? rtpZone(b) : privateZone(b));
     db.set("zone", zone);
-    if (
-      !inside(zone.travel, b.entity.position) ||
-      b.game.dimension !== zone.dimension
-    ) {
-      // Amata may return a disconnected player to world spawn. Use the saved
-      // verified home point to get back inside the authorized travel zone.
-      const homeFile = runtimePath("home.json");
-      const savedHome = existsSync(homeFile)
-        ? JSON.parse(readFileSync(homeFile, "utf8"))
-        : undefined;
-      if (
-        profile.mode === "homestead" &&
-        server.homeCommand &&
-        savedHome?.respawn
-      ) {
-        console.log(
-          "OUTSIDE_ZONE_HOME",
-          JSON.stringify({ from: xyz(b.entity.position) }),
-        );
-        b.chat(server.homeCommand);
-        try {
-          await b.waitForChunksToLoad();
-        } catch {}
-        await delay(2500);
-      }
-    }
-    if (
-      !inside(zone.travel, b.entity.position) ||
-      b.game.dimension !== zone.dimension
-    )
+    const inZone = () =>
+      inside(zone.travel, b.entity.position) && b.game.dimension === zone.dimension;
+    const homeFile = runtimePath("home.json");
+    const canReturnHome = () =>
+      profile.mode === "homestead" && !!server.homeCommand && existsSync(homeFile);
+    if (!inZone() && !canReturnHome())
       throw Error("Player is outside the authorized zone or dimension");
     const landFile = runtimePath("land.json");
     const configuredLand =
@@ -404,12 +390,8 @@ export async function runProfile(profile: Profile) {
       }),
       { mode: 0o600 },
     );
-    const active = () =>
-      connected &&
-      !shutdown &&
-      !paused &&
-      b.health > 0 &&
-      b.game.dimension === zone.dimension;
+    const awake = () => connected && !shutdown && !paused && b.health > 0;
+    const active = () => awake() && b.game.dimension === zone.dimension;
     const home = (currentHome = new HomesteadBot(b, active, server, zone));
     home.ai = advisor;
     home.goal = mission.goal;
@@ -514,20 +496,27 @@ export async function runProfile(profile: Profile) {
     };
     const readJSON = <T>(file: string): T | undefined =>
       existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) as T : undefined;
-    const projectEvidence = () => {
+    const projectEvidence = (materials = false) => {
       const configured = readJSON<{
         status?: string;
         phase?: string;
         procurementTargets?: Record<string, number>;
         execution?: { next?: string };
       }>(projectFile);
-      const journal = readJSON<{ verified?: unknown[] }>(runtimePath("house-build.json"));
-      return {
-        status: configured?.status ?? plannedHouse()?.status,
+      if (configured) return {
+        kind: "configured",
+        status: configured.status,
         phase: configured?.phase,
-        placed: journal?.verified?.length ?? 0,
-        procurementTargets: configured?.procurementTargets,
-        next: configured?.execution?.next,
+        placed: readJSON<{ verified?: unknown[] }>(runtimePath("house-build.json"))?.verified?.length ?? 0,
+        procurementTargets: configured.procurementTargets,
+        next: configured.execution?.next,
+      };
+      const design = plannedHouse();
+      return design && {
+        kind: "designed",
+        status: design.status,
+        ...plannedHouseEvidence(design, b, permissions,
+          materials ? usefulStock(home.life.inventoryKnown) : undefined),
       };
     };
     const planContext = () => ({
@@ -543,7 +532,7 @@ export async function runProfile(profile: Profile) {
       suspendedTask: mission!.suspendedTask,
       homestead,
       home: homestead && existsSync(runtimePath("home.json")) ? home.load() : null,
-      project: projectEvidence(),
+      project: projectEvidence(true),
       recovery,
       coolingDown: [...cooldown].filter(([, until]) => until > Date.now()).map(([key]) => key),
     });
@@ -569,7 +558,7 @@ export async function runProfile(profile: Profile) {
       void advisor.mission(snapshot, homestead, planning.signal).then((choice) => {
         if (planning.signal.aborted || !active() || mission!.goal !== snapshot.goal) return;
         preparedPlan = choice ?? (
-          homestead && snapshot.goal === profile.goal && existsSync(projectFile) &&
+          homestead && snapshot.goal === profile.goal && snapshot.project &&
           (cooldown.get("auto") ?? 0) <= Date.now()
             ? { kind: "workshop", action: "auto", reason: "Continue the configured house and its supplies" }
             : undefined
@@ -655,12 +644,14 @@ export async function runProfile(profile: Profile) {
       if (reported?.status === "complete" || reported?.status === "blocked") return reported;
       const after = projectEvidence();
       const isHouse = action === "house" || action === "house-build" || action === "rebuild";
-      if (isHouse && /^(done|complete|completed)$/.test(after.status ?? ""))
+      if (isHouse && /^(done|complete|completed)$/.test(after?.status ?? ""))
         return { status: "complete", detail: "Building executor verified the project" };
       if (["house-report", "survey", "light-home", "pickup"].includes(action))
         return { status: "complete", detail: `Finished ${action}` };
-      if (after.placed > before.placed || (after.phase && after.phase !== before.phase))
+      if (after?.placed !== undefined && after.placed > (before?.placed ?? 0))
         return { status: "progress", detail: `House ${after.phase ?? ""}, ${after.placed} verified blocks` };
+      if (after?.phase && after.phase !== before?.phase)
+        return { status: "progress", detail: `House entered phase ${after.phase}` };
       const comparableBank = hadAudit && home.life.inventoryKnown;
       const current = usefulStock(comparableBank);
       const baseline = comparableBank ? stock : carried;
@@ -771,6 +762,7 @@ export async function runProfile(profile: Profile) {
         preparedPlan = undefined;
         recovery = undefined;
         nextPlanAt = 0;
+        nextHomeAttemptAt = 0;
         nextReviewAt = Date.now() + 300000;
         workFailures = sessionFailures = 0;
         cooldown.clear();
@@ -784,6 +776,38 @@ export async function runProfile(profile: Profile) {
         home.goal = goalChange;
         goalChange = undefined;
         save();
+      }
+      if (awake() && !inZone()) {
+        preparedPlan = undefined;
+        controller?.abort();
+        recoveryController?.abort();
+        if (mission.status === "running" && Date.now() >= nextHomeAttemptAt) {
+          busy = true;
+          try {
+            if (!canReturnHome()) throw Error("Outside the authorized zone with no home command");
+            await home.returnHome(home.load(), "outside authorized zone", awake);
+            nextHomeAttemptAt = 0;
+            error = "";
+            record("home", "Return to the authorized zone confirmed");
+          } catch (failure) {
+            if (!awake()) continue;
+            error = failure instanceof Error ? failure.message : String(failure);
+            if (failure instanceof HomeReturnError && failure.retryAt) {
+              nextHomeAttemptAt = failure.retryAt;
+              record("recovery", error);
+            } else {
+              mission.status = "blocked";
+              mission.reason = error;
+              record("failure", error);
+            }
+          } finally {
+            busy = false;
+          }
+        }
+        if (!inZone()) {
+          await delay(1000);
+          continue;
+        }
       }
       if (!active()) {
         preparedPlan = undefined;
@@ -874,6 +898,7 @@ export async function runProfile(profile: Profile) {
           const missingProject = choice.kind === "workshop" &&
             ["house-build", "house-report"].includes(choice.action) && !existsSync(projectFile);
           if (missingProject || (cooldown.get(keyOf(choice)) ?? 0) > Date.now()) {
+            if (missingProject) cooldown.set(keyOf(choice), Date.now() + 120000);
             record("defer", missingProject ? "Requested house project is missing" : "Recently blocked action is cooling down");
             nextPlanAt = Date.now() + 10000;
           } else if (choice.kind === "blocked") {
@@ -910,8 +935,9 @@ export async function runProfile(profile: Profile) {
             const suspended = mission.suspendedTask;
             if (suspended?.plan && suspended.plan.action === choice.decision.action &&
                 suspended.plan.item === choice.decision.item &&
-                suspended.plan.count === choice.decision.count &&
-                suspended.plan.site === choice.decision.site) {
+                (miningOrder([{ ...suspended, status: "running" }]) ||
+                  suspended.plan.count === choice.decision.count &&
+                  suspended.plan.site === choice.decision.site)) {
               mission.task = { ...suspended, status: "running", failures: 0, unchanged: 0, error: undefined };
               mission.suspendedTask = undefined;
             } else {
@@ -1093,7 +1119,7 @@ export async function runProfile(profile: Profile) {
     }
     db?.db.close();
     rmSync(path, { force: true });
-    process.off("SIGINT", requestStop);
-    process.off("SIGTERM", requestStop);
+    process.off("SIGINT", onInterrupt);
+    process.off("SIGTERM", onTerminate);
   }
 }

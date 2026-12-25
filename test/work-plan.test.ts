@@ -7,7 +7,17 @@ import {
   type MineTrip,
   type WorkshopWork,
 } from "../src/work-plan.ts";
-import { parseMissionChoice } from "../src/mission.ts";
+import { missionWorkshopActions, parseMissionChoice } from "../src/mission.ts";
+
+test("the planner only offers imported-build commands for a configured project", () => {
+  for (const project of [undefined, { kind: "designed" }]) {
+    const actions = missionWorkshopActions(project);
+    assert.ok(actions.includes("house"));
+    assert.ok(!actions.includes("house-build"));
+    assert.ok(!actions.includes("house-report"));
+  }
+  assert.ok(missionWorkshopActions({ kind: "configured" }).includes("house-build"));
+});
 
 test("elapsed slices do not finish work and renewed progress cancels a stall", () => {
   const work: WorkshopWork = {

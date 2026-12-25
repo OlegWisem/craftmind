@@ -9,6 +9,7 @@ import { sendLive } from "../src/live-control.ts";
 import type { FarmPass } from "../src/work-plan.ts";
 
 const directory = process.argv[2];
+const nightBlockers = process.argv.includes("--night-blockers");
 assert.match(directory, /^\/tmp\/atlas\.[a-zA-Z0-9]+$/);
 const entry = resolve("src/main.ts");
 const profile = "dispatch";
@@ -55,6 +56,13 @@ writeFileSync(
   }),
 );
 const provider = resolve(directory, "dispatch-provider.mjs");
+const adapter = resolve(directory, "dispatch-adapter.mjs");
+const homeEnabled = resolve(directory, "enable-fixture-home");
+if (nightBlockers)
+  writeFileSync(adapter, `import { existsSync } from "node:fs";
+    export default { id: "fixture", get homeCommand() {
+      return existsSync(${JSON.stringify(homeEnabled)}) ? "/craftmind-fixture-home" : undefined;
+    }};`);
 writeFileSync(
   provider,
   `
@@ -63,10 +71,11 @@ writeFileSync(
     const input = JSON.parse(prompt.slice(prompt.lastIndexOf("Observations: ") + 14));
     await import("node:timers/promises").then(({setTimeout}) => setTimeout(800, null, {signal}));
     if (input.goal.startsWith("Collect")) {
-      if (input.inventory.raw_iron >= 3)
+      const count = input.goal.includes("eight") ? 8 : 2;
+      if (count === 2 && input.inventory.raw_iron >= 3)
         return {message: JSON.stringify({kind:"complete",reason:"Three iron ore verified",inventory:{item:"raw_iron",count:3}})};
       return {message: JSON.stringify({kind:"task",reason:"Collect two more iron ore",decision:{
-        action:"collect", item:"raw_iron", count:2, wood:"jungle", width:5, length:5, roof:"flat", site:0,
+        action:"collect", item:"raw_iron", count, wood:"jungle", width:5, length:5, roof:"flat", site:0,
         radius:32, reason:"Mine two additional ore", proposal:"", message:"",
       }})};
     }
@@ -90,6 +99,7 @@ writeFileSync(
       adapter: "vanilla",
     },
     ai: { kind: "module", model: "fixture", path: provider },
+    adapterModule: nightBlockers ? adapter : undefined,
     goal: "Harvest the wheat, replant, bake and store excess bread",
     priorities: [],
     mode: "homestead",
@@ -105,7 +115,8 @@ command(
   "fill 0 -42 0 4 -42 6 jungle_planks",
   "fill -8 -42 -1 -3 -42 5 stone",
   "fill -7 -42 0 -4 -42 4 farmland[moisture=7]",
-  ...plots.map((p) => "setblock " + p.join(" ") + " wheat[age=7]"),
+  ...plots.map((p, index) => "setblock " + p.join(" ") +
+    (nightBlockers && index >= 3 ? " wheat[age=0]" : " wheat[age=7]")),
   "setblock 2 -41 0 jungle_door[half=lower]",
   "setblock 2 -40 0 jungle_door[half=upper]",
   "setblock 1 -41 2 crafting_table",
@@ -147,15 +158,12 @@ const player = mf.createBot({
   version: "26.1",
   username: "LabFarmer",
 });
-try {
-  await new Promise<void>((ok, fail) => {
-    player.once("spawn", ok);
-    player.once("error", fail);
-  });
+async function verifyDispatch() {
   const first = start();
   await until(() => output.includes("READY "), "runner ready");
   command(
     "tp DispatchBot 2.5 -41 2.5",
+    "gamemode spectator LabFarmer",
     "tp LabFarmer -8.5 -42 -1.5",
     "give DispatchBot wheat_seeds 64",
     "give DispatchBot bread 8",
@@ -262,6 +270,86 @@ try {
   assert.equal(afterDeath.graveRecovery, undefined);
   assert.ok(!output.slice(diedAt).includes("HOME_TELEPORT"));
   console.log("GRAVE_RECOVERY_OK", afterDeath.inventory.raw_iron, afterDeath.inventory.gold_ingot);
+}
+
+async function verifyNightBlockers() {
+  const status = async () => {
+    const reply = await sendLive(control, "__state", 5000);
+    assert.ok(reply.ok);
+    return reply.state as {
+      status: string;
+      task?: { target?: number };
+      suspendedTask?: { target?: number };
+      reason?: string;
+      history: { result: string }[];
+      position: [number, number, number];
+      inventory: Record<string, number>;
+    };
+  };
+  const fullChest = Array.from({ length: 27 }, (_, slot) =>
+    `{Slot:${slot}b,id:"minecraft:stone",count:64}`).join(",");
+  command(
+    "time set noon",
+    ...[1, 3].map((x) => `data merge block ${x} -41 5 {Items:[${fullChest}]}`),
+  );
+  await delay(300);
+  start();
+  await until(() => output.includes("READY "), "runner ready for full pantry");
+  command("give DispatchBot bread 8", "give DispatchBot wheat_seeds 16");
+  await until(() => output.includes("kept 1 surplus bread"),
+    "completed farm pass despite full chests", 45000);
+  assert.equal(checkpoint(), undefined);
+  assert.equal((await status()).inventory.bread, 9);
+  console.log("PANTRY_DEFER_OK");
+
+  assert.ok((await sendLive(control, "halt", 5000)).ok);
+  command(
+    "fill 18 -59 -4 24 -48 4 bedrock",
+    "fill 20 -55 -1 22 -53 1 air",
+    "tp DispatchBot 21.5 -55 0.5",
+    "give DispatchBot raw_iron 3",
+    "give DispatchBot torch 32",
+    "give DispatchBot stone_pickaxe 3",
+  );
+  await delay(800);
+  const mineStart = output.length;
+  await until(async () =>
+    (await sendLive(control, "task Collect eight additional raw iron", 5000)).ok, "start sealed-mine task");
+  await until(() => output.slice(mineStart).includes("No confirmed path from the mine to the surface"),
+    "sealed mine recognized", 45000);
+  const mineState = JSON.parse(readFileSync(homeFile, "utf8"));
+  assert.equal(mineState.blockedMineAreas.length, 1);
+  const mine = await status();
+  assert.equal((mine.task ?? mine.suspendedTask)?.target, 11);
+  assert.equal(mine.inventory.raw_iron, 3);
+  console.log("MINE_EXIT_BLOCK_OK");
+
+  assert.ok((await sendLive(control, "halt", 5000)).ok);
+  command("tp DispatchBot 1500.5 -59 0.5");
+  await until(async () => (await status()).position[0] === 1500, "position outside the authorized zone");
+  writeFileSync(homeEnabled, "");
+  const homeStart = output.length;
+  assert.ok((await sendLive(control, "resume", 5000)).ok);
+  await until(async () => (await status()).reason === "Home transfer blocked after two unconfirmed attempts",
+    "runner blocks after bounded home attempts", 50000);
+  await delay(1500);
+  assert.equal((output.slice(homeStart).match(/^HOME_TELEPORT .*outside authorized zone$/gm) ?? []).length, 2);
+  const resumeAt = output.length;
+  assert.ok((await sendLive(control, "resume", 5000)).ok);
+  await until(() => output.slice(resumeAt).includes("outside authorized zone"), "manual home retry");
+  command("tp DispatchBot 2.5 -41 2.5");
+  await until(async () => (await status()).history.some(
+    ({ result }) => result === "Return to the authorized zone confirmed"), "authorized-zone recovery");
+  console.log("HOME_RETURN_LIMIT_OK");
+}
+
+try {
+  await new Promise<void>((ok, fail) => {
+    player.once("spawn", ok);
+    player.once("error", fail);
+  });
+  if (nightBlockers) await verifyNightBlockers();
+  else await verifyDispatch();
 } catch (error) {
   console.error(output.slice(-14000));
   throw error;
