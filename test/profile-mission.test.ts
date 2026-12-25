@@ -37,6 +37,30 @@ test("profiles require a user goal, model, and explicit permissions", () => {
   assert.throws(() => profilePath("../other"));
   assert.ok(profilePath("one") !== profilePath("two"));
 });
+test("optional browser viewer settings are validated", () => {
+  assert.equal(
+    validateProfile({
+      ...sample,
+      viewer: { port: 3007, host: "127.0.0.1", firstPerson: true, viewDistance: 6 },
+    }).viewer?.port,
+    3007,
+  );
+  for (const viewer of [
+    null,
+    [],
+    { port: 0 },
+    { port: 70000 },
+    { host: " " },
+    { firstPerson: "yes" },
+    { viewDistance: 0 },
+    { viewDistance: 17 },
+  ])
+    assert.throws(
+      () => validateProfile({ ...sample, viewer: viewer as never }),
+      /Invalid viewer settings/,
+    );
+});
+
 test("a shared profile may begin with verified random travel and a bounded landing zone", () => {
   const shared: Profile = {
     ...sample,

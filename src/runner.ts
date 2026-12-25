@@ -1,5 +1,6 @@
 import { surfaceAt } from "./survey.ts";
 import { plannedHouse, plannedHouseEvidence } from "./house-plot.ts";
+import type { Server } from "node:http";
 import mf from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -108,6 +109,8 @@ export async function runProfile(profile: Profile) {
   }
   writeFileSync(path, String(process.pid), { flag: "wx", mode: 0o600 });
   let bot: mf.Bot | undefined;
+  let viewerServer: Server | undefined;
+  let viewerUrl = "";
   let control: Awaited<ReturnType<typeof serveLive>> | undefined;
   let db: Store | undefined;
   let shutdown = false;
@@ -268,6 +271,7 @@ export async function runProfile(profile: Profile) {
       stored: currentHome?.life.inventoryKnown ? currentHome.life.bank : undefined,
       error,
       ai: advisor.status(),
+      viewer: viewerUrl || undefined,
     });
     control = await serveLive(runtimePath("control"), (command) => {
       if (command === "__state") return { ok: true, state: state() };
@@ -341,6 +345,60 @@ export async function runProfile(profile: Profile) {
       );
     await b.waitForChunksToLoad();
     connected = true;
+    if (profile.viewer) {
+      try {
+        const moduleName = "prismarine-viewer";
+        type ViewerStart = (
+          bot: mf.Bot,
+          settings: {
+            port?: number;
+            host?: string;
+            firstPerson?: boolean;
+            viewDistance?: number;
+          },
+        ) => Server;
+        const loaded = (await import(moduleName)) as {
+          mineflayer?: ViewerStart;
+          default?: { mineflayer?: ViewerStart };
+        };
+        const startViewer = loaded.mineflayer ?? loaded.default?.mineflayer;
+        if (typeof startViewer !== "function")
+          throw Error("prismarine-viewer is unavailable");
+        const host = profile.viewer.host ?? "127.0.0.1";
+        const port = profile.viewer.port ?? 3007;
+        const firstPerson = profile.viewer.firstPerson ?? true;
+        const viewDistance = profile.viewer.viewDistance ?? 6;
+        const server = startViewer(b, {
+          port,
+          host,
+          firstPerson,
+          viewDistance,
+        });
+        viewerServer = server;
+        await new Promise<void>((resolve, reject) => {
+          if (server.listening) return resolve();
+          const onError = (e: Error) => reject(e);
+          server.once("error", onError);
+          server.once("listening", () => {
+            server.off("error", onError);
+            resolve();
+          });
+        });
+        server.on("error", (e) => console.error("VIEWER_ERROR", e.message));
+        viewerUrl = `http://${host.includes(":") ? `[${host}]` : host}:${port}/`;
+        console.log(
+          "VIEWER",
+          JSON.stringify({ url: viewerUrl, firstPerson, viewDistance }),
+        );
+      } catch (e) {
+        console.error(
+          "VIEWER_ERROR",
+          e instanceof Error ? e.message : String(e),
+        );
+        if (viewerServer?.listening) viewerServer.close();
+        viewerServer = undefined;
+      }
+    }
     const savedZone = db.get<Zone | undefined>("zone", undefined);
     if (
       profile.server.randomTravel &&
@@ -1114,6 +1172,11 @@ export async function runProfile(profile: Profile) {
     recoveryController?.abort();
     control?.close();
     if (bot) {
+      const closeViewer = (
+        bot as unknown as { viewer?: { close?: () => void } }
+      ).viewer?.close;
+      if (closeViewer) closeViewer();
+      else if (viewerServer?.listening) viewerServer.close();
       stop(bot);
       bot.quit();
     }

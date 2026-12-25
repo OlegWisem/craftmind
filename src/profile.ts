@@ -22,6 +22,12 @@ export type Profile = {
   priorities: string[];
   ai: AIConfig;
   chat: boolean;
+  viewer?: {
+    port?: number;
+    host?: string;
+    firstPerson?: boolean;
+    viewDistance?: number;
+  };
   progression?: "basic" | "iron" | "diamond";
   autoRespawn?: boolean;
   adapterModule?: string;
@@ -129,6 +135,24 @@ export function validateProfile(p: Profile) {
     throw Error("AI module path required");
   if (!["tasks", "homestead"].includes(p.mode) || typeof p.chat !== "boolean")
     throw Error("Invalid mode or chat setting");
+  if (p.viewer !== undefined) {
+    const v = p.viewer;
+    if (
+      !v ||
+      typeof v !== "object" ||
+      Array.isArray(v) ||
+      (v.port !== undefined &&
+        (!Number.isInteger(v.port) || v.port < 1 || v.port > 65535)) ||
+      (v.host !== undefined &&
+        (typeof v.host !== "string" || !v.host.trim())) ||
+      (v.firstPerson !== undefined && typeof v.firstPerson !== "boolean") ||
+      (v.viewDistance !== undefined &&
+        (!Number.isInteger(v.viewDistance) ||
+          v.viewDistance < 1 ||
+          v.viewDistance > 16))
+    )
+      throw Error("Invalid viewer settings");
+  }
   if (p.progression && !["basic", "iron", "diamond"].includes(p.progression))
     throw Error("Invalid equipment progression");
   if (!p.privateWorld && !p.zone && !p.server.randomTravel)
