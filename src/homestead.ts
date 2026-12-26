@@ -2200,7 +2200,11 @@ export class HomesteadBot {
             try {
               await this.bed();
             } catch (error) {
-              if (retreat || this.halted || !(await this.retryBedSource(error, home, sk)))
+              if (
+                retreat ||
+                this.halted ||
+                !(await this.retryBedSource(error, home, sk, false))
+              )
                 throw error;
               // The walls need not wait for a sheep or wool trip.
               continue;
@@ -2386,15 +2390,21 @@ export class HomesteadBot {
       error instanceof Error ? error.message : String(error),
     );
   }
-  private async retryBedSource(error: unknown, home: Home, sk: Skills) {
+  private async retryBedSource(
+    error: unknown,
+    home: Home,
+    sk: Skills,
+    allowSearch = true,
+  ) {
     if (!this.isBedSourceError(error)) return false;
     console.log("BED_SOURCE_RETRY", String(error).slice(0, 160));
-    if (/No sheep found/.test(String(error))) {
+    if (allowSearch && /No sheep found/.test(String(error))) {
       try { await this.seekSheep(home, sk); } catch (seekError) {
         console.log("BED_SHEEP_SEARCH_FAILED", String(seekError).slice(0, 140));
       }
     }
-    this.bedRetry = Date.now() + 15000;
+    // While walls remain, do not let a wool trip starve construction.
+    this.bedRetry = Date.now() + (allowSearch ? 15000 : 45000);
     return true;
   }
   sheepSearch = 0;
