@@ -857,7 +857,7 @@ export class Skills {
     );
   }
   private async collectInner(item: string, exposedOnly = false) {
-    if (item === "white_wool") { await this.gatherWool(); return; }
+    if (item === "white_wool") { await this.gatherWool("white_wool"); return; }
     const b = this.b,
       here = b.entity.position;
     if (
@@ -1951,7 +1951,7 @@ export class Skills {
     }
     return counts;
   }
-  async gatherWool() {
+  async gatherWool(requiredColor?: string) {
     return this.withControl("use", "gather-wool", async () => {
     this.check();
     const b = this.b;
@@ -2052,6 +2052,10 @@ export class Skills {
     await delay(500);
     const after = this.woolCounts();
     const gained = Object.keys({ ...before, ...after }).filter((name) => (after[name] ?? 0) > (before[name] ?? 0));
+    if (requiredColor && (after[requiredColor] ?? 0) <= (before[requiredColor] ?? 0))
+      throw Error(
+        `No ${requiredColor === "white_wool" ? "white wool" : requiredColor.replaceAll("_", " ")} collected`,
+      );
     if (!gained.length) throw Error("No wool collected");
     console.log(
       "WOOL_GATHERED",
@@ -2139,7 +2143,7 @@ export class Skills {
     });
   }
   private async craftInner(name: string): Promise<void> {
-    if (name === "white_wool") { await this.gatherWool(); return; }
+    if (name === "white_wool") { await this.gatherWool("white_wool"); return; }
     const b = this.b;
     const info = b.registry.itemsByName[name];
     if (!info)

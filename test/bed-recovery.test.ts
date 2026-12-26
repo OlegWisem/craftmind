@@ -373,3 +373,88 @@ test("mixed wool with no matching sheep can all be dyed to a gathered dye color"
     },
   );
 });
+
+function woolRequestFixture(dropName: string) {
+  const counts: Record<string, number> = {};
+  const add = (name: string, count = 1) => {
+    counts[name] = (counts[name] ?? 0) + count;
+  };
+  const sheep: Record<string, any> = {
+    id: 1,
+    name: "sheep",
+    isValid: true,
+    position: new Vec3(2, 64, 0),
+  };
+  const entities: Record<number, Record<string, any>> = { 1: sheep };
+  const bot: Record<string, any> = {
+    entity: { position: new Vec3(0, 64, 0) },
+    health: 20,
+    food: 20,
+    time: { timeOfDay: 6000 },
+    inventory: {
+      items: () =>
+        Object.entries(counts)
+          .filter(([, count]) => count > 0)
+          .map(([name, count]) => ({ name, count })),
+      slots: [],
+      emptySlotCount: () => 20,
+    },
+    entities,
+    nearestEntity: (match: (entity: any) => boolean) =>
+      Object.values(entities).sort(
+        (a, b) =>
+          a.position.distanceTo(bot.entity.position) -
+          b.position.distanceTo(bot.entity.position),
+      ).find(match),
+    attack: (target: Record<string, any>) => {
+      target.isValid = false;
+      entities[2] = {
+        id: 2,
+        name: "item",
+        isValid: true,
+        position: target.position.clone(),
+        getDroppedItem: () => ({ name: dropName, count: 1 }),
+      };
+    },
+    equip: async () => {},
+    lookAt: async () => {},
+  };
+  const skill = Object.create(Skills.prototype) as Skills;
+  Object.assign(skill, {
+    b: bot as unknown as Bot,
+    z: zone,
+    guard: () => true,
+    read: () => "air",
+    count: (name: string) => counts[name] ?? 0,
+    threat: () => false,
+    check: () => {},
+    skipped: new Map<string, number>(),
+    radius: 12,
+    wood: "oak",
+    go: async () => {
+      const drop = entities[2];
+      if (drop?.isValid) {
+        drop.isValid = false;
+        add(dropName, 1);
+        delete entities[2];
+      }
+    },
+  });
+  return { counts, skill };
+}
+
+test("explicit white_wool request rejects colored wool while bed gathering still accepts it", async () => {
+  const gray = woolRequestFixture("gray_wool");
+  await assert.rejects(
+    () => gray.skill.collect("white_wool"),
+    /No white wool collected/,
+  );
+  assert.equal(gray.counts.white_wool ?? 0, 0);
+  assert.equal(gray.counts.gray_wool, 1);
+  const bedGray = woolRequestFixture("gray_wool");
+  await bedGray.skill.gatherWool();
+  assert.equal(bedGray.counts.gray_wool, 1);
+  const white = woolRequestFixture("white_wool");
+  await white.skill.collect("white_wool");
+  assert.equal(white.counts.white_wool, 1);
+});
