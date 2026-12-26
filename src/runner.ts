@@ -34,7 +34,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { configureProvider, makeProvider } from "./ai-provider.ts";
 import { Advisor } from "./advisor.ts";
 import { localPlan } from "./brain.ts";
-import { completionEvidence } from "./completion.ts";
+import { completionEvidence, type CompletionRecord } from "./completion.ts";
 import { HomeReturnError, HomesteadBot } from "./homestead.ts";
 import { ChatMemory } from "./chat-memory.ts";
 import { Courtesy } from "./courtesy.ts";
@@ -261,8 +261,17 @@ export async function runProfile(profile: Profile) {
     db.set("configuredGoal", profile.goal);
     db.set("mission", mission);
     const save = () => db!.set("mission", mission);
-    const record = (action: string, result: string) => {
-      mission!.history.push({ action, result: result.slice(0, 500) });
+    const record = (
+      action: string,
+      result: string,
+      meta?: Partial<Pick<CompletionRecord, "plan" | "target" | "progress" | "taskStatus">>,
+    ) => {
+      mission!.history.push({
+        action,
+        result: result.slice(0, 500),
+        goal: mission!.goal,
+        ...(meta ?? {}),
+      });
       mission!.history = mission!.history.slice(-32);
       save();
       db!.log(action, result);
@@ -857,10 +866,20 @@ export async function runProfile(profile: Profile) {
       const snapshot = planContext();
       const direct = localPlan(snapshot.goal);
       if (direct) {
-        const receipt = mission!.history.find(({ action, result }) =>
-          action === direct.action && result.startsWith("Verified completion:"));
-        if (receipt) {
-          preparedPlan = { kind: "complete", reason: receipt.result };
+        const evidence = completionEvidence(
+          { reason: direct.reason },
+          mission!.goal,
+          mission!.history,
+          inventory(b),
+          { plan: direct },
+        );
+        if (evidence.confirmed) {
+          const receipt = [...mission!.history].reverse().find(({ result }) =>
+            result.startsWith("Verified completion:"));
+          preparedPlan = {
+            kind: "complete",
+            reason: receipt?.result ?? `Verified completion: ${evidence.detail}`,
+          };
           setPlannerState("deferred/backoff", { cause: "local-complete" });
           return;
         }
@@ -1452,6 +1471,7 @@ export async function runProfile(profile: Profile) {
               mission.goal,
               mission.history,
               inventory(b),
+              { plan: localPlan(mission.goal) },
             );
             if (confirmation.confirmed) {
               mission.status = "complete";
@@ -1539,7 +1559,9 @@ export async function runProfile(profile: Profile) {
           if (mission.history.at(-1)?.result !== detail) record(work.action, detail);
           else save();
           if (result.status === "complete" && !["house-report", "survey", "light-home", "pickup"].includes(work.action))
-            record(work.action, `Verified completion: ${result.detail}`);
+            record(work.action, `Verified completion: ${result.detail}`, {
+              taskStatus: "done",
+            });
           if (result.status === "progress" || result.status === "complete") {
             error = "";
             workFailures = 0;
@@ -1567,7 +1589,12 @@ export async function runProfile(profile: Profile) {
           await workshop(home, ["auto", "60"], floor, { job: task, save });
           if (!active()) continue;
           if (task.status === "done") {
-            record(actionInFlight, `Verified completion: ${task.progress}`);
+            record(actionInFlight, `Verified completion: ${task.progress}`, {
+              plan: task.plan,
+              target: task.target,
+              progress: task.progress,
+              taskStatus: "done",
+            });
             mission.task = undefined;
           } else if (task.status === "blocked") {
             cooldown.set(keyOf({ kind: "task", decision: task.plan!, reason: task.goal }), Date.now() + 120000);
@@ -1629,6 +1656,12 @@ export async function runProfile(profile: Profile) {
             record(
               task.plan!.action,
               `Verified completion: ${task.progress ?? task.goal}`,
+              {
+                plan: task.plan,
+                target: task.target,
+                progress: task.progress,
+                taskStatus: "done",
+              },
             );
             mission.task = undefined;
           } else if (task.unchanged >= 8) {

@@ -6,6 +6,7 @@ import {
   type Decision,
 } from "./brain.ts";
 import type { Job } from "./store.ts";
+import type { CompletionRecord } from "./completion.ts";
 import type { WorkshopWork } from "./work-plan.ts";
 import {
   SkillRegistry,
@@ -54,7 +55,7 @@ export type Mission = {
   task?: Job;
   suspendedTask?: Job;
   work?: WorkshopWork;
-  history: { action: string; result: string }[];
+  history: CompletionRecord[];
   reason?: string;
   calls: number[];
   lastSkill?: SkillRunRecord;

@@ -74,3 +74,132 @@ test("a stale non-verified latest record or missing receipt does not complete", 
     false,
   );
 });
+
+test("bread stock cannot complete a Russian tower-building goal", () => {
+  const goal = "построить каменную башню";
+  for (const choice of [
+    { reason: "Bread is ready", inventory: { item: "bread", count: 3 } },
+    { reason: "Stock is ready", inventory: { item: "stone", count: 3 } },
+  ]) {
+    assert.equal(
+      completionEvidence(choice, goal, [], { bread: 3, stone: 3 }).confirmed,
+      false,
+      "build goal requires a verified building result, not inventory",
+    );
+  }
+});
+
+test("a stone-cutting report cannot complete a Russian tower-building goal", () => {
+  const goal = "построить каменную башню";
+  const cut = {
+    action: "skill:cut_stone",
+    result: "Verified completion: cut 2 stone bricks from stone",
+    goal,
+  };
+  assert.equal(
+    completionEvidence({ reason: "Stone was cut" }, goal, [cut], {}).confirmed,
+    false,
+  );
+  assert.equal(
+    completionEvidence(
+      { reason: "Tower verified" },
+      "Build a stone watchtower",
+      [{ ...cut, goal: "Build a stone watchtower" }],
+      {},
+    ).confirmed,
+    false,
+  );
+});
+
+test("a verified building result completes a tower-building goal", () => {
+  const goal = "построить каменную башню";
+  const built = {
+    action: "build",
+    result: "Verified completion: 25/25 blocks",
+    goal,
+  };
+  assert.equal(
+    completionEvidence({ reason: "Tower complete" }, goal, [built], {}).confirmed,
+    true,
+  );
+});
+
+test("Russian mining command completes from structured local plan and task evidence", async () => {
+  const { localPlan } = await import("../src/brain.ts");
+  const goal = "добудь 3 железной руды";
+  const plan = localPlan(goal)!;
+  assert.equal(plan.action, "collect");
+  assert.equal(plan.item, "raw_iron");
+  assert.equal(plan.count, 3);
+  const history = [
+    {
+      action: "collect",
+      result: "Verified completion: 3/3 raw_iron",
+      goal,
+      plan,
+      target: 3,
+      progress: "3/3 raw_iron",
+      taskStatus: "done" as const,
+    },
+  ];
+  assert.equal(
+    completionEvidence({ reason: "Iron collected" }, goal, history, { raw_iron: 3 }, {
+      plan,
+      task: {
+        goal,
+        status: "done",
+        plan,
+        target: 3,
+        progress: "3/3 raw_iron",
+      },
+    }).confirmed,
+    true,
+  );
+  assert.equal(
+    completionEvidence({ reason: "Iron collected" }, goal, history, { raw_iron: 3 }).confirmed,
+    true,
+    "the local plan alone is sufficient to interpret the command",
+  );
+});
+
+test("a verified confirmation from a previous goal cannot complete the current goal", async () => {
+  const { localPlan } = await import("../src/brain.ts");
+  const goal = "добудь 3 железной руды";
+  const plan = localPlan(goal)!;
+  assert.equal(
+    completionEvidence(
+      { reason: "Iron collected" },
+      goal,
+      [
+        {
+          action: "collect",
+          result: "Verified completion: 3/3 raw_iron",
+          goal: "добудь 2 железной руды",
+          plan: { ...plan, count: 2 },
+          target: 3,
+          progress: "3/3 raw_iron",
+          taskStatus: "done",
+        },
+      ],
+      { raw_iron: 3 },
+      { plan },
+    ).confirmed,
+    false,
+  );
+  const tower = "построить каменную башню";
+  assert.equal(
+    completionEvidence(
+      { reason: "Tower complete" },
+      tower,
+      [
+        {
+          action: "build",
+          result: "Verified completion: 25/25 blocks",
+          goal: "построить деревянную хижину",
+        },
+      ],
+      {},
+    ).confirmed,
+    false,
+  );
+});
