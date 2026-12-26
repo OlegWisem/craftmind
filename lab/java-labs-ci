@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Sequential Java lab runner used locally and by the manual Java Labs workflow.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project="$PWD"
+mode="${1:-short}"
+case "$mode" in
+  short|long|team) ;;
+  *) echo "Usage: bash lab/java-labs-ci <short|long|team>" >&2; exit 2 ;;
+esac
+
+missing=()
+for path in state/server/server.jar state/server/versions state/server/libraries state/server/eula.txt state/server/server.properties; do
+  [[ -e "$path" ]] || missing+=("$path")
+done
+if [[ -e state/server/eula.txt ]] && ! grep -q '^eula=true' state/server/eula.txt; then
+  missing+=("state/server/eula.txt (set eula=true after accepting the EULA)")
+fi
+command -v java >/dev/null 2>&1 || missing+=("java runtime")
+if command -v node >/dev/null 2>&1; then
+  node_version="$(node --version)"
+  [[ "$node_version" == v26.* ]] || missing+=("Node.js 26 (found $node_version)")
+else
+  missing+=("node runtime (Node.js 26)")
+  node_version="missing"
+fi
+java_version="$(java -version 2>&1 | head -n 1 || true)"
+if (( ${#missing[@]} > 0 )); then
+  echo "MISSING_PREREQUISITE: ${missing[*]}" >&2
+  exit 2
+fi
+
+work="$(mktemp -d /tmp/craftmind-java-ci.XXXXXXXX)"
+cleanup(){ rm -rf "$work"; }
+trap cleanup EXIT
+results="$work/results.jsonl"
+: > "$results"
+failed=0
+
+record_case() {
+  local name="$1" limit="$2" status="$3" log="$4"
+  shift 4
+  CASE_NAME="$name" CASE_LIMIT="$limit" CASE_STATUS="$status" CASE_LOG="$log" \
+  CASE_COMMAND="$*" RESULTS_FILE="$results" node - <<'NODE'
+const fs = require("node:fs");
+const log = fs.existsSync(process.env.CASE_LOG) ? fs.readFileSync(process.env.CASE_LOG, "utf8") : "";
+const lines = log.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+const wanted = lines.filter((line) =>
+  /^(NATURAL_RESULT|NATURAL_OK|NATURAL_STRICT_OK|NATURAL_SURVIVAL_OK|OPEN_PASSAGE_OK|LADDER_OK|FARM_|WORK_DISPATCH_OK|GRAVE_RECOVERY_OK|PLANNER_|STATION_OK|SUMMARY|RESULT |MISSING_PREREQUISITE|Error:)/.test(line),
+);
+const selected = (wanted.length ? wanted : lines).slice(-10).map((line) =>
+  line.length > 700 ? line.slice(0, 700) + "..." : line,
+);
+const status = Number(process.env.CASE_STATUS);
+const result = {
+  name: process.env.CASE_NAME,
+  command: process.env.CASE_COMMAND,
+  timeoutSeconds: Number(process.env.CASE_LIMIT),
+  exitCode: status,
+  passed: status === 0,
+  reason: status === 0 ? undefined : status === 124 ? "timeout" : `exit ${status}`,
+  results: selected,
+};
+fs.appendFileSync(process.env.RESULTS_FILE, JSON.stringify(result) + "\n");
+console.log("LAB_CASE", JSON.stringify(result));
+NODE
+  if [[ "$status" -ne 0 ]]; then failed=1; fi
+}
+
+run_case() {
+  local name="$1" limit="$2"
+  shift 2
+  local log="$work/$name.log"
+  echo "LAB_CASE_START $name $*"
+  set +e
+  timeout --signal=TERM --kill-after=20 "$limit" "$@" >"$log" 2>&1
+  local status=$?
+  set -e
+  record_case "$name" "$limit" "$status" "$log" "$@"
+}
+
+if [[ "$mode" == "short" ]]; then
+  run_case house-navigation 360 bash lab/workshop-check --only --house-navigation
+  run_case work-dispatch 360 bash lab/workshop-check --only --work-dispatch
+  run_case natural-smoke 480 env NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
+  run_case planner-recovery 480 env LAB_TIMEOUT=360 bash lab/workshop-check --only --planner-recovery
+  run_case owned-benchmark 480 bash lab/reuse-check
+elif [[ "$mode" == "long" ]]; then
+  run_case strict-cabin 2100 env NATURAL_RESTART_AT=scaffold NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+  run_case natural-hour 5700 env NATURAL_SCENARIO=survival NATURAL_TIMEOUT=5400 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+else
+  run_case team-failover 600 bash lab/multi-bot-check
+fi
+
+MODE="$mode" RESULTS_FILE="$results" PROJECT="$project" NODE_VERSION="$node_version" JAVA_VERSION="$java_version" \
+SEED="${NATURAL_SEED:-1567}" PROVIDER_KIND="${CRAFTMIND_CI_PROVIDER:-fixture/command stub}" node - <<'NODE'
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const results = fs.readFileSync(process.env.RESULTS_FILE, "utf8")
+  .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+let revision = "unknown";
+try {
+  revision = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+    cwd: process.env.PROJECT,
+    encoding: "utf8",
+  }).trim();
+} catch {}
+const summary = {
+  mode: process.env.MODE,
+  revision,
+  minecraft: "26.1",
+  node: process.env.NODE_VERSION,
+  java: process.env.JAVA_VERSION,
+  seed: Number(process.env.SEED),
+  providerKind: process.env.PROVIDER_KIND,
+  passed: results.filter((r) => r.passed).length,
+  failed: results.filter((r) => !r.passed).length,
+  results,
+};
+console.log("LAB_SUMMARY", JSON.stringify(summary));
+process.exitCode = summary.failed ? 1 : 0;
+NODE
+exit "$failed"

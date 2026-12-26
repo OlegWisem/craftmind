@@ -1,0 +1,38 @@
+name: Java labs
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Lab suite to run
+        type: choice
+        required: true
+        default: short
+        options:
+          - short
+          - long
+          - team
+
+permissions:
+  contents: read
+
+concurrency:
+  group: java-labs-${{ inputs.mode }}
+  cancel-in-progress: true
+
+jobs:
+  labs:
+    # Trusted revisions only; configure the protected java-lab environment and
+    # the self-hosted Java/Minecraft runner before dispatching this workflow.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    runs-on: [self-hosted, linux, craftmind-java-lab]
+    environment: java-lab
+    timeout-minutes: ${{ inputs.mode == 'long' && 150 || 35 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - run: bash lab/java-labs-ci "${{ inputs.mode }}"
