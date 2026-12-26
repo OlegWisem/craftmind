@@ -108,3 +108,16 @@ Observed before the bounded run ended:
 - A sustained renewable farm/food cycle was not reached in this run; food came from gathered/hunted natural items. The full unaccelerated completion and food-cycle acceptance item therefore remains open and is recorded in `mission.md`.
 
 The bounded smoke (`NATURAL_TIMEOUT=300 bash lab/natural-check`) passes (`NATURAL_OK`, 2/143 starter-cabin blocks immediately after survey/claim under the fast-exit target) and remains only a quick scout/site/claim/starter-progress check, not a completion claim.
+
+## Reliability implementation pass — 2026-12-26
+
+### Step 0 — Baseline
+
+- Branch: `feat/reliability-plan` created from `a53c228` (`main`).
+- Initial worktree preserved `docs/development/reliability-plan.md` (untracked) and the mission link change in `docs/development/mission.md`; both are included with this baseline record.
+- Toolchain: Node.js `v26.13.1`, OpenJDK `27.0.1.1` (2026-11-17).
+- `npm ci --offline`: installed 206 packages, audited 207 packages, 0 vulnerabilities.
+- `npm run check`: passed (exit 0, `tsc --noEmit`).
+- `npm test`: **615/615** passed, 0 failed/cancelled/skipped (46.9s).
+- Lab prerequisites: `state/server/server.jar`, `versions/`, and `libraries/` are present as authorized symlinks; `eula.txt` contains `eula=true`; `server.properties` is present. `node` bound an isolated loopback listener on `127.0.0.1:25682` (`LISTENER_OK`); no lab listeners were already active on ports 25576/25682/25683/25684.
+- Next task: A1 — reproduce and fix the natural-lab exit predicate and shell timeout expansion before any live long run.

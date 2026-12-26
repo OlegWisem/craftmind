@@ -1,5 +1,7 @@
 # Unattended development mission: build, survive, and adapt
 
+For the next implementation pass, start with the [reliability implementation plan and OpenCode prompt](reliability-plan.md). It sequences the remaining verification work and maps it to the milestones below.
+
 ## Current status and remaining work — 2026-12-26
 
 Latest integrated revision: `main` at `fcee462` plus recipe-cycle/animal-lab fix `6e25f7a` (see [result.md](result.md) for full evidence and reproduction commands).
