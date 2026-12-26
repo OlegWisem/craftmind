@@ -253,6 +253,9 @@ export const CRAFTMIND_CAPABILITIES: Readonly<Record<string, string>> =
     pickup: "Collect a verified dropped item entity",
     craft: "Craft a recipe in inventory or at a verified crafting table",
     smelt: "Load, fuel and collect a verified furnace operation",
+    stonecutter: "Cut a verified stone recipe at a stonecutter with a returned inventory receipt",
+    smithing: "Apply a verified smithing template transformation at a smithing table",
+    brewing: "Brew potions at a verified brewing stand and verify bottle output",
     place: "Place a carried block at a verified support position",
     inspect: "Observe a target block, station or inventory state",
     eat: "Consume a carried food item when safe",
@@ -2132,6 +2135,187 @@ const builtinSkillList: SkillDefinition[] = [
     dependsOn: [],
     safety:
       "Never leave an active furnace unattended at night; keep a safe exit and extinguishing route.",
+  },
+  {
+    id: "cut_stone",
+    version: 1,
+    title: "Cut stone at a stonecutter",
+    description:
+      "Select a verified stonecutter recipe and collect the requested cut stone output.",
+    goal: "cut stone into slabs at a stonecutter",
+    tags: ["stonecutter", "stone", "slab", "cut", "craft", "station"],
+    preconditions: [
+      { kind: "station", station: "stonecutter" },
+      { kind: "inventory", item: "stone", count: 1 },
+    ],
+    steps: [
+      {
+        capability: "stonecutter",
+        params: {
+          station: "stonecutter",
+          input: "stone",
+          output: "stone_slab",
+          count: 2,
+          recipeIndex: 0,
+        },
+        verify:
+          "stonecutter window receipt confirms input consumption and at least two stone_slab outputs",
+        receipt: "stonecutter_output",
+      },
+    ],
+    effects: [
+      {
+        kind: "inventory",
+        item: "stone",
+        delta: -1,
+        description: "Stone input consumed by the stonecutter",
+      },
+      {
+        kind: "inventory",
+        item: "stone_slab",
+        delta: 2,
+        description: "At least two stone slabs collected",
+      },
+      {
+        kind: "world",
+        station: "stonecutter",
+        description: "A verified stonecutter produced the cut stone receipt",
+      },
+    ],
+    verification:
+      "The returned stonecutter receipt matches the requested recipe output and observed inventory delta.",
+    dependsOn: [],
+    safety:
+      "Use only an authorized stonecutter and keep room in the inventory for cut outputs.",
+  },
+  {
+    id: "upgrade_netherite",
+    version: 1,
+    title: "Upgrade gear at a smithing table",
+    description:
+      "Apply a smithing template, diamond base and netherite addition at a verified smithing table.",
+    goal: "upgrade diamond gear to netherite at a smithing table",
+    tags: ["smithing", "table", "netherite", "upgrade", "gear", "craft", "station"],
+    preconditions: [
+      { kind: "station", station: "smithing_table" },
+      {
+        kind: "inventory",
+        item: "netherite_upgrade_smithing_template",
+        count: 1,
+      },
+      { kind: "inventory", item: "diamond_pickaxe", count: 1 },
+      { kind: "inventory", item: "netherite_ingot", count: 1 },
+    ],
+    steps: [
+      {
+        capability: "smithing",
+        params: {
+          station: "smithing_table",
+          template: "netherite_upgrade_smithing_template",
+          base: "diamond_pickaxe",
+          addition: "netherite_ingot",
+          output: "netherite_pickaxe",
+        },
+        verify:
+          "smithing table receipt confirms template/base/addition consumption and netherite_pickaxe output",
+        receipt: "smithing_output",
+      },
+    ],
+    effects: [
+      {
+        kind: "inventory",
+        item: "netherite_upgrade_smithing_template",
+        delta: -1,
+        description: "Smithing template consumed",
+      },
+      {
+        kind: "inventory",
+        item: "diamond_pickaxe",
+        delta: -1,
+        description: "Diamond pickaxe base upgraded",
+      },
+      {
+        kind: "inventory",
+        item: "netherite_ingot",
+        delta: -1,
+        description: "Netherite ingot addition consumed",
+      },
+      {
+        kind: "inventory",
+        item: "netherite_pickaxe",
+        delta: 1,
+        description: "Netherite pickaxe produced",
+      },
+      {
+        kind: "world",
+        station: "smithing_table",
+        description: "A verified smithing table produced the upgrade receipt",
+      },
+    ],
+    verification:
+      "The returned smithing receipt reports matching inputs/output and positive inventory delta.",
+    dependsOn: [],
+    safety:
+      "Verify the template, base and addition before consuming irreversible smithing inputs.",
+  },
+  {
+    id: "brew_potion",
+    version: 1,
+    title: "Brew a potion batch",
+    description:
+      "Brew carried potion bottles with a verified ingredient and output at a brewing stand.",
+    goal: "brew splash potions at a brewing stand",
+    tags: ["brewing", "potion", "stand", "brew", "splash", "station", "craft"],
+    preconditions: [
+      { kind: "station", station: "brewing_stand" },
+      { kind: "inventory", item: "potion", count: 1 },
+      { kind: "inventory", item: "gunpowder", count: 1 },
+    ],
+    steps: [
+      {
+        capability: "brewing",
+        params: {
+          station: "brewing_stand",
+          ingredient: "gunpowder",
+          bottles: ["potion"],
+          output: "splash_potion",
+          fuelItem: "blaze_powder",
+        },
+        verify:
+          "brewing stand receipt confirms ingredient consumption, bottle transformation and splash_potion output",
+        receipt: "brewing_output",
+      },
+    ],
+    effects: [
+      {
+        kind: "inventory",
+        item: "potion",
+        delta: -1,
+        description: "Potion bottle consumed and transformed",
+      },
+      {
+        kind: "inventory",
+        item: "gunpowder",
+        delta: -1,
+        description: "Brewing ingredient consumed",
+      },
+      {
+        kind: "inventory",
+        item: "splash_potion",
+        delta: 1,
+        description: "Splash potion output collected",
+      },
+      {
+        kind: "world",
+        station: "brewing_stand",
+        description: "A verified brewing stand produced the potion receipt",
+      },
+    ],
+    verification:
+      "The returned brewing receipt verifies ingredient consumption, bottle output and fuel handling.",
+    dependsOn: [],
+    safety:
+      "Keep fuel and bottle slots clear and never leave an active brew unattended near hazards.",
   },
   {
     id: "make_bread",

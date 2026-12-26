@@ -1,6 +1,7 @@
 import { choosePick, edible, selectFood } from "./expedition.ts";
 import { durable } from "./survival-policy.ts";
-import { eatOnce } from "./meal.ts";
+import { eatOnce, interruptMeal } from "./meal.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
@@ -30,6 +31,8 @@ import {
 } from "./walk.ts";
 import { unsafeStand } from "./land.ts";
 import {
+  ControlAbortedError,
+  ControlClosedError,
   ControlConflictError,
   ControlStaleError,
   type ControlLease,
@@ -290,58 +293,283 @@ export function stop(b: Bot) {
   b.clearControlStates();
 }
 
-type MoveLeaseState = { lease?: ControlLease };
-const moveLeaseStates = new WeakMap<Bot, MoveLeaseState>();
+type BotLeaseScope = Map<Bot, ControlLease>;
+const leaseScopes = new AsyncLocalStorage<BotLeaseScope>();
 
-/** Run a movement operation under one bot-wide move lease. Nested movement
- * calls on the same bot reuse the outer lease instead of conflicting with it.
- * A guard's preempting attack lease cannot be stolen by ordinary movement. */
+/** The exclusive bot-control lease currently held by the active operation
+ * chain for this bot, if any. Nested helpers call this to reuse the outer
+ * lease instead of conflicting with it. */
+export function currentControlLease(bot: Bot): ControlLease | undefined {
+  return leaseScopes.getStore()?.get(bot);
+}
+
+export type ControlLeaseRequest = {
+  category: string;
+  label?: string;
+  owner?: string;
+  timeoutMs?: number;
+  /** Wording used when this category loses control (defaults to category). */
+  stop?: string;
+};
+
+function stoppedStale(error: ControlStaleError, stop: string) {
+  if (error.message.startsWith(`${stop} stopped:`)) return error;
+  // Keep the stale error type/reason for callers, while including the
+  // ordinary "stopped" wording used by existing catch paths.
+  return new ControlStaleError(`${stop} stopped: ${error.message}`, {
+    reason: error.reason,
+    epoch: error.epoch,
+    lease: error.lease,
+    cause: error,
+  });
+}
+
+/** Run a bot-control operation under one exclusive lease from the shared
+ * supervisor. Nested bot operations in the same async operation chain reuse
+ * the outer lease (and its category/resource), while a separate top-level
+ * operation acquires its own category. No supervisor means no lease. */
+export async function withControlLease<T>(
+  bot: Bot,
+  supervisor: ControlSupervisor | undefined,
+  run: (lease: ControlLease | undefined) => Promise<T>,
+  request: ControlLeaseRequest,
+): Promise<T> {
+  const stop =
+    request.stop ?? (request.category === "move" ? "movement" : request.category);
+  const inherited = leaseScopes.getStore();
+  const existing = inherited?.get(bot);
+  if (existing) {
+    try {
+      existing.check();
+      return await run(existing);
+    } catch (error) {
+      if (error instanceof ControlStaleError) throw stoppedStale(error, stop);
+      throw error;
+    }
+  }
+  if (!supervisor) return run(undefined);
+  let lease: ControlLease;
+  try {
+    lease = supervisor.acquire({
+      owner: request.owner ?? "skills",
+      category: request.category,
+      label: request.label ?? request.category,
+      preempt: false,
+      ...(request.timeoutMs === undefined
+        ? {}
+        : { timeoutMs: request.timeoutMs }),
+    });
+  } catch (error) {
+    if (error instanceof ControlConflictError) {
+      throw new Error(
+        `${stop} stopped: control conflict on ${error.resources.join(", ") || "bot"} owned by ${error.holder}`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  const scope: BotLeaseScope = new Map(inherited ?? []);
+  scope.set(bot, lease);
+  try {
+    lease.check();
+    return await leaseScopes.run(scope, () => run(lease));
+  } catch (error) {
+    if (error instanceof ControlStaleError) throw stoppedStale(error, stop);
+    throw error;
+  } finally {
+    scope.delete(bot);
+    lease.release();
+  }
+}
+
+/** Run an ordinary movement operation under one bot-wide move lease. Nested
+ * movement calls reuse the outer lease instead of conflicting with it. */
 export async function withMoveLease<T>(
   bot: Bot,
   supervisor: ControlSupervisor | undefined,
   run: (lease: ControlLease | undefined) => Promise<T>,
   options: { owner?: string; label?: string } = {},
 ): Promise<T> {
-  let state = moveLeaseStates.get(bot);
-  if (!state) moveLeaseStates.set(bot, (state = {}));
-  if (state.lease?.isCurrent()) return run(state.lease);
-  if (state.lease) state.lease = undefined;
-  if (!supervisor) return run(undefined);
-  let lease: ControlLease;
+  return withControlLease(bot, supervisor, run, {
+    owner: options.owner ?? "skills",
+    category: "move",
+    label: options.label ?? "move",
+    stop: "movement",
+  });
+}
+
+export type LeaseActionCleanup =
+  | "control"
+  | "dig"
+  | "use"
+  | "eat"
+  | "window";
+
+export type LeaseActionOptions<T> = {
+  cleanup?: LeaseActionCleanup;
+  /** Called if an action resolves after its lease was already cancelled. */
+  onLate?: (value: T) => void;
+};
+
+function cleanupBotAction(bot: Bot, kind: LeaseActionCleanup) {
   try {
-    lease = supervisor.acquire({
-      owner: options.owner ?? "skills",
-      category: "move",
-      label: options.label ?? "move",
-      preempt: false,
-    });
-  } catch (error) {
-    if (error instanceof ControlConflictError) {
-      throw new Error(
-        `movement stopped: control conflict on ${error.resources.join(", ") || "bot"} owned by ${error.holder}`,
-        { cause: error },
-      );
+    if (kind === "dig") {
+      if (typeof bot.stopDigging === "function") bot.stopDigging();
+    } else if (kind === "use") {
+      if (typeof (bot as { deactivateItem?: () => void }).deactivateItem === "function")
+        (bot as { deactivateItem: () => void }).deactivateItem();
+    } else if (kind === "eat") {
+      interruptMeal(bot);
+      if (typeof (bot as { deactivateItem?: () => void }).deactivateItem === "function")
+        (bot as { deactivateItem: () => void }).deactivateItem();
+    } else if (kind === "window") {
+      const current = (bot as { currentWindow?: { close?: () => void } }).currentWindow;
+      if (current && typeof (bot as { closeWindow?: (w: unknown) => void }).closeWindow === "function")
+        (bot as { closeWindow: (w: unknown) => void }).closeWindow(current);
+      else current?.close?.();
+      return;
     }
+    if (typeof bot.clearControlStates === "function")
+      bot.clearControlStates();
+  } catch {
+    // Cancellation cleanup is best effort; the stale lease error still wins.
+  }
+}
+
+/** Race one bot action against the active lease's abort signal. Preemption
+ * stops dig/use/window work synchronously and rejects with the stale error. */
+export async function runWithControlLease<T>(
+  bot: Bot,
+  lease: ControlLease | undefined,
+  action: () => T | Promise<T>,
+  options: LeaseActionOptions<T> = {},
+): Promise<T> {
+  if (!lease) return await action();
+  return await new Promise<T>((resolve, reject) => {
+    let done = false;
+    const remove = () =>
+      lease.signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      remove();
+      cleanupBotAction(bot, options.cleanup ?? "control");
+      let failure: unknown;
+      try {
+        lease.check();
+      } catch (error) {
+        failure = error;
+      }
+      reject(
+        failure instanceof Error
+          ? failure
+          : new ControlStaleError("control lease ended", {
+              lease,
+            }),
+      );
+    };
+    if (lease.signal.aborted) {
+      onAbort();
+      return;
+    }
+    lease.signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve()
+      .then(() => {
+        lease.check();
+        return action();
+      })
+      .then(
+        (value) => {
+          if (done) {
+            try {
+              options.onLate?.(value);
+            } catch {}
+            return;
+          }
+          done = true;
+          remove();
+          resolve(value);
+        },
+        (error) => {
+          if (done) return;
+          done = true;
+          remove();
+          reject(error);
+        },
+      );
+  });
+}
+
+/** Run one action under the current operation's bot-control lease. */
+export async function runControlAction<T>(
+  bot: Bot,
+  action: () => T | Promise<T>,
+  options: LeaseActionOptions<T> = {},
+): Promise<T> {
+  return runWithControlLease(bot, currentControlLease(bot), action, options);
+}
+
+/** Acquire one optional shared-resource lease (model/chat) for runner work.
+ * Returns undefined when optional acquisition conflicts or the lease becomes
+ * stale; otherwise releases the lease on every exit. */
+export async function withScopedLease<T>(
+  supervisor: ControlSupervisor | undefined,
+  request: {
+    owner?: string;
+    category: string;
+    label?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    optional?: boolean;
+  },
+  run: (lease: ControlLease | undefined, signal: AbortSignal) => Promise<T>,
+): Promise<T | undefined> {
+  if (!supervisor)
+    return await run(
+      undefined,
+      request.signal ?? new AbortController().signal,
+    );
+  let lease: ControlLease | undefined;
+  try {
+    const options = {
+      owner: request.owner ?? "runner",
+      category: request.category,
+      label: request.label ?? request.category,
+      preempt: false,
+      ...(request.signal ? { signal: request.signal } : {}),
+      ...(request.timeoutMs === undefined
+        ? {}
+        : { timeoutMs: request.timeoutMs }),
+    };
+    lease = request.optional
+      ? supervisor.tryAcquire(options)
+      : supervisor.acquire(options);
+  } catch (error) {
+    if (
+      request.optional &&
+      (error instanceof ControlStaleError ||
+        error instanceof ControlClosedError ||
+        error instanceof ControlAbortedError)
+    )
+      return undefined;
     throw error;
   }
-  state.lease = lease;
+  if (!lease) return undefined;
   try {
     lease.check();
-    return await run(lease);
+    const signal = request.signal
+      ? AbortSignal.any([request.signal, lease.signal])
+      : lease.signal;
+    return await run(lease, signal);
   } catch (error) {
-    if (error instanceof ControlStaleError) {
-      // Keep the stale error type/reason for callers, while including the
-      // ordinary "stopped" wording used by existing movement catch paths.
-      throw new ControlStaleError(`movement stopped: ${error.message}`, {
-        reason: error.reason,
-        epoch: error.epoch,
-        lease: error.lease,
-        cause: error,
-      });
-    }
+    if (
+      error instanceof ControlStaleError ||
+      request.signal?.aborted ||
+      !lease.isCurrent()
+    )
+      return undefined;
     throw error;
   } finally {
-    if (state.lease === lease) state.lease = undefined;
     lease.release();
   }
 }
@@ -411,7 +639,7 @@ export class Skills {
       this.b.game.dimension !== this.z.dimension
     )
       throw Error("outside zone or stopped");
-    moveLeaseStates.get(this.b)?.lease?.check();
+    currentControlLease(this.b)?.check();
   }
   /** Run ordinary movement under this Skills supervisor, reusing an outer move
    * lease for nested calls. */
@@ -420,6 +648,15 @@ export class Skills {
     label = "move",
   ): Promise<T> {
     return withMoveLease(this.b, this.supervisor, run, { label });
+  }
+  /** Run a bot operation under this Skills supervisor, reusing an outer
+   * lease from the same operation chain for nested calls. */
+  withControl<T>(
+    category: string,
+    label: string,
+    run: (lease: ControlLease | undefined) => Promise<T>,
+  ): Promise<T> {
+    return withControlLease(this.b, this.supervisor, run, { category, label });
   }
   /** walkGoal with supervisor lease/signal and the caller's safety check. */
   async walkGoalWithLease(
@@ -513,15 +750,22 @@ export class Skills {
     );
   }
   async eat() {
-    const f = selectFood(this.b);
-    if (f) {
+    return this.withControl("use", "eat", async (lease) => {
+      const f = selectFood(this.b);
+      if (!f) return false;
       const foodBefore = this.b.food;
       const before = this.count(f.name);
-      if (!await eatOnce(this.b, f, () => { this.check(); return true; })) return false;
-      await delay(350);
+      const ate = await runWithControlLease(
+        this.b,
+        lease,
+        () => eatOnce(this.b, f, () => { this.check(); return true; }),
+        { cleanup: "eat" },
+      );
+      if (!ate) return false;
+      await runWithControlLease(this.b, lease, () => delay(350));
+      this.check();
       return this.b.food > foodBefore || this.count(f.name) < before;
-    }
-    return false;
+    });
   }
   async reachable(goal: pf.goals.Goal, dry = false, timeoutMs = 900) {
     const pathfinder = this.b.pathfinder;
@@ -561,6 +805,11 @@ export class Skills {
     return false;
   }
   async collect(item: string, exposedOnly = false) {
+    return this.withControl("dig", "collect", () =>
+      this.collectInner(item, exposedOnly),
+    );
+  }
+  private async collectInner(item: string, exposedOnly = false) {
     if (item === "white_wool") { await this.gatherWool(); return; }
     const b = this.b,
       here = b.entity.position;
@@ -685,7 +934,10 @@ export class Skills {
           : harvestable.find((i) => i.name.endsWith("_axe")) ??
             harvestable[0];
       if (needsPick && !tool) throw Error("better tool required");
-      if (tool) await b.equip(tool, "hand");
+      if (tool)
+        await runControlAction(this.b, () => b.equip(tool, "hand"), {
+          cleanup: "use",
+        });
       this.check();
       if (
         needsPick &&
@@ -696,7 +948,11 @@ export class Skills {
       if (this.read(p) !== block.name) throw Error("block changed");
       const before = this.count(item);
       try {
-        await b.dig(block, true, "raycast");
+        await runControlAction(
+          this.b,
+          () => b.dig(block, true, "raycast"),
+          { cleanup: "dig" },
+        );
       } catch (error) {
         // Mineflayer's raycast face finder rejects a floating log or a block
         // beside an overhang when the exact centre ray grazes a neighbour.
@@ -707,10 +963,16 @@ export class Skills {
           this.read(p) !== block.name
         )
           throw error;
-        await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
+        await runControlAction(
+          this.b,
+          () => b.lookAt(p.offset(0.5, 0.5, 0.5), true),
+          { cleanup: "control" },
+        );
         await delay(120);
         this.check();
-        await b.dig(block, true);
+        await runControlAction(this.b, () => b.dig(block, true), {
+          cleanup: "dig",
+        });
       }
       // dig resolves on the server's block update; give the item entity a
       // few ticks to appear without adding a fixed half-second to every cut.
@@ -799,6 +1061,15 @@ export class Skills {
   // Collect up to `count` of a material, allowing a tool craft or leaf
   // clearing step to return without gain while bounding repeated failures.
   async collectMany(item: string, count: number, exposedOnly = false) {
+    return this.withControl("dig", "collect-many", () =>
+      this.collectManyInner(item, count, exposedOnly),
+    );
+  }
+  private async collectManyInner(
+    item: string,
+    count: number,
+    exposedOnly = false,
+  ) {
     if (!Number.isSafeInteger(count) || count <= 0) return 0;
     const before = this.count(item);
     let failures = 0;
@@ -825,39 +1096,50 @@ export class Skills {
     return gained;
   }
   async clearLeaves(log: string) {
-    const b = this.b;
-    const leaves = log.replace("_log", "_leaves");
-    const id = b.registry.blocksByName[leaves]?.id;
-    const logId = b.registry.blocksByName[log]?.id;
-    if (!id || !logId) return false;
-    const nearest = b.findBlocks({
-      matching: id,
-      maxDistance: 18,
-      count: 8,
-      useExtraInfo: (block) =>
-        inside(this.z.mine, block.position) &&
-        this.canHarvestAt?.(block.position) !== false &&
-        block.getProperties().persistent === false &&
-        (this.skipped.get(block.position.toString()) ?? 0) <= Date.now() &&
-        directions.some((d) => this.read(block.position.plus(d)) === log) &&
-        directions.some((d) => air(this.read(block.position.plus(d)))),
+    return this.withControl("dig", "leaves", async () => {
+      const b = this.b;
+      const leaves = log.replace("_log", "_leaves");
+      const id = b.registry.blocksByName[leaves]?.id;
+      const logId = b.registry.blocksByName[log]?.id;
+      if (!id || !logId) return false;
+      const nearest = b.findBlocks({
+        matching: id,
+        maxDistance: 18,
+        count: 8,
+        useExtraInfo: (block) =>
+          inside(this.z.mine, block.position) &&
+          this.canHarvestAt?.(block.position) !== false &&
+          block.getProperties().persistent === false &&
+          (this.skipped.get(block.position.toString()) ?? 0) <= Date.now() &&
+          directions.some((d) => this.read(block.position.plus(d)) === log) &&
+          directions.some((d) => air(this.read(block.position.plus(d)))),
+      });
+      const target = nearest[0];
+      if (!target) return false;
+      try {
+        await this.approach(target);
+        this.check();
+        const block = b.blockAt(target);
+        if (block?.name !== leaves || block.getProperties().persistent !== false)
+          return false;
+        await runControlAction(
+          this.b,
+          () => b.dig(block, true, "raycast"),
+          { cleanup: "dig" },
+        );
+        return true;
+      } catch (e) {
+        this.skipped.set(target.toString(), Date.now() + 60000);
+        throw e;
+      }
     });
-    const target = nearest[0];
-    if (!target) return false;
-    try {
-      await this.approach(target);
-      this.check();
-      const block = b.blockAt(target);
-      if (block?.name !== leaves || block.getProperties().persistent !== false)
-        return false;
-      await b.dig(block, true, "raycast");
-      return true;
-    } catch (e) {
-      this.skipped.set(target.toString(), Date.now() + 60000);
-      throw e;
-    }
   }
   async place(p: Vec3, name: string, expected = name) {
+    return this.withControl("use", "place", () =>
+      this.placeInner(p, name, expected),
+    );
+  }
+  private async placeInner(p: Vec3, name: string, expected = name) {
     const b = this.b;
     if (
       this.canChange?.(p) === false ||
@@ -935,7 +1217,9 @@ export class Skills {
       );
     const block = b.blockAt(ref.ref);
     if (!block) throw Error("unloaded");
-    await b.equip(item, "hand");
+    await runControlAction(this.b, () => b.equip(item, "hand"), {
+      cleanup: "use",
+    });
     this.check();
     if (
       !air(this.read(p)) ||
@@ -943,7 +1227,11 @@ export class Skills {
       !ref.ref.minus(ref.face).equals(p)
     )
       throw Error("site changed");
-    await b.placeBlock(block, ref.face.scaled(-1));
+    await runControlAction(
+      this.b,
+      () => b.placeBlock(block, ref.face.scaled(-1)),
+      { cleanup: "use" },
+    );
     if (this.read(p) !== expected) throw Error("place failed");
   }
   workbench?: Vec3;
@@ -954,6 +1242,15 @@ export class Skills {
   /** Where animals may be taken; the digging rule when absent. */
   canHuntAt?: (point: Vec3) => boolean;
   async approach(p: Vec3, reach = 3.8) {
+    return this.withControl("move", "approach", async (lease) => {
+      await this.approachInner(p, reach, lease);
+    });
+  }
+  private async approachInner(
+    p: Vec3,
+    reach = 3.8,
+    lease?: ControlLease,
+  ) {
     this.check();
     const b = this.b;
     const block = b.blockAt(p);
@@ -1002,7 +1299,11 @@ export class Skills {
         await this.go(goal);
         const nowBlock = this.b.blockAt(p);
         if (nowBlock && this.b.canSeeBlock(nowBlock)) return;
-        await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
+        await runControlAction(
+          this.b,
+          () => b.lookAt(p.offset(0.5, 0.5, 0.5), true),
+          { cleanup: "control" },
+        );
         const seen = nowBlock ?? block;
         if (seen && this.b.canSeeBlock(seen)) return;
       } catch (error) {
@@ -1012,22 +1313,39 @@ export class Skills {
     await this.go(new goals.GoalLookAtBlock(p, this.b.world, { reach }));
   }
   async emptyHand() {
-    const b = this.b;
-    const slot = b.inventory.slots.slice(36, 45).findIndex((i) => !i);
-    if (slot >= 0) b.setQuickBarSlot(slot);
-    else if (b.inventory.emptySlotCount() > 0) await b.unequip("hand");
-    else {
-      const safe = b.inventory.slots
-        .slice(36, 45)
-        .findIndex(
-          (i) => i?.name.endsWith("_pickaxe") || i?.name.endsWith("_sword"),
-        );
-      if (safe < 0) throw Error("no free hand");
-      b.setQuickBarSlot(safe);
-    }
-    await delay(150);
+    return this.withControl("use", "empty-hand", async () => {
+      const b = this.b;
+      const slot = b.inventory.slots.slice(36, 45).findIndex((i) => !i);
+      if (slot >= 0) b.setQuickBarSlot(slot);
+      else if (b.inventory.emptySlotCount() > 0)
+        await runControlAction(this.b, () => b.unequip("hand"), {
+          cleanup: "use",
+        });
+      else {
+        const safe = b.inventory.slots
+          .slice(36, 45)
+          .findIndex(
+            (i) => i?.name.endsWith("_pickaxe") || i?.name.endsWith("_sword"),
+          );
+        if (safe < 0) throw Error("no free hand");
+        b.setQuickBarSlot(safe);
+      }
+      await delay(150);
+    });
   }
   async craftAtBench(
+    recipe: {
+      inShape?: { id: number }[][];
+      ingredients?: { id: number }[];
+    },
+    table: Vec3,
+    name: string,
+  ) {
+    return this.withControl("window", "craft-at-bench", () =>
+      this.craftAtBenchInner(recipe, table, name),
+    );
+  }
+  private async craftAtBenchInner(
     recipe: {
       inShape?: { id: number }[][];
       ingredients?: { id: number }[];
@@ -1085,8 +1403,15 @@ export class Skills {
             continue;
           await this.emptyHand();
           this.check();
-          await b.activateBlock(bench, face);
-          for (let i = 0; i < 60 && !b.currentWindow; i++) await delay(100);
+          await runControlAction(
+            this.b,
+            () => b.activateBlock(bench, face),
+            { cleanup: "window" },
+          );
+          for (let i = 0; i < 60 && !b.currentWindow; i++) {
+            this.check();
+            await runControlAction(this.b, () => delay(100));
+          }
           if (
             b.currentWindow &&
             String(b.currentWindow.type).startsWith("minecraft:crafting")
@@ -1132,19 +1457,35 @@ export class Skills {
           const source = item.slot;
           const amount = Math.min(item.count, slots.length);
           this.check();
-          await b.clickWindow(source, 0, 0);
+          await runControlAction(
+            this.b,
+            () => b.clickWindow(source, 0, 0),
+            { cleanup: "window" },
+          );
           await delay(120);
           for (const slot of slots.splice(0, amount)) {
             this.check();
-            await b.clickWindow(slot, 1, 0);
+            await runControlAction(
+              this.b,
+              () => b.clickWindow(slot, 1, 0),
+              { cleanup: "window" },
+            );
             await delay(120);
           }
-          if (w.selectedItem) await b.clickWindow(source, 0, 0);
+          if (w.selectedItem)
+            await runControlAction(
+              this.b,
+              () => b.clickWindow(source, 0, 0),
+              { cleanup: "window" },
+            );
           await delay(180);
         }
       }
       const until = Date.now() + 3000;
-      while (w.slots[0]?.name !== name && Date.now() < until) await delay(100);
+      while (w.slots[0]?.name !== name && Date.now() < until) {
+        this.check();
+        await runControlAction(this.b, () => delay(100));
+      }
       if (w.slots[0]?.name !== name)
         throw Error(
           "unexpected result " +
@@ -1154,7 +1495,9 @@ export class Skills {
               .join(","),
         );
       this.check();
-      await b.putAway(0);
+      await runControlAction(this.b, () => b.putAway(0), {
+        cleanup: "window",
+      });
       await delay(450);
       crafted = true;
     } finally {
@@ -1235,6 +1578,17 @@ export class Skills {
     return best;
   }
   async performCraftRecipe(
+    b: Bot,
+    recipe: BotRecipeLike,
+    name: string,
+    table: Vec3 | undefined,
+    bench: { name?: string } | null,
+  ) {
+    return this.withControl("window", "craft", () =>
+      this.performCraftRecipeInner(b, recipe, name, table, bench),
+    );
+  }
+  private async performCraftRecipeInner(
     b: Bot,
     recipe: BotRecipeLike,
     name: string,
@@ -1362,6 +1716,15 @@ export class Skills {
     input = "",
     ownedBatch = false,
   ): Promise<void> {
+    return this.withControl("window", "smelt", () =>
+      this.smeltInner(output, input, ownedBatch),
+    );
+  }
+  private async smeltInner(
+    output: string,
+    input = "",
+    ownedBatch = false,
+  ): Promise<void> {
     const b = this.b;
     const guidance = this.smeltGuidance(output, input);
     input = guidance.input;
@@ -1381,7 +1744,18 @@ export class Skills {
     }
     await this.approach(site, 3);
     this.check();
-    const furnace = await b.openFurnace(b.blockAt(site)!);
+    const furnace = await runControlAction(
+      this.b,
+      () => b.openFurnace(b.blockAt(site)!),
+      {
+        cleanup: "window",
+        onLate: (late) => {
+          try {
+            void late?.close?.();
+          } catch {}
+        },
+      },
+    );
     let missing = "";
     try {
       const result = furnace.outputItem();
@@ -1390,7 +1764,9 @@ export class Skills {
           if (ownedBatch) throw Error("furnace occupied");
           throw Error("furnace in use: " + result.name);
         }
-        await furnace.takeOutput();
+        await runControlAction(this.b, () => furnace.takeOutput(), {
+          cleanup: "window",
+        });
         return;
       }
       const active = furnace.inputItem();
@@ -1398,7 +1774,8 @@ export class Skills {
         if (ownedBatch) throw Error("furnace occupied");
         if (!furnace.fuelItem() && !furnace.fuel)
           throw Error("furnace busy with " + active.name);
-        await delay(2400);
+        await runControlAction(this.b, () => delay(2400));
+        this.check();
         return;
       }
       const baseFuel = [
@@ -1421,26 +1798,39 @@ export class Skills {
         missing = guidance.rawFuel ?? this.wood + "_planks";
       else {
         if (!active)
-          await furnace.putInput(b.registry.itemsByName[input].id, null, 1);
+          await runControlAction(
+            this.b,
+            () => furnace.putInput(b.registry.itemsByName[input].id, null, 1),
+            { cleanup: "window" },
+          );
         this.check();
         if (!furnace.fuelItem() && !furnace.fuel && fuel)
-          await furnace.putFuel(
-            b.registry.itemsByName[fuel].id,
-            null,
-            fuel === "stick" ? 2 : 1,
+          await runControlAction(
+            this.b,
+            () =>
+              furnace.putFuel(
+                b.registry.itemsByName[fuel].id,
+                null,
+                fuel === "stick" ? 2 : 1,
+              ),
+            { cleanup: "window" },
           );
         const until = Date.now() + 14000;
         while (!furnace.outputItem() && Date.now() < until) {
-          await delay(400);
+          await runControlAction(this.b, () => delay(400));
           this.check();
         }
         if (furnace.outputItem()?.name !== output)
           throw Error("smelting pending " + output);
-        await furnace.takeOutput();
+        await runControlAction(this.b, () => furnace.takeOutput(), {
+          cleanup: "window",
+        });
         return;
       }
     } finally {
-      await furnace.close();
+      try {
+        await furnace.close();
+      } catch {}
     }
     this.check();
     if (missing === input) {
@@ -1467,8 +1857,9 @@ export class Skills {
     return collectableRaw(missing) ? this.collect(missing) : this.craft(missing);
   }
   async settleCursor() {
-    const b = this.b;
-    if (b.currentWindow) return;
+    return this.withControl("window", "settle-cursor", async () => {
+      const b = this.b;
+      if (b.currentWindow) return;
     const cursor = b.inventory.selectedItem;
     if (!cursor) return;
     const name = cursor.name;
@@ -1476,18 +1867,21 @@ export class Skills {
     const stack = b.inventory.slots.find(
       (i) => i && i.name === name && i.count < i.stackSize,
     );
-    const slot = stack?.slot ?? b.inventory.firstEmptyInventorySlot();
-    if (slot == null || slot < 0)
-      throw Error("no inventory room for leftover " + name);
-    await b.clickWindow(slot, 0, 0);
-    await delay(300);
-    const placed = b.inventory.slots[slot];
-    if (
-      b.inventory.selectedItem ||
-      placed?.name !== name ||
-      placed.count < count
-    )
-      throw Error("unconfirmed cursor transfer " + name);
+      const slot = stack?.slot ?? b.inventory.firstEmptyInventorySlot();
+      if (slot == null || slot < 0)
+        throw Error("no inventory room for leftover " + name);
+      await runControlAction(this.b, () => b.clickWindow(slot, 0, 0), {
+        cleanup: "window",
+      });
+      await delay(300);
+      const placed = b.inventory.slots[slot];
+      if (
+        b.inventory.selectedItem ||
+        placed?.name !== name ||
+        placed.count < count
+      )
+        throw Error("unconfirmed cursor transfer " + name);
+    });
   }
   /** The sheep that gatherWool would use. */
   woolSheep() {
@@ -1495,6 +1889,7 @@ export class Skills {
     return this.b.nearestEntity(e => e.name === "sheep" && e.isValid && allowed(e.position) && e.position.distanceTo(this.b.entity.position)<40) ?? undefined;
   }
   async gatherWool() {
+    return this.withControl("use", "gather-wool", async () => {
     this.check();
     const b = this.b;
     if (b.health < 14 || b.food < 10 || this.threat() || b.time.timeOfDay >= 12000) throw Error("Unsafe wool gathering conditions");
@@ -1505,10 +1900,13 @@ export class Skills {
     if (!sheep.isValid || !allowed(sheep.position) || sheep.position.distanceTo(b.entity.position)>3.5) throw Error("Sheep moved beyond reach");
     const shears = b.inventory.items().find(item=>item.name === "shears");
     const before = this.count("white_wool");
-    if (shears) { await b.equip(shears,"hand"); await b.activateEntity(sheep); }
+    if (shears) {
+      await runControlAction(this.b, () => b.equip(shears,"hand"), { cleanup: "use" });
+      await runControlAction(this.b, () => b.activateEntity(sheep), { cleanup: "use" });
+    }
     else {
       const sword = b.inventory.items().find(item=>item.name.endsWith("_sword"));
-      if (sword) await b.equip(sword,"hand");
+      if (sword) await runControlAction(this.b, () => b.equip(sword,"hand"), { cleanup: "use" });
       // Eight hits by hand, and a hurt sheep runs.
       const until = Date.now()+45000;
       for (let hits=0;hits<16 && sheep.isValid && Date.now()<until;) {
@@ -1519,8 +1917,10 @@ export class Skills {
           catch { this.check(); await delay(500); }
           if (!sheep.isValid || sheep.position.distanceTo(b.entity.position)>3.5) continue;
         }
-        await b.lookAt(sheep.position.offset(0,0.8,0),true);
-        b.attack(sheep); hits++; await delay(700);
+        await runControlAction(this.b, () => b.lookAt(sheep.position.offset(0,0.8,0),true), { cleanup: "control" });
+        this.check();
+        b.attack(sheep); hits++;
+        await runControlAction(this.b, () => delay(700));
       }
       await delay(600);
     }
@@ -1528,8 +1928,14 @@ export class Skills {
     if (drop) await this.go(new goals.GoalNear(...xyz(drop.position),0));
     await delay(500);
     if (this.count("white_wool")<=before) throw Error("No white wool collected");
+    });
   }
   async craft(name: string): Promise<void> {
+    return this.withControl("window", "craft", () =>
+      this.craftInner(name),
+    );
+  }
+  private async craftInner(name: string): Promise<void> {
     if (name === "white_wool") { await this.gatherWool(); return; }
     const b = this.b;
     const info = b.registry.itemsByName[name];
@@ -1939,9 +2345,20 @@ export class Skills {
         )
           throw Error("stairs changed");
         const tool = b.pathfinder.bestHarvestTool(block);
-        if (tool) await b.equip(tool, "hand");
-        this.check();
-        await b.dig(block, true, "raycast");
+        await this.withControl("dig", "build-clear", async () => {
+          if (tool)
+            await runControlAction(
+              this.b,
+              () => b.equip(tool, "hand"),
+              { cleanup: "use" },
+            );
+          this.check();
+          await runControlAction(
+            this.b,
+            () => b.dig(block, true, "raycast"),
+            { cleanup: "dig" },
+          );
+        });
         await delay(250);
         if (!air(this.read(p))) throw Error("stairs still present");
       }

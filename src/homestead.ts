@@ -31,9 +31,22 @@ import type { Wish } from "./house-brief.ts";
 import { depletedMarks, readSurvey, surveyDue, writeSurvey } from "./survey-store.ts";
 import type { Decision, Recovery } from "./brain.ts";
 import { tendWheat } from "./survival.ts";
-import { Skills, inventory, stop, withMoveLease } from "./skills.ts";
+import {
+  Skills,
+  inventory,
+  stop,
+  withMoveLease,
+  withControlLease,
+  runControlAction,
+  runWithControlLease,
+  currentControlLease,
+} from "./skills.ts";
 import { alignTo, farmSafeStep, groundStep, walkGoal, walkLegs } from "./walk.ts";
-import type { ControlLease, ControlSupervisor } from "./supervisor.ts";
+import {
+  ControlStaleError,
+  type ControlLease,
+  type ControlSupervisor,
+} from "./supervisor.ts";
 import { entityTexts, isOwnGrave } from "./graves.ts";
 import type { Job } from "./store.ts";
 import type { FarmPass, MineTrip } from "./work-plan.ts";
@@ -299,6 +312,22 @@ export class HomesteadBot {
     label = "move",
   ): Promise<T> {
     return withMoveLease(this.bot, this.supervisor, run, { label });
+  }
+  private withLease<T>(
+    sk: Skills | undefined,
+    category: string,
+    label: string,
+    run: (lease: ControlLease | undefined) => Promise<T>,
+  ): Promise<T> {
+    return withControlLease(
+      this.bot,
+      this.supervisor ?? sk?.supervisor,
+      run,
+      { category, label },
+    );
+  }
+  private checkLease(lease: ControlLease | undefined) {
+    lease?.check();
   }
 
   read = (p: Vec3) => this.bot.blockAt(p, false)?.name;
@@ -785,6 +814,16 @@ export class HomesteadBot {
   }
 
   async openTreeStand(sk: Skills, root: Vec3, name: string) {
+    return this.withLease(sk, "dig", "tree-stand", (lease) =>
+      this.openTreeStandInner(sk, root, name, lease),
+    );
+  }
+  private async openTreeStandInner(
+    sk: Skills,
+    root: Vec3,
+    name: string,
+    lease?: ControlLease,
+  ) {
     const b = this.bot;
     const zones = land();
     // Leaves that a player placed are part of a building.
@@ -874,13 +913,23 @@ export class HomesteadBot {
           }
       if (!target) break;
       try {
-        await b.lookAt(target.offset(0.5, 0.5, 0.5), true);
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.lookAt(target.offset(0.5, 0.5, 0.5), true),
+          { cleanup: "control" },
+        );
         await delay(150);
         let hit = b.blockAtCursor(4.5);
         if (!hit || !leaf(hit.position) || !b.canDigBlock(hit))
           hit = b.blockAt(target);
         if (!hit || !leaf(hit.position) || !b.canDigBlock(hit)) break;
-        await b.dig(hit, true, "raycast");
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.dig(hit, true, "raycast"),
+          { cleanup: "dig" },
+        );
         await delay(250);
         console.log("TREE_CLEAR", xyz(hit.position));
       } catch (error) {
@@ -896,6 +945,17 @@ export class HomesteadBot {
   }
 
   async timber(sk: Skills, h: Home, species = h.site.wood, scout = 0): Promise<void> {
+    return this.withLease(sk, "dig", "timber", (lease) =>
+      this.timberInner(sk, h, species, scout, lease),
+    );
+  }
+  private async timberInner(
+    sk: Skills,
+    h: Home,
+    species = h.site.wood,
+    scout = 0,
+    lease?: ControlLease,
+  ): Promise<void> {
     const b = this.bot;
     const name = species + "_log";
     const planks = species + "_planks";
@@ -1247,7 +1307,13 @@ export class HomesteadBot {
     try {
       const first = b.blockAt(root);
       const tool = first && b.pathfinder?.bestHarvestTool?.(first);
-      if (tool) await b.equip(tool, "hand");
+      if (tool)
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.equip(tool, "hand"),
+          { cleanup: "use" },
+        );
       for (const v of column) {
         sk.check();
         const log = b.blockAt(v);
@@ -1318,7 +1384,12 @@ export class HomesteadBot {
             canLog(hit.position) &&
             b.canDigBlock(hit)
           ) {
-            await b.dig(hit, true, "raycast");
+            await runWithControlLease(
+              this.bot,
+              lease,
+              () => b.dig(hit, true, "raycast"),
+              { cleanup: "dig" },
+            );
             await delay(180);
             sk.check();
             target = b.blockAt(v) ?? target;
@@ -1333,17 +1404,33 @@ export class HomesteadBot {
           throw Error("whole tree not reachable");
         sk.check();
         try {
-          await b.dig(current, true, "raycast");
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.dig(current, true, "raycast"),
+            { cleanup: "dig" },
+          );
         } catch (error) {
           if (
+            error instanceof ControlStaleError ||
             !/Block not in view/.test(String(error)) ||
             this.read(v) !== name
           )
             throw error;
-          await b.lookAt(center, true);
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.lookAt(center, true),
+            { cleanup: "control" },
+          );
           await delay(120);
           sk.check();
-          await b.dig(current, true);
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.dig(current, true),
+            { cleanup: "dig" },
+          );
         }
         for (let wait = 0; wait < 6 && this.read(v) === name; wait++)
           await delay(50);
@@ -1398,45 +1485,63 @@ export class HomesteadBot {
       )
     )
       return false;
-    try {
-      await b.activateBlock(block);
-      for (let i = 0; i < 30 && !b.currentWindow; i++) await delay(100);
-      const w = b.currentWindow;
-      if (!w) {
-        // Vanilla beds put the player to sleep directly without a menu.
-        for (let i = 0; i < 60; i++) {
-          if (!this.ready() || this.halted) return false;
-          if (b.time.timeOfDay < 12000) return true;
-          await delay(250);
-        }
-        return false;
-      }
+    return this.withLease(undefined, "use", "sleep", async (lease) => {
       try {
-        if (w.inventoryStart !== 9) return false;
-        const slot = w.slots.findIndex(
-          (item) => item?.name === "white_bed" || item?.name === "red_bed",
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.activateBlock(block),
+          { cleanup: "use" },
         );
-        if (slot < 0) return false;
-        await b.clickWindow(slot, 0, 0);
-        await delay(500);
-        for (let i = 0; i < 80; i++) {
-          if (!this.ready() || this.halted) return false;
-          if (b.time.timeOfDay < 12000) {
-            if (b.isSleeping) await b.wake().catch(() => {});
-            console.log("SLEEP_OK", b.time.timeOfDay);
-            return true;
-          }
-          await delay(250);
+        for (let i = 0; i < 30 && !b.currentWindow; i++) {
+          this.checkLease(lease);
+          await runWithControlLease(this.bot, lease, () => delay(100));
         }
-        if (b.isSleeping) await b.wake().catch(() => {});
+        const w = b.currentWindow;
+        if (!w) {
+          // Vanilla beds put the player to sleep directly without a menu.
+          for (let i = 0; i < 60; i++) {
+            this.checkLease(lease);
+            if (!this.ready() || this.halted) return false;
+            if (b.time.timeOfDay < 12000) return true;
+            await runWithControlLease(this.bot, lease, () => delay(250));
+          }
+          return false;
+        }
+        try {
+          if (w.inventoryStart !== 9) return false;
+          const slot = w.slots.findIndex(
+            (item) => item?.name === "white_bed" || item?.name === "red_bed",
+          );
+          if (slot < 0) return false;
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.clickWindow(slot, 0, 0),
+            { cleanup: "window" },
+          );
+          await delay(500);
+          for (let i = 0; i < 80; i++) {
+            this.checkLease(lease);
+            if (!this.ready() || this.halted) return false;
+            if (b.time.timeOfDay < 12000) {
+              if (b.isSleeping) await b.wake().catch(() => {});
+              console.log("SLEEP_OK", b.time.timeOfDay);
+              return true;
+            }
+            await runWithControlLease(this.bot, lease, () => delay(250));
+          }
+          if (b.isSleeping) await b.wake().catch(() => {});
+          return false;
+        } finally {
+          if (b.currentWindow === w) b.closeWindow(w);
+        }
+      } catch (error) {
+        if (error instanceof ControlStaleError) throw error;
+        console.log("SLEEP_SKIP", String(error).slice(0, 120));
         return false;
-      } finally {
-        if (b.currentWindow === w) b.closeWindow(w);
       }
-    } catch (error) {
-      console.log("SLEEP_SKIP", String(error).slice(0, 120));
-      return false;
-    }
+    });
   }
 
   async walk(sk: Skills, goal: pf.goals.Goal, timeoutMs = 30000, searchMs?: number) {
@@ -1490,15 +1595,20 @@ export class HomesteadBot {
   }
 
   async removePlant(p: Vec3, skills: Skills) {
-    const plant = this.bot.blockAt(p);
-    if (!plant || !plants.has(plant.name)) return;
-    if (!inside(skills.z.build, p)) throw Error("plant outside the plot");
-    console.log("CLEAR", xyz(p), xyz(this.bot.entity.position));
-    if (!this.bot.canDigBlock(plant))
-      await skills.go(new goals.GoalNear(...xyz(p), 2));
-    skills.check();
-    if (skills.canChange?.(p) === false) throw Error("protected land");
-    if (this.read(p) === plant.name) await this.bot.dig(plant, true);
+    return this.withLease(skills, "dig", "remove-plant", async () => {
+      const plant = this.bot.blockAt(p);
+      if (!plant || !plants.has(plant.name)) return;
+      if (!inside(skills.z.build, p)) throw Error("plant outside the plot");
+      console.log("CLEAR", xyz(p), xyz(this.bot.entity.position));
+      if (!this.bot.canDigBlock(plant))
+        await skills.go(new goals.GoalNear(...xyz(p), 2));
+      skills.check();
+      if (skills.canChange?.(p) === false) throw Error("protected land");
+      if (this.read(p) === plant.name)
+        await runControlAction(this.bot, () => this.bot.dig(plant, true), {
+          cleanup: "dig",
+        });
+    });
   }
 
   async claim() {
@@ -1642,6 +1752,16 @@ export class HomesteadBot {
    * A generic placement pose can stand beside the doorway, which leaves the
    * door turned 90 degrees and its leaf blocking the one-block passage. */
   async placeStarterDoor(door: Vec3, name: string, sk: Skills) {
+    return this.withLease(sk, "use", "starter-door", (lease) =>
+      this.placeStarterDoorInner(door, name, sk, lease),
+    );
+  }
+  private async placeStarterDoorInner(
+    door: Vec3,
+    name: string,
+    sk: Skills,
+    lease?: ControlLease,
+  ) {
     const b = this.bot;
     let lastError: unknown;
     const approaches = [
@@ -1671,13 +1791,20 @@ export class HomesteadBot {
         const support = b.blockAt(door.offset(0, -1, 0));
         if (!support || support.boundingBox !== "block")
           throw Error("door support missing");
-        await b.equip(item, "hand");
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.equip(item, "hand"),
+          { cleanup: "use" },
+        );
         await delay(140);
         // Looking at the top face of the floor block sets both the click face
         // and the horizontal facing used by the server for the door block.
-        await b.lookAt(
-          new Vec3(door.x + 0.5, door.y, door.z + 0.5),
-          true,
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.lookAt(new Vec3(door.x + 0.5, door.y, door.z + 0.5), true),
+          { cleanup: "control" },
         );
         await delay(120);
         sk.check();
@@ -1687,7 +1814,12 @@ export class HomesteadBot {
           b.heldItem?.name !== name
         )
           throw Error("door site changed");
-        await b.placeBlock(support, new Vec3(0, 1, 0));
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.placeBlock(support, new Vec3(0, 1, 0)),
+          { cleanup: "use" },
+        );
         await delay(350);
         const placed = b.blockAt(door);
         const facing = String(placed?.getProperties?.().facing ?? "");
@@ -1699,7 +1831,12 @@ export class HomesteadBot {
           return;
         // Wrong orientation: recover the item before trying the other side.
         if (placed?.name === name) {
-          await b.dig(placed, true);
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.dig(placed, true),
+            { cleanup: "dig" },
+          );
           await delay(450);
           const drop = b.nearestEntity(
             (e) =>
@@ -1724,6 +1861,7 @@ export class HomesteadBot {
           }
         }
       } catch (error) {
+        if (error instanceof ControlStaleError) throw error;
         lastError = error;
       }
     }
@@ -1802,7 +1940,13 @@ export class HomesteadBot {
       if(here.x>=x && here.x<x+5 && here.z>=z && here.z<z+7 && here.y>=y && here.y<y+4){
         const door=b.blockAt(new Vec3(x+2,y+1,z));
         if(door?.name===home.site.wood+"_door" && !door.getProperties().open){
-          await skills.approach(door.position,3); skills.check(); await b.activateBlock(door); await delay(250);
+          await skills.approach(door.position,3); skills.check();
+          await this.withLease(skills, "use", "door", (lease) =>
+            runWithControlLease(this.bot, lease, () => b.activateBlock(door), {
+              cleanup: "use",
+            }),
+          );
+          await delay(250);
         }
       }
       await skills.go(new goals.GoalNear(...xyz(marker), 2));
@@ -2203,20 +2347,40 @@ export class HomesteadBot {
       console.log("RECOVERED", inventory(b));
       return;
     }
-    const slot = b.inventory.slots.slice(36, 45).findIndex((i) => !i);
-    if (slot >= 0) b.setQuickBarSlot(slot);
-    const container = await b.openChest(chest);
-    try {
-      for (const item of container.containerItems()) {
-        if (b.currentWindow !== container) throw Error("chest closed");
-        await b.clickWindow(item.slot, 0, 1);
-        await delay(160);
+    await this.withLease(sk, "window", "recover", async (lease) => {
+      const slot = b.inventory.slots.slice(36, 45).findIndex((i) => !i);
+      if (slot >= 0) b.setQuickBarSlot(slot);
+      const container = await runWithControlLease(
+        this.bot,
+        lease,
+        () => b.openChest(chest),
+        {
+          cleanup: "window",
+          onLate: (late) => {
+            try {
+              late?.close?.();
+            } catch {}
+          },
+        },
+      );
+      try {
+        for (const item of container.containerItems()) {
+          this.checkLease(lease);
+          if (b.currentWindow !== container) throw Error("chest closed");
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.clickWindow(item.slot, 0, 1),
+            { cleanup: "window" },
+          );
+          await delay(160);
+        }
+        await delay(400);
+        console.log("REMAINING", container.containerItems().length);
+      } finally {
+        container.close();
       }
-      await delay(400);
-      console.log("REMAINING", container.containerItems().length);
-    } finally {
-      container.close();
-    }
+    });
     console.log("RECOVERED", inventory(b));
   }
 
@@ -2350,8 +2514,9 @@ export class HomesteadBot {
   }
 
   async breakExperienceBottles() {
-    const b = this.bot;
-    const count = () =>
+    return this.withLease(undefined, "use", "xp-bottles", async (lease) => {
+      const b = this.bot;
+      const count = () =>
       b.inventory
         .items()
         .filter((i) => i.name === "experience_bottle")
@@ -2381,19 +2546,27 @@ export class HomesteadBot {
       }
       const before = { ...xp(), count: count() };
       try {
-        await b.equip(item, "hand");
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.equip(item, "hand"),
+          { cleanup: "use" },
+        );
         // Break the bottle against the floor at our feet. Throwing it into
         // nearby water or over a ledge wastes it without granting experience.
         await b.look(b.entity.yaw, -Math.PI / 2, true);
         await delay(250);
+        this.checkLease(lease);
         if (
           !safeThrow() ||
           b.entity.pitch > -1.5 ||
           b.heldItem?.name !== "experience_bottle"
         )
           break;
-        await b.activateItem();
-        await delay(1200);
+        b.activateItem();
+        await runWithControlLease(this.bot, lease, () => delay(1200), {
+          cleanup: "use",
+        });
         const after = { ...xp(), count: count() };
         console.log("XP_BOTTLE", JSON.stringify({ before, after }));
         if (after.count >= before.count) {
@@ -2404,6 +2577,7 @@ export class HomesteadBot {
           if (guard >= 3) break;
         }
       } catch (error) {
+        if (error instanceof ControlStaleError) throw error;
         console.log("XP_BOTTLE_SKIP", String(error).slice(0, 120));
         break;
       }
@@ -2411,9 +2585,20 @@ export class HomesteadBot {
     try {
       await b.deactivateItem();
     } catch {}
+    });
   }
 
   async recoverGrave(chest: Vec3, sign?: Vec3, safe = () => true) {
+    return this.withLease(undefined, "window", "grave", (lease) =>
+      this.recoverGraveInner(chest, sign, safe, lease),
+    );
+  }
+  private async recoverGraveInner(
+    chest: Vec3,
+    sign?: Vec3,
+    safe = () => true,
+    lease?: ControlLease,
+  ) {
     const b = this.bot;
     if (b.currentWindow) throw Error("close the open window first");
     if (this.read(chest) !== "chest") {
@@ -2440,12 +2625,25 @@ export class HomesteadBot {
       )
     )
       throw Error("grave label changed");
-    const container = await b.openChest(b.blockAt(chest)!);
+    const container = await runWithControlLease(
+      this.bot,
+      lease,
+      () => b.openChest(b.blockAt(chest)!),
+      {
+        cleanup: "window",
+        onLate: (late) => {
+          try {
+            late?.close?.();
+          } catch {}
+        },
+      },
+    );
     let taken = 0,
       remaining = 0;
     const takenNames: Record<string, number> = {};
     try {
       for (let guard = 0; guard < 120; guard++) {
+        this.checkLease(lease);
         if (!this.ready() || this.halted || !safe())
           throw Error("grave recovery stopped");
         const items = container.containerItems();
@@ -2454,7 +2652,12 @@ export class HomesteadBot {
         const itemName = item.name;
         const beforeCount = items.length;
         const beforeStack = container.slots[item.slot]?.count ?? 0;
-        await b.clickWindow(item.slot, 0, 1);
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.clickWindow(item.slot, 0, 1),
+          { cleanup: "window" },
+        );
         await delay(200);
         const after = container.containerItems();
         const afterStack = after.find((i) => i.slot === item.slot)?.count ?? 0;
@@ -2586,27 +2789,39 @@ export class HomesteadBot {
     };
     b.on("messagestr", listener);
     try {
-      await b.activateBlock(bed);
-      await delay(750);
-      const menu = b.currentWindow;
-      if (
-        this.server.bedMenu && menu?.inventoryStart === 9 &&
-        menu.slots[1]?.name === "white_bed" &&
-        menu.slots[3]?.name === "oak_door" &&
-        menu.slots[5]?.name === "compass" &&
-        menu.slots[7]?.name === "barrier"
-      ) {
-        sk.check();
-        await b.clickWindow(3, 0, 0);
-      }
-      await delay(1200);
-      if (message) {
-        h.respawn = true;
-        this.save(h);
-        console.log("RESPAWN_CONFIRMED", message);
-      } else {
-        console.log("BED_INTERACTED", h.bed);
-      }
+      await this.withLease(sk, "use", "bed", async (lease) => {
+        await runWithControlLease(
+          this.bot,
+          lease,
+          () => b.activateBlock(bed),
+          { cleanup: "use" },
+        );
+        await runWithControlLease(this.bot, lease, () => delay(750));
+        const menu = b.currentWindow;
+        if (
+          this.server.bedMenu && menu?.inventoryStart === 9 &&
+          menu.slots[1]?.name === "white_bed" &&
+          menu.slots[3]?.name === "oak_door" &&
+          menu.slots[5]?.name === "compass" &&
+          menu.slots[7]?.name === "barrier"
+        ) {
+          sk.check();
+          await runWithControlLease(
+            this.bot,
+            lease,
+            () => b.clickWindow(3, 0, 0),
+            { cleanup: "window" },
+          );
+        }
+        await runWithControlLease(this.bot, lease, () => delay(1200));
+        if (message) {
+          h.respawn = true;
+          this.save(h);
+          console.log("RESPAWN_CONFIRMED", message);
+        } else {
+          console.log("BED_INTERACTED", h.bed);
+        }
+      });
     } finally {
       b.off("messagestr", listener);
     }

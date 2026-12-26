@@ -63,22 +63,25 @@ function expectError(
 test("builtin registry exposes validated, serializable deterministic skills", () => {
   const registry = new SkillRegistry();
   assert.equal(registry.size, BUILTIN_SKILLS.length);
-  assert.ok(registry.size >= 10);
+  assert.ok(registry.size >= 13);
   assert.deepEqual(registry.validate(), []);
   registry.assertValid();
   assert.deepEqual(
     registry.ids(),
     [
+      "brew_potion",
       "build_starter_step",
       "collect_wood",
       "craft_basic_tools",
       "craft_planks",
       "craft_sticks",
+      "cut_stone",
       "make_bread",
       "place_bed",
       "place_crafting_table",
       "recover_drops",
       "smelt_batch",
+      "upgrade_netherite",
     ],
   );
   for (const id of registry.ids()) {
@@ -112,6 +115,89 @@ test("builtin registry exposes validated, serializable deterministic skills", ()
   assert.equal(builtinSkills().length, BUILTIN_SKILLS.length);
   assert.deepEqual(builtinCapabilities(), CRAFTMIND_CAPABILITIES);
   expectError(() => registry.describe("missing_skill"), "missing_skill");
+});
+
+test("station skills expose validated capabilities, receipts and retrieval readiness", () => {
+  const registry = new SkillRegistry();
+  const stationSkills = [
+    {
+      id: "cut_stone",
+      capability: "stonecutter",
+      station: "stonecutter",
+      receipt: "stonecutter_output",
+    },
+    {
+      id: "upgrade_netherite",
+      capability: "smithing",
+      station: "smithing_table",
+      receipt: "smithing_output",
+    },
+    {
+      id: "brew_potion",
+      capability: "brewing",
+      station: "brewing_stand",
+      receipt: "brewing_output",
+    },
+  ] as const;
+  for (const entry of stationSkills) {
+    assert.ok(registry.has(entry.id));
+    assert.ok(registry.hasCapability(entry.capability));
+    assert.ok(entry.capability in CRAFTMIND_CAPABILITIES);
+    const definition = registry.describe(entry.id);
+    assert.equal(definition.steps[0]?.capability, entry.capability);
+    assert.equal(definition.steps[0]?.receipt, entry.receipt);
+    assert.ok(
+      definition.preconditions.some(
+        (requirement) =>
+          requirement.kind === "station" &&
+          requirement.station === entry.station,
+      ),
+    );
+    assert.ok(definition.effects.length > 0);
+  }
+
+  const cut = registry.retrieve(
+    {
+      goal: "cut stone slabs with a stonecutter",
+      state: {
+        inventory: { stone: 1 },
+        stations: ["stonecutter"],
+      },
+    },
+    3,
+  );
+  assert.equal(cut[0]?.id, "cut_stone");
+  assert.equal(cut[0]?.ready, true);
+
+  const smith = registry.retrieve(
+    {
+      goal: "upgrade diamond pickaxe to netherite at smithing table",
+      state: {
+        inventory: {
+          netherite_upgrade_smithing_template: 1,
+          diamond_pickaxe: 1,
+          netherite_ingot: 1,
+        },
+        stations: ["smithing_table"],
+      },
+    },
+    3,
+  );
+  assert.equal(smith[0]?.id, "upgrade_netherite");
+  assert.equal(smith[0]?.ready, true);
+
+  const brew = registry.retrieve(
+    {
+      goal: "brew splash potion at brewing stand",
+      state: {
+        inventory: { potion: 1, gunpowder: 1, blaze_powder: 1 },
+        stations: ["brewing_stand"],
+      },
+    },
+    3,
+  );
+  assert.equal(brew[0]?.id, "brew_potion");
+  assert.equal(brew[0]?.ready, true);
 });
 
 test("retrieval ranks by goal, tags and verifiable inventory readiness", () => {
@@ -444,7 +530,7 @@ test("compact prompt index is deterministic and strictly bounded", () => {
   assert.equal(defaultIndex, registry.index());
   assert.ok(defaultIndex.length > 0);
   assert.ok(defaultIndex.length <= DEFAULT_SKILL_INDEX_MAX_CHARS);
-  assert.match(defaultIndex, /^SKILLS v1 \(10\)/);
+  assert.match(defaultIndex, /^SKILLS v1 \(13\)/);
   assert.ok(defaultIndex.includes("collect_wood@1"));
   assert.ok(defaultIndex.includes("smelt_batch@1"));
   assert.ok(
@@ -468,7 +554,7 @@ test("compact prompt index is deterministic and strictly bounded", () => {
     .split("\n")
     .filter((line) => line.startsWith("- ") && !line.includes("more skill"));
   assert.equal(skillLines.length, 2);
-  assert.match(limited, /8 more skills/);
+  assert.match(limited, /11 more skills/);
 
   const filtered = registry.index({ tags: ["smelt"] });
   assert.ok(filtered.includes("smelt_batch@1"));

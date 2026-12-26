@@ -84,6 +84,7 @@ await delay(1000);
 // Pick a nearby natural ground spawn before the real runner joins. The
 // vanilla spawn algorithm can choose a treetop; this keeps the smoke focused
 // on surviving from natural terrain while still starting on untouched ground.
+let naturalSpawn: Vec3 | undefined;
 {
   const scout = mf.createBot({
     host: "127.0.0.1",
@@ -130,6 +131,7 @@ await delay(1000);
         }
       }
     if (best) {
+      naturalSpawn = best;
       command(`setworldspawn ${best.x} ${best.y} ${best.z}`);
       console.log("NATURAL_SPAWN", JSON.stringify(best.toArray()));
       await delay(500);
@@ -146,11 +148,18 @@ const child: ChildProcess = spawn(process.execPath, [entry, "run", "natural"], {
   cwd: dir,
   stdio: ["ignore", "pipe", "pipe"],
 });
+let teleported = false;
 for (const stream of [child.stdout, child.stderr])
   stream?.on("data", (chunk) => {
     const text = String(chunk);
     output += text;
     writeFileSync(runnerLog, output);
+    if (!teleported && naturalSpawn && output.includes("READY ")) {
+      teleported = true;
+      command(
+        `tp LabNatural ${naturalSpawn.x + 0.5} ${naturalSpawn.y} ${naturalSpawn.z + 0.5}`,
+      );
+    }
   });
 
 const homeFile = resolve(state, "home.json");

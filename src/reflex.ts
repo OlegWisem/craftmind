@@ -36,6 +36,17 @@ export type ReflexControl =
 
 export type ReflexControls = Partial<Record<ReflexControl | "stop", boolean>>;
 
+export type BlockClutchPlan = {
+  itemName: string;
+  itemSlot?: number | string;
+  /** Solid block used as the placement reference. */
+  reference: Vec3;
+  /** Face normal from the reference block toward the target cell. */
+  face: Vec3;
+  /** Cell below the falling player that will receive the block. */
+  target: Vec3;
+};
+
 export type ReflexResult = {
   /** Stable cooldown/calming key for this hazard instance. */
   id: string;
@@ -53,6 +64,12 @@ export type ReflexResult = {
   impactPoint?: Vec3;
   dodgeDirection?: Vec3;
   shieldHand?: "hand" | "offhand";
+  /** World-space point to face while blocking/using an item, when known. */
+  aimPoint?: Vec3;
+  /** Use a carried water bucket (fall clutch or lava/fire escape). */
+  waterBucket?: boolean;
+  /** Supported disposable-block placement for a falling clutch. */
+  blockClutch?: BlockClutchPlan;
 };
 
 export const REFLEX_PRIORITY = {
@@ -74,7 +91,18 @@ export const PROJECTILE_NAMES = new Set([
   "wither_skull",
 ]);
 
-const SHIELD_BLOCKABLE = new Set(PROJECTILE_NAMES);
+// Conservative set of projectiles this reflex will answer by raising a shield.
+// Unknown or non-blockable projectile-like entities are ignored by detection.
+const SHIELD_BLOCKABLE = new Set([
+  "arrow",
+  "spectral_arrow",
+  "fireball",
+  "small_fireball",
+  "snowball",
+  "egg",
+  "trident",
+  "wither_skull",
+]);
 const MOVEMENT_CONTROLS: readonly ReflexControl[] = [
   "forward",
   "back",
@@ -95,6 +123,45 @@ const FALL_DAMAGE_HEIGHT = 3;
 const FALL_SCAN_DEPTH = 12;
 const EDGE_LOOKAHEAD = 0.8;
 const EDGE_SCAN_DEPTH = 6;
+const PLACEMENT_REACH = 4.5;
+const HOTBAR_START = 36;
+const HOTBAR_COUNT = 9;
+const WATER_BUCKET = "water_bucket";
+const HALF_PI = Math.PI / 2;
+
+// Cheap, non-gravity blocks that are safe to spend on a fall clutch. Avoid
+// valuables, hazards, fluids, falling blocks, and blocks requiring support.
+const DISPOSABLE_BLOCKS = new Set([
+  "dirt",
+  "coarse_dirt",
+  "rooted_dirt",
+  "grass_block",
+  "podzol",
+  "mycelium",
+  "stone",
+  "cobblestone",
+  "cobbled_deepslate",
+  "deepslate",
+  "granite",
+  "diorite",
+  "andesite",
+  "tuff",
+  "calcite",
+  "dripstone_block",
+  "netherrack",
+  "basalt",
+  "smooth_basalt",
+  "blackstone",
+  "end_stone",
+  "sandstone",
+  "red_sandstone",
+  "clay",
+  "moss_block",
+  "mud",
+  "packed_mud",
+  "bamboo_block",
+  "dried_kelp_block",
+]);
 
 const DANGEROUS_BLOCKS = new Set([
   "lava",
@@ -142,6 +209,26 @@ const CARDINALS = [
   new Vec3(0, 0, -1),
 ];
 
+const PLACEMENT_FACES = [
+  new Vec3(0, -1, 0),
+  new Vec3(0, 1, 0),
+  ...CARDINALS,
+];
+
+type ItemLike = {
+  name?: string;
+  slot?: number | string;
+  count?: number;
+};
+
+type InventoryLike = {
+  slots?: (ItemLike | null | undefined)[];
+  selectedItem?: ItemLike | null;
+  offhand?: ItemLike | null;
+  hotbarStart?: number;
+  items?: () => ItemLike[];
+};
+
 type BotLike = Bot & {
   entity?: Entity & {
     isInWater?: boolean;
@@ -150,9 +237,21 @@ type BotLike = Bot & {
     isOnFire?: boolean;
     fireTicks?: number;
     elytraFlying?: boolean;
+    eyeHeight?: number;
+    pitch?: number;
   };
   oxygenLevel?: number;
-  blockAt?: (pos: Vec3) => { name?: string } | null;
+  inventory?: InventoryLike;
+  heldItem?: ItemLike | null;
+  offhandItem?: ItemLike | null;
+  offHandItem?: ItemLike | null;
+  quickBarSlot?: number;
+  setQuickBarSlot?: (slot: number) => void;
+  equip?: (item: unknown, destination?: string) => unknown;
+  placeBlock?: (referenceBlock: unknown, faceVector: Vec3) => unknown;
+  look?: (yaw: number, pitch: number, force?: boolean) => unknown;
+  lookAt?: (point: Vec3, force?: boolean) => unknown;
+  blockAt?: (pos: Vec3) => { name?: string; position?: Vec3 } | null;
   activateItem?: (offhand?: boolean) => void;
   deactivateItem?: () => void;
   setControlState?: (control: string, state: boolean) => void;
@@ -223,6 +322,357 @@ function isSafeLanding(name: string | undefined) {
 
 function isPassable(name: string | undefined) {
   return name === undefined || PASSABLE_BLOCKS.has(name);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    !!value &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function detachPromise(value: unknown) {
+  if (!isThenable(value)) return;
+  Promise.resolve(value).catch(() => {
+    // Best effort over a closing or fake client.
+  });
+}
+
+function eyePosition(bot: BotLike): Vec3 | undefined {
+  const feet = toVec(bot.entity?.position);
+  if (!feet) return undefined;
+  const height =
+    typeof bot.entity?.height === "number" && bot.entity.height > 0
+      ? bot.entity.height
+      : PLAYER_FALLBACK_HEIGHT;
+  const eyeHeight =
+    typeof bot.entity?.eyeHeight === "number" && bot.entity.eyeHeight > 0
+      ? bot.entity.eyeHeight
+      : Math.min(1.62, height * 0.9);
+  return feet.offset(0, eyeHeight, 0);
+}
+
+function inventoryItems(bot: BotLike): ItemLike[] {
+  const result: ItemLike[] = [];
+  const seen = new Set<ItemLike>();
+  const add = (item: ItemLike | null | undefined, slot?: number) => {
+    if (!item || typeof item !== "object") return;
+    if (typeof item.count === "number" && item.count <= 0) return;
+    if (seen.has(item)) return;
+    seen.add(item);
+    if (item.slot === undefined && slot !== undefined)
+      result.push({ ...item, slot });
+    else result.push(item);
+  };
+  const inv = bot.inventory;
+  if (Array.isArray(inv?.slots))
+    inv.slots.forEach((item, index) => add(item, index));
+  try {
+    if (typeof inv?.items === "function") {
+      const listed = inv.items();
+      if (Array.isArray(listed)) for (const item of listed) add(item);
+    }
+  } catch {
+    // Inventory lookups are best effort over fake/closed clients.
+  }
+  add(inv?.selectedItem);
+  add(bot.heldItem);
+  add(bot.offhandItem);
+  add(bot.offHandItem);
+  add(inv?.offhand);
+  return result;
+}
+
+function findInventoryItem(
+  bot: BotLike,
+  predicate: (item: ItemLike) => boolean,
+): ItemLike | undefined {
+  for (const item of inventoryItems(bot)) {
+    try {
+      if (predicate(item)) return item;
+    } catch {
+      // Ignore malformed fake items.
+    }
+  }
+  return undefined;
+}
+
+function itemSlotNumber(item: ItemLike): number | undefined {
+  if (typeof item.slot === "number" && Number.isFinite(item.slot))
+    return item.slot;
+  if (typeof item.slot === "string" && /^\d+$/.test(item.slot))
+    return Number(item.slot);
+  return undefined;
+}
+
+function hotbarIndex(bot: BotLike, item: ItemLike): number | undefined {
+  const slot = itemSlotNumber(item);
+  if (slot === undefined) return undefined;
+  const start =
+    typeof bot.inventory?.hotbarStart === "number"
+      ? bot.inventory.hotbarStart
+      : HOTBAR_START;
+  if (slot >= start && slot < start + HOTBAR_COUNT) return slot - start;
+  return undefined;
+}
+
+function currentlyHeld(bot: BotLike, name: string): boolean {
+  if (normalizeName(bot.heldItem?.name) === name) return true;
+  if (normalizeName(bot.inventory?.selectedItem?.name) === name) return true;
+  const inv = bot.inventory;
+  if (
+    typeof bot.quickBarSlot === "number" &&
+    Array.isArray(inv?.slots)
+  ) {
+    const start =
+      typeof inv.hotbarStart === "number" ? inv.hotbarStart : HOTBAR_START;
+    if (normalizeName(inv.slots[start + bot.quickBarSlot]?.name) === name)
+      return true;
+  }
+  return false;
+}
+
+function canSelectItem(bot: BotLike, item: ItemLike): boolean {
+  if (currentlyHeld(bot, normalizeName(item.name))) return true;
+  if (hotbarIndex(bot, item) !== undefined && typeof bot.setQuickBarSlot === "function")
+    return true;
+  return typeof bot.equip === "function";
+}
+
+type SelectResult =
+  | { status: "ready" }
+  | { status: "pending"; promise: Promise<unknown> }
+  | { status: "failed" };
+
+function selectInventoryItem(
+  bot: BotLike,
+  item: ItemLike,
+  name: string,
+): SelectResult {
+  if (currentlyHeld(bot, name)) return { status: "ready" };
+  const hotbar = hotbarIndex(bot, item);
+  if (typeof bot.equip === "function") {
+    let result: unknown;
+    try {
+      result = bot.equip(item, "hand");
+    } catch {
+      result = undefined;
+      if (hotbar !== undefined && typeof bot.setQuickBarSlot === "function") {
+        try {
+          bot.setQuickBarSlot(hotbar);
+          return { status: "ready" };
+        } catch {
+          return { status: "failed" };
+        }
+      }
+      return { status: "failed" };
+    }
+    const thenable = isThenable(result);
+    if (currentlyHeld(bot, name) || hotbar !== undefined) {
+      if (
+        hotbar !== undefined &&
+        !currentlyHeld(bot, name) &&
+        typeof bot.setQuickBarSlot === "function"
+      ) {
+        try {
+          bot.setQuickBarSlot(hotbar);
+        } catch {
+          // The hotbar slot was already selected via equip on a real client.
+        }
+      }
+      if (thenable) detachPromise(result);
+      return { status: "ready" };
+    }
+    if (thenable) {
+      return {
+        status: "pending",
+        promise: Promise.resolve(result).then(() => {
+          if (
+            !currentlyHeld(bot, name) &&
+            hotbar !== undefined &&
+            typeof bot.setQuickBarSlot === "function"
+          ) {
+            try {
+              bot.setQuickBarSlot(hotbar);
+            } catch {
+              // Best effort.
+            }
+          }
+        }),
+      };
+    }
+    return { status: "ready" };
+  }
+  if (hotbar !== undefined && typeof bot.setQuickBarSlot === "function") {
+    try {
+      bot.setQuickBarSlot(hotbar);
+      return { status: "ready" };
+    } catch {
+      return { status: "failed" };
+    }
+  }
+  return { status: "failed" };
+}
+
+function waterBucketUsable(bot: BotLike, item: ItemLike): boolean {
+  return (
+    typeof bot.activateItem === "function" &&
+    typeof bot.deactivateItem === "function" &&
+    (typeof bot.look === "function" || typeof bot.lookAt === "function") &&
+    canSelectItem(bot, item)
+  );
+}
+
+function usableWaterBucket(bot: BotLike): ItemLike | undefined {
+  const item = findInventoryItem(
+    bot,
+    (entry) => normalizeName(entry.name) === WATER_BUCKET,
+  );
+  return item && waterBucketUsable(bot, item) ? item : undefined;
+}
+
+function hasWaterBucket(bot: BotLike): boolean {
+  return !!findInventoryItem(
+    bot,
+    (entry) => normalizeName(entry.name) === WATER_BUCKET,
+  );
+}
+
+function isDisposableBlock(name: string): boolean {
+  return (
+    DISPOSABLE_BLOCKS.has(name) ||
+    /_planks$/.test(name) ||
+    /_wool$/.test(name) ||
+    name === "wool" ||
+    /_terracotta$/.test(name)
+  );
+}
+
+function planBlockClutch(
+  bot: BotLike,
+  feet: Vec3,
+): BlockClutchPlan | undefined {
+  const item = findInventoryItem(bot, (entry) =>
+    isDisposableBlock(normalizeName(entry.name)),
+  );
+  if (!item || typeof bot.placeBlock !== "function") return undefined;
+  if (!canSelectItem(bot, item)) return undefined;
+  const target = new Vec3(
+    Math.floor(feet.x),
+    Math.floor(feet.y) - 1,
+    Math.floor(feet.z),
+  );
+  const targetName = blockName(bot, target);
+  if (!targetName || !isPassable(targetName) || isDangerousBlock(targetName))
+    return undefined;
+  const eye = eyePosition(bot) ?? feet;
+  if (target.offset(0.5, 0.5, 0.5).distanceTo(eye) > PLACEMENT_REACH)
+    return undefined;
+  for (const dir of PLACEMENT_FACES) {
+    const reference = target.plus(dir);
+    const name = blockName(bot, reference);
+    if (
+      !name ||
+      isPassable(name) ||
+      isDangerousBlock(name) ||
+      isWaterName(name)
+    )
+      continue;
+    return {
+      itemName: normalizeName(item.name),
+      ...(item.slot !== undefined ? { itemSlot: item.slot } : {}),
+      reference,
+      face: dir.scaled(-1),
+      target,
+    };
+  }
+  return undefined;
+}
+
+function yawPitchTo(
+  eye: Vec3,
+  point: Vec3,
+): { yaw: number; pitch: number } | undefined {
+  const dx = point.x - eye.x;
+  const dy = point.y - eye.y;
+  const dz = point.z - eye.z;
+  if (![dx, dy, dz].every(Number.isFinite)) return undefined;
+  const horizontal = Math.hypot(dx, dz);
+  if (horizontal < 1e-4 && Math.abs(dy) < 1e-4) return undefined;
+  const yaw = Math.atan2(-dx, -dz);
+  const rawPitch =
+    horizontal < 1e-6
+      ? dy < 0
+        ? -HALF_PI
+        : HALF_PI
+      : Math.atan2(dy, horizontal);
+  return {
+    yaw,
+    pitch: Math.max(-HALF_PI, Math.min(HALF_PI, rawPitch)),
+  };
+}
+
+function callLook(bot: BotLike, yaw: number, pitch: number): boolean {
+  if (typeof bot.look !== "function") return false;
+  if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return false;
+  try {
+    const result = bot.look(
+      yaw,
+      Math.max(-HALF_PI, Math.min(HALF_PI, pitch)),
+      true,
+    );
+    detachPromise(result);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function callLookAt(bot: BotLike, point: Vec3): boolean {
+  if (typeof bot.lookAt !== "function") return false;
+  try {
+    const result = bot.lookAt(point, true);
+    detachPromise(result);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function facePoint(bot: BotLike, point: Vec3 | undefined): boolean {
+  const p = toVec(point);
+  const eye = eyePosition(bot);
+  if (!p || !eye) return false;
+  const angles = yawPitchTo(eye, p);
+  if (!angles) return false;
+  if (callLook(bot, angles.yaw, angles.pitch)) return true;
+  return callLookAt(bot, p);
+}
+
+function lookDown(bot: BotLike): boolean {
+  const yaw =
+    typeof bot.entity?.yaw === "number" && Number.isFinite(bot.entity.yaw)
+      ? bot.entity.yaw
+      : 0;
+  if (callLook(bot, yaw, -HALF_PI)) return true;
+  const feet = toVec(bot.entity?.position);
+  return feet ? callLookAt(bot, feet.offset(0, -2, 0)) : false;
+}
+
+function blockObjectAt(
+  bot: BotLike,
+  pos: Vec3,
+): { name?: string; position?: Vec3 } | undefined {
+  try {
+    if (typeof bot.blockAt !== "function") return undefined;
+    const block = bot.blockAt(pos);
+    if (!block) return undefined;
+    if (toVec(block.position)) return block;
+    return { ...block, position: pos };
+  } catch {
+    return undefined;
+  }
 }
 
 /** World-space voting controls relative to the bot's current yaw. */
@@ -401,6 +851,7 @@ function detectEnvironmental(
     const escape = escapeFromBlockHazard(bot, feet, preferWater);
     const controls = { ...escape.controls };
     if (/lava|fire/.test(blockHazard)) controls.jump = true;
+    const waterBucket = !inWater && !!usableWaterBucket(bot);
     return {
       id: `lava:${blockHazard}`,
       kind: "lava",
@@ -411,6 +862,9 @@ function detectEnvironmental(
       hazard: blockHazard,
       distance: 0,
       dodgeDirection: escape.direction,
+      ...(waterBucket
+        ? { waterBucket: true, aimPoint: feet.offset(0, -2, 0) }
+        : {}),
     };
   }
 
@@ -444,12 +898,11 @@ function detectEnvironmental(
     const hit = scanColumn(bot, feet, FALL_SCAN_DEPTH);
     if (hit.kind !== "safe" && (hit.kind === "none" || hit.drop > FALL_DAMAGE_HEIGHT)) {
       const steer = steerToSafeLanding(bot, feet);
-      return {
+      const base = {
         id: "fall",
-        kind: "fall",
-        action: "safe_block",
+        kind: "fall" as const,
+        action: "safe_block" as const,
         priority: REFLEX_PRIORITY.fall,
-        controls: steer ? steer.controls : { stop: true },
         reason:
           hit.kind === "none"
             ? "falling with no safe landing below"
@@ -457,6 +910,30 @@ function detectEnvironmental(
         hazard: hit.kind === "none" ? "void" : hit.name,
         distance: hit.kind === "none" ? 0 : hit.drop,
         dodgeDirection: steer?.direction,
+      };
+      if (usableWaterBucket(bot)) {
+        return {
+          ...base,
+          controls: { stop: true },
+          waterBucket: true,
+          aimPoint: feet.offset(0, -2, 0),
+        };
+      }
+      // Only fall back to a block when no water bucket is carried; a carried
+      // but unusable bucket keeps the conservative steering/stopping path.
+      const blockClutch = !hasWaterBucket(bot)
+        ? planBlockClutch(bot, feet)
+        : undefined;
+      if (blockClutch) {
+        return {
+          ...base,
+          controls: { stop: true },
+          blockClutch,
+        };
+      }
+      return {
+        ...base,
+        controls: steer ? steer.controls : { stop: true },
       };
     }
   }
@@ -504,6 +981,7 @@ function detectEnvironmental(
     (typeof self?.fireTicks === "number" && self.fireTicks > 0);
   if (onFire && !inWater) {
     const escape = escapeFromBlockHazard(bot, feet, true);
+    const waterBucket = !!usableWaterBucket(bot);
     return {
       id: "on_fire",
       kind: "on_fire",
@@ -514,6 +992,9 @@ function detectEnvironmental(
       hazard: "fire",
       distance: 0,
       dodgeDirection: escape.direction,
+      ...(waterBucket
+        ? { waterBucket: true, aimPoint: feet.offset(0, -2, 0) }
+        : {}),
     };
   }
   return undefined;
@@ -652,6 +1133,9 @@ export function detectProjectileReflexes(
     const timeToImpact = Math.max(0, tTicks / 20);
     const dodgeDir = projectileDodgeDirection(pos, travel, center, tTicks, e.id);
     const impactPoint = pos.plus(travel.scaled(tTicks));
+    const sourceHeight =
+      typeof e.height === "number" && e.height > 0 ? e.height : 0.5;
+    const aimPoint = pos.offset(0, sourceHeight * 0.5, 0);
     const base = {
       id: `projectile:${name}:${String(e.id ?? pos.x + "," + pos.z)}`,
       kind: "projectile" as const,
@@ -663,6 +1147,7 @@ export function detectProjectileReflexes(
       timeToImpact,
       distance,
       impactPoint,
+      aimPoint,
       dodgeDirection: dodgeDir,
     };
 
@@ -731,6 +1216,8 @@ type AppliedReflex = {
   id: string;
   controls: ReflexControl[];
   shieldHand?: "hand" | "offhand";
+  /** Whether an activated held item (shield or water bucket) must be released. */
+  itemActive?: boolean;
   abortSignal?: AbortSignal;
   abortListener?: () => void;
 };
@@ -789,7 +1276,8 @@ function releaseApplied(bot: Bot) {
     }
   }
   const b = bot as unknown as BotLike;
-  if (applied.shieldHand) {
+  if (applied.itemActive || applied.shieldHand) {
+    applied.itemActive = false;
     try {
       if (typeof b.deactivateItem === "function") b.deactivateItem();
     } catch {
@@ -843,10 +1331,52 @@ function bindAbort(bot: Bot, applied: AppliedReflex, signal: AbortSignal) {
   signal.addEventListener("abort", listener, { once: true });
 }
 
+function reflexCancelled(options: ApplyReflexOptions) {
+  return !!options.signal?.aborted || (!!options.active && !options.active());
+}
+
+function registerApplied(
+  bot: Bot,
+  applied: AppliedReflex,
+  options: ApplyReflexOptions,
+): boolean {
+  const state = botState(bot);
+  state.applied = applied;
+  if (options.signal) bindAbort(bot, applied, options.signal);
+  if (reflexCancelled(options)) {
+    clearReflex(bot);
+    return false;
+  }
+  return true;
+}
+
+function appliedCurrent(bot: Bot, applied: AppliedReflex) {
+  return botReflexStates.get(bot)?.applied === applied;
+}
+
+function setReflexControls(
+  bot: BotLike,
+  controls: ReflexControls,
+): ReflexControl[] {
+  const appliedControls: ReflexControl[] = [];
+  for (const control of MOVEMENT_CONTROLS) {
+    if (!controls[control]) continue;
+    if (typeof bot.setControlState !== "function") continue;
+    try {
+      bot.setControlState(control, true);
+      appliedControls.push(control);
+    } catch {
+      // Skip a rejected individual control.
+    }
+  }
+  return appliedControls;
+}
+
 /**
  * Apply a reflex action through safe player controls. Respects abort/active
  * guards, clears conflicting control states, and tracks cleanup on the bot so
- * later release/abort does not leave movement or a raised shield stuck.
+ * later release/abort does not leave movement, a raised shield or a used water
+ * bucket stuck.
  */
 export function applyReflex(
   bot: Bot,
@@ -854,7 +1384,7 @@ export function applyReflex(
   options: ApplyReflexOptions = {},
 ): boolean {
   if (!action) return false;
-  if (options.signal?.aborted || (options.active && !options.active())) {
+  if (reflexCancelled(options)) {
     clearReflex(bot);
     return false;
   }
@@ -865,36 +1395,280 @@ export function applyReflex(
   } catch {
     // A cleanup/stop callback failing must not prevent the urgent reflex.
   }
-  if (options.signal?.aborted || (options.active && !options.active())) {
+  if (reflexCancelled(options)) {
     clearReflex(bot);
     return false;
   }
 
   const state = botState(bot);
 
+  const applyFallbackControls = (controls: ReflexControls): boolean => {
+    clearAllControls(b);
+    if (controls.stop) {
+      return registerApplied(bot, { id: action.id, controls: [] }, options);
+    }
+    const appliedControls = setReflexControls(b, controls);
+    if (!appliedControls.length) return true;
+    return registerApplied(
+      bot,
+      { id: action.id, controls: appliedControls },
+      options,
+    );
+  };
+
   if (action.action === "block") {
-    const hand = action.shieldHand ?? shieldHand(bot);
+    const hazard = normalizeName(action.hazard ?? action.sourceName);
+    if (hazard && !SHIELD_BLOCKABLE.has(hazard)) return false;
+    const hand = shieldHand(bot);
     if (!hand || typeof b.activateItem !== "function") return false;
     clearAllControls(b);
+    // Face the incoming projectile/source before raising the shield so the
+    // directional block covers the correct side. Best effort only.
+    if (action.aimPoint) facePoint(b, action.aimPoint);
     try {
       b.activateItem(hand === "offhand");
     } catch {
       return false;
     }
+    return registerApplied(
+      bot,
+      {
+        id: action.id,
+        controls: [],
+        shieldHand: hand,
+        itemActive: true,
+      },
+      options,
+    );
+  }
+
+  if (action.action === "safe_block" && action.waterBucket) {
+    clearAllControls(b);
+    const item = usableWaterBucket(b);
+    if (!item) return applyFallbackControls(action.controls ?? { stop: true });
     const applied: AppliedReflex = {
       id: action.id,
       controls: [],
-      shieldHand: hand,
+      itemActive: false,
     };
-    state.applied = applied;
-    if (options.signal) {
-      bindAbort(bot, applied, options.signal);
-      if (options.signal.aborted) {
+    if (!registerApplied(bot, applied, options)) return false;
+    let settled = false;
+    const fail = () => {
+      if (settled || !appliedCurrent(bot, applied)) return;
+      settled = true;
+      releaseApplied(bot);
+      if (reflexCancelled(options)) {
         clearReflex(bot);
-        return false;
+        return;
       }
+      applyFallbackControls(action.controls ?? { stop: true });
+    };
+    const proceed = () => {
+      if (settled || !appliedCurrent(bot, applied)) return;
+      if (reflexCancelled(options)) {
+        clearReflex(bot);
+        return;
+      }
+      lookDown(b);
+      try {
+        if (typeof b.activateItem !== "function") throw new Error("no activate");
+        b.activateItem(false);
+        applied.itemActive = true;
+        settled = true;
+      } catch {
+        fail();
+      }
+    };
+    const selection = selectInventoryItem(b, item, WATER_BUCKET);
+    if (selection.status === "ready") {
+      proceed();
+      return settled || appliedCurrent(bot, applied);
     }
-    return true;
+    if (selection.status === "pending") {
+      selection.promise.then(
+        () => {
+          if (settled || !appliedCurrent(bot, applied)) return;
+          if (reflexCancelled(options)) {
+            clearReflex(bot);
+            return;
+          }
+          proceed();
+        },
+        () => {
+          if (settled || !appliedCurrent(bot, applied)) return;
+          if (reflexCancelled(options)) {
+            clearReflex(bot);
+            return;
+          }
+          fail();
+        },
+      );
+      return true;
+    }
+    fail();
+    return settled || appliedCurrent(bot, applied);
+  }
+
+  if (action.action === "safe_block" && action.blockClutch) {
+    clearAllControls(b);
+    const plan = action.blockClutch;
+    const itemName = normalizeName(plan.itemName);
+    const item = findInventoryItem(
+      b,
+      (entry) => normalizeName(entry.name) === itemName,
+    );
+    const reference = blockObjectAt(b, plan.reference);
+    const referenceName = blockName(b, plan.reference);
+    const targetName = blockName(b, plan.target);
+    if (
+      !item ||
+      !isDisposableBlock(itemName) ||
+      !reference ||
+      !referenceName ||
+      isPassable(referenceName) ||
+      isDangerousBlock(referenceName) ||
+      isWaterName(referenceName) ||
+      !targetName ||
+      !isPassable(targetName) ||
+      isDangerousBlock(targetName) ||
+      typeof b.placeBlock !== "function" ||
+      !canSelectItem(b, item)
+    ) {
+      return applyFallbackControls(action.controls ?? { stop: true });
+    }
+    const applied: AppliedReflex = { id: action.id, controls: [] };
+    if (!registerApplied(bot, applied, options)) return false;
+    let settled = false;
+    const fail = () => {
+      if (settled || !appliedCurrent(bot, applied)) return;
+      settled = true;
+      releaseApplied(bot);
+      if (reflexCancelled(options)) {
+        clearReflex(bot);
+        return;
+      }
+      applyFallbackControls(action.controls ?? { stop: true });
+    };
+    const proceed = () => {
+      if (settled || !appliedCurrent(bot, applied)) return;
+      if (reflexCancelled(options)) {
+        clearReflex(bot);
+        return;
+      }
+      facePoint(b, plan.target.offset(0.5, 0.5, 0.5));
+      try {
+        const result = b.placeBlock!(reference, plan.face);
+        if (isThenable(result)) {
+          Promise.resolve(result).then(
+            () => {
+              if (appliedCurrent(bot, applied)) settled = true;
+            },
+            () => fail(),
+          );
+        } else {
+          settled = true;
+        }
+      } catch {
+        fail();
+      }
+    };
+    const selection = selectInventoryItem(b, item, itemName);
+    if (selection.status === "ready") {
+      proceed();
+      return settled || appliedCurrent(bot, applied);
+    }
+    if (selection.status === "pending") {
+      selection.promise.then(
+        () => {
+          if (settled || !appliedCurrent(bot, applied)) return;
+          if (reflexCancelled(options)) {
+            clearReflex(bot);
+            return;
+          }
+          proceed();
+        },
+        () => {
+          if (settled || !appliedCurrent(bot, applied)) return;
+          if (reflexCancelled(options)) {
+            clearReflex(bot);
+            return;
+          }
+          fail();
+        },
+      );
+      return true;
+    }
+    fail();
+    return settled || appliedCurrent(bot, applied);
+  }
+
+  if (action.action === "escape" && action.waterBucket) {
+    const item = usableWaterBucket(b);
+    if (item) {
+      clearAllControls(b);
+      const controls = action.controls ?? {};
+      const applied: AppliedReflex = {
+        id: action.id,
+        controls: [],
+        itemActive: false,
+      };
+      if (!registerApplied(bot, applied, options)) return false;
+      let settled = false;
+      const applyMovement = () => {
+        clearAllControls(b);
+        applied.controls = setReflexControls(b, controls);
+        settled = true;
+      };
+      const proceed = () => {
+        if (settled || !appliedCurrent(bot, applied)) return;
+        if (reflexCancelled(options)) {
+          clearReflex(bot);
+          return;
+        }
+        lookDown(b);
+        try {
+          if (typeof b.activateItem !== "function")
+            throw new Error("no activate");
+          b.activateItem(false);
+          applied.itemActive = true;
+        } catch {
+          // Water unavailable at activation time: fall back to movement.
+          applyMovement();
+          return;
+        }
+        // Movement controls follow the first escape action (water placement).
+        applyMovement();
+      };
+      const selection = selectInventoryItem(b, item, WATER_BUCKET);
+      if (selection.status === "ready") {
+        proceed();
+        return settled || appliedCurrent(bot, applied);
+      }
+      if (selection.status === "pending") {
+        selection.promise.then(
+          () => {
+            if (settled || !appliedCurrent(bot, applied)) return;
+            if (reflexCancelled(options)) {
+              clearReflex(bot);
+              return;
+            }
+            proceed();
+          },
+          () => {
+            if (settled || !appliedCurrent(bot, applied)) return;
+            if (reflexCancelled(options)) {
+              clearReflex(bot);
+              return;
+            }
+            applyMovement();
+          },
+        );
+        return true;
+      }
+      applyMovement();
+      return settled || appliedCurrent(bot, applied);
+    }
+    // No usable water bucket at apply time: use the normal movement path.
   }
 
   const controls = action.controls ?? {};
@@ -905,35 +1679,20 @@ export function applyReflex(
     return true;
   }
 
-  const appliedControls: ReflexControl[] = [];
-  for (const control of MOVEMENT_CONTROLS) {
-    if (!controls[control]) continue;
-    if (typeof b.setControlState !== "function") continue;
-    try {
-      b.setControlState(control, true);
-      appliedControls.push(control);
-    } catch {
-      // Skip a rejected individual control.
-    }
-  }
+  const appliedControls = setReflexControls(b, controls);
   if (!appliedControls.length) {
     // An action with no applicable control still clears conflicts, but there
     // is nothing to release later.
     return true;
   }
-  const applied: AppliedReflex = {
-    id: action.id,
-    controls: appliedControls,
-  };
-  state.applied = applied;
-  if (options.signal) {
-    bindAbort(bot, applied, options.signal);
-    if (options.signal.aborted) {
-      clearReflex(bot);
-      return false;
-    }
-  }
-  return true;
+  return registerApplied(
+    bot,
+    {
+      id: action.id,
+      controls: appliedControls,
+    },
+    options,
+  );
 }
 
 export type ReflexControllerOptions = {

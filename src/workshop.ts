@@ -70,7 +70,15 @@ import { homeArea, stationSites, type HomesteadBot } from "./homestead.ts";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { setTimeout as delay } from "node:timers/promises";
-import { inventory, withMoveLease } from "./skills.ts";
+import {
+  inventory,
+  Skills,
+  withMoveLease,
+  withControlLease,
+  runControlAction,
+  runWithControlLease,
+} from "./skills.ts";
+import type { ControlLease } from "./supervisor.ts";
 import type { Recovery } from "./brain.ts";
 import { failureCategory, failureDetail } from "./recovery.ts";
 import { air, house, inside, pos, xyz, type Point } from "./world.ts";
@@ -540,6 +548,46 @@ export async function workshop(
       { label },
     );
   };
+  const supervisorOf = () => home.supervisor ?? s.supervisor;
+  const withLease = <T>(
+    category: string,
+    label: string,
+    run: (lease: ControlLease | undefined) => Promise<T>,
+  ): Promise<T> =>
+    withControlLease(b, supervisorOf(), run, { category, label });
+  const openContainerLeased = (block: any) =>
+    runControlAction(b, () => b.openContainer(block), {
+      cleanup: "window",
+      onLate: (w: any) => {
+        try {
+          w?.close?.();
+        } catch {}
+      },
+    });
+  const openFurnaceLeased = (block: any) =>
+    runControlAction(b, () => b.openFurnace(block), {
+      cleanup: "window",
+      onLate: (w: any) => {
+        try {
+          w?.close?.();
+        } catch {}
+      },
+    });
+  const collectOreLeased = (
+    sk: Skills,
+    at: Vec3,
+    item: string,
+    before: number,
+    ok: (p: Vec3) => boolean,
+  ) =>
+    withLease("dig", "quarry", (lease) =>
+      runWithControlLease(
+        b,
+        lease,
+        () => collectOre(sk, at, item, before, ok),
+        { cleanup: "dig" },
+      ),
+    );
   async function robustWalk(goal: pf.goals.Goal): Promise<void> {
     s.check();
     await withMoveLease(
@@ -572,6 +620,15 @@ export async function workshop(
   };
 
   async function readContainerCounts(p: Vec3, reach = 4) {
+    return withLease("window", "container-read", (lease) =>
+      readContainerCountsOnLease(p, reach, lease),
+    );
+  }
+  async function readContainerCountsOnLease(
+    p: Vec3,
+    reach = 4,
+    lease?: ControlLease,
+  ) {
     const name = home.read(p);
     if (
       !name ||
@@ -590,9 +647,11 @@ export async function workshop(
     }
     if (b.currentWindow || s.threat() || home.halted) return undefined;
     let counts: Record<string, number> | undefined;
-    const w = await b.openContainer(block);
+    lease?.check();
+    const w = await openContainerLeased(block);
     try {
       await delay(160);
+      lease?.check();
       counts = {};
       for (let i = 0; i < w.inventoryStart; i++) {
         const item = w.slots[i];
@@ -956,7 +1015,7 @@ export async function workshop(
     // second click on a door that did move would undo the first.
     for (let attempt = 0; attempt < 2; attempt++) {
       s.check();
-      await b.activateBlock(b.blockAt(door) ?? block);
+      await runControlAction(b, () => b.activateBlock(b.blockAt(door) ?? block), { cleanup: "use" });
       await delay(450);
       for (let i = 0; i < 25 && !moved(); i++) await delay(100);
       if (moved()) return;
@@ -1105,7 +1164,7 @@ export async function workshop(
     const current = b.blockAt(door);
     if (current && String(current.getProperties?.().open) !== String(open)) {
       try {
-        await b.activateBlock(current);
+        await runControlAction(b, () => b.activateBlock(current), { cleanup: "use" });
         await delay(450);
       } catch {}
     }
@@ -1139,6 +1198,11 @@ export async function workshop(
     return false;
   }
   async function craftInner(name: string) {
+    return withLease("window", "craft", (lease) =>
+      craftInnerOnLease(name, lease),
+    );
+  }
+  async function craftInnerOnLease(name: string, lease?: ControlLease) {
     refreshStations();
     const indoor = !rebuilding && hasBench();
     if (indoor) {
@@ -1161,8 +1225,12 @@ export async function workshop(
       throw Error("missing shaped recipe " + name);
     const before = s.count(name);
     s.check();
-    await b.activateBlock(bench, new Vec3(indoor ? 1 : -1, 0, 0));
-    for (let i = 0; i < 30 && !b.currentWindow; i++) await delay(100);
+    lease?.check();
+    await runControlAction(b, () => b.activateBlock(bench, new Vec3(indoor ? 1 : -1, 0, 0)), { cleanup: "use" });
+    for (let i = 0; i < 30 && !b.currentWindow; i++) {
+      lease?.check();
+      await runControlAction(b, () => delay(100));
+    }
     const w = b.currentWindow;
     if (!w || !String(w.type).startsWith("minecraft:crafting"))
       throw Error("workbench unavailable");
@@ -1183,14 +1251,14 @@ export async function workshop(
           const source = item.slot;
           const amount = Math.min(item.count, slots.length);
           s.check();
-          await b.clickWindow(source, 0, 0);
+          await runControlAction(b, () => b.clickWindow(source, 0, 0), { cleanup: "window" });
           await delay(120);
           for (const slot of slots.splice(0, amount)) {
             s.check();
-            await b.clickWindow(slot, 1, 0);
+            await runControlAction(b, () => b.clickWindow(slot, 1, 0), { cleanup: "window" });
             await delay(120);
           }
-          if (w.selectedItem) await b.clickWindow(source, 0, 0);
+          if (w.selectedItem) await runControlAction(b, () => b.clickWindow(source, 0, 0), { cleanup: "window" });
           await delay(180);
         }
       }
@@ -1204,7 +1272,7 @@ export async function workshop(
               .join(","),
         );
       s.check();
-      await b.putAway(0);
+      await runControlAction(b, () => b.putAway(0), { cleanup: "window" });
       await delay(500);
     } finally {
       if (b.currentWindow === w) b.closeWindow(w);
@@ -1223,6 +1291,16 @@ export async function workshop(
   // Ten-plus separate one-item crafts would spend most of the night reopening
   // the same window; mineflayer reuses the open table for one recipe stack.
   async function craftBatch(name: string, times: number, expected?:Operation) {
+    return withLease("window", "craft-batch", (lease) =>
+      craftBatchOnLease(name, times, expected, lease),
+    );
+  }
+  async function craftBatchOnLease(
+    name: string,
+    times: number,
+    expected?: Operation,
+    lease?: ControlLease,
+  ) {
     const count = Math.max(0, Math.floor(times));
     if (!count) return 0;
     const info = b.registry.itemsByName[name];
@@ -1272,8 +1350,12 @@ export async function workshop(
       throw Error("inventory full before batch craft " + name + " free=" + b.inventory.emptySlotCount());
     const before = s.count(name);
     s.check();
-    await b.activateBlock(bench, new Vec3(indoor ? 1 : -1, 0, 0));
-    for (let i = 0; i < 30 && !b.currentWindow; i++) await delay(100);
+    lease?.check();
+    await runControlAction(b, () => b.activateBlock(bench, new Vec3(indoor ? 1 : -1, 0, 0)), { cleanup: "use" });
+    for (let i = 0; i < 30 && !b.currentWindow; i++) {
+      lease?.check();
+      await runControlAction(b, () => delay(100));
+    }
     const w = b.currentWindow;
     if (!w || !String(w.type).startsWith("minecraft:crafting"))
       throw Error("workbench unavailable for " + name);
@@ -1290,13 +1372,13 @@ export async function workshop(
             if (!item) throw Error("missing ingredient " + id + " for " + name);
             const source = item.slot;
             const amount = Math.min(item.count, positions.length);
-            await b.clickWindow(source, 0, 0);
+            await runControlAction(b, () => b.clickWindow(source, 0, 0), { cleanup: "window" });
             await delay(90);
             for (const slot of positions.splice(0, amount)) {
-              await b.clickWindow(slot, 1, 0);
+              await runControlAction(b, () => b.clickWindow(slot, 1, 0), { cleanup: "window" });
               await delay(90);
             }
-            if (w.selectedItem) await b.clickWindow(source, 0, 0);
+            if (w.selectedItem) await runControlAction(b, () => b.clickWindow(source, 0, 0), { cleanup: "window" });
             await delay(110);
           }
         }
@@ -1308,7 +1390,7 @@ export async function workshop(
           );
         if (w.slots[0]?.count!==perCraft) throw Error("unexpected batch output "+name);
         s.check();
-        await b.putAway(0);
+        await runControlAction(b, () => b.putAway(0), { cleanup: "window" });
         await delay(340);
         done++;
         s.check();
@@ -1336,6 +1418,7 @@ export async function workshop(
     p: Vec3,
     fn: (f: any) => Promise<void>,
   ) {
+    return withLease("window", "house-furnace", async (lease) => {
     if (!insideRoom()) {
       if (b.entity.position.distanceTo(p) > 14) await home.returnHome(state);
       try { await enter(); } catch {}
@@ -1348,13 +1431,16 @@ export async function workshop(
     const block = b.blockAt(p);
     if (!block || block.name !== "furnace")
       throw Error("house furnace missing " + xyz(p));
-    const furnace = await b.openFurnace(block);
+    const furnace = await openFurnaceLeased(block);
     try {
-      await fn(furnace);
+      await runWithControlLease(b, lease, () => fn(furnace), {
+        cleanup: "window",
+      });
     } finally {
       try { await furnace.close(); } catch {}
       await delay(220);
     }
+    });
   }
   function missingArmorIron(){
     const costs={head:5,torso:8,legs:7,feet:4};
@@ -1443,6 +1529,11 @@ export async function workshop(
   // Activate the completed bedroom before removing the temporary bed.
   // Never infer success from a closed menu, or from the previous respawn flag.
   async function moveRespawn(){
+    return withLease("window", "respawn", (lease) =>
+      moveRespawnOnLease(lease),
+    );
+  }
+  async function moveRespawnOnLease(lease?: ControlLease){
     const {plan,reader,layout,site}=currentHouse();
     const halted=()=>home.halted||!home.ready()||dusk(b.time.timeOfDay);
     const confirmed=(i:number)=>{
@@ -1462,7 +1553,7 @@ export async function workshop(
         const block=b.blockAt(p);
         checkBuilder(s,halted);
         if(!block || block.name!=="red_bed" || !b.canDigBlock(block) || !safeBed(b,active))return;
-        await b.dig(block,true);
+        await runControlAction(b, () => b.dig(block,true), { cleanup: "dig" });
         await delay(350);
       }
       if(!air(home.read(p)))return;
@@ -1480,7 +1571,7 @@ export async function workshop(
       const block=b.blockAt(p)!;
       await emptyHand();
       checkBuilder(s,halted);
-      await b.activateBlock(block);
+      await runControlAction(b, () => b.activateBlock(block), { cleanup: "use" });
       for(let k=0;k<24&&!b.currentWindow;k++)await delay(100);
       const menu=b.currentWindow;
       if(!menu)return;
@@ -1493,7 +1584,7 @@ export async function workshop(
           menu.slots[3]?.name!=="oak_door" || !safeBed(b,p,menu))return;
         checkBuilder(s,halted);
         b.on("messagestr",ack);
-        await b.clickWindow(3,0,0);
+        await runControlAction(b, () => b.clickWindow(3,0,0), { cleanup: "window" });
         for(let k=0;k<25&&!accepted;k++)await delay(100);
       }finally{
         b.off("messagestr",ack);
@@ -1508,6 +1599,11 @@ export async function workshop(
   }
 
   async function stripShelfLog(item:string){
+    return withLease("use", "strip-timber", (lease) =>
+      stripShelfLogOnLease(item, lease),
+    );
+  }
+  async function stripShelfLogOnLease(item:string, lease?: ControlLease){
     const raw=item.replace(/^stripped_/,"");
     if(!/_(log|wood)$/.test(raw) || !s.count(raw))throw Error("missing shelf timber");
     const {site}=currentHouse();
@@ -1539,19 +1635,19 @@ export async function workshop(
     await delay(180);
     console.log("STRIP_PLACED", JSON.stringify({at:xyz(p), read:home.read(p), rawCount:s.count(raw), expected:logs-1, itemCount:s.count(item)}));
     if(home.read(p)!==raw || s.count(raw)!==logs-1)throw Error("timber placement unconfirmed");
-    await b.equip(axe,"hand");
+    await runControlAction(b, () => b.equip(axe,"hand"), { cleanup: "use" });
     checkBuilder(s,halted);
     const block=b.blockAt(p);
     if(!block||block.name!==raw)throw Error("timber changed");
-    await b.activateBlock(block);
+    await runControlAction(b, () => b.activateBlock(block), { cleanup: "use" });
     await delay(450);
     const stripped=b.blockAt(p);
     checkBuilder(s,halted);
     if(!stripped || stripped.name!==item || !b.canDigBlock(stripped))throw Error("timber strip unconfirmed");
-    await b.dig(stripped,true);
+    await runControlAction(b, () => b.dig(stripped,true), { cleanup: "dig" });
     await delay(400);
     if(s.count(item)===before)
-      await collectOre(s,p,item,before,q=>dryStand(b,q,site.stand));
+      await collectOreLeased(s,p,item,before,q=>dryStand(b,q,site.stand));
     if(!air(home.read(p))||s.count(item)!==before+1)throw Error("shelf timber pickup unconfirmed");
     return "strip:"+item;
   }
@@ -1771,7 +1867,7 @@ export async function workshop(
       if(name==="chest"){
         if(block.getProperties().type!=="single")continue;
         await emptyHand();
-        const chest=await b.openContainer(block);
+        const chest=await openContainerLeased(block);
         let moved=0;
         try{
           if(chest.inventoryStart!==27)continue;
@@ -1784,7 +1880,7 @@ export async function workshop(
             const before=s.count(item.name);
             home.life.inventoryKnown=false;
             try{
-              await chest.withdraw(item.type,item.metadata,item.count);
+              await runControlAction(b, () => chest.withdraw(item.type,item.metadata,item.count), { cleanup: "window" });
             }catch(error){
               console.log("STORE_MOVE_SKIP",item.name,String(error).slice(0,80));
               break;
@@ -1804,16 +1900,16 @@ export async function workshop(
         }
       }else if(name==="furnace"){
         if(existsSync(kilnFile))continue;
-        const furnace=await b.openFurnace(block);
+        const furnace=await openFurnaceLeased(block);
         try{
           if(furnace.inputItem()||furnace.outputItem()||furnace.fuelItem()||furnace.fuel>0)continue;
         }finally{furnace.close();}
       }
-      await b.equip(tool,"hand");
+      await runControlAction(b, () => b.equip(tool,"hand"), { cleanup: "use" });
       check();
       const current=b.blockAt(p);
       if(!current||current.stateId!==block.stateId || !safe() || !b.canDigBlock(current))continue;
-      await b.dig(current,true);
+      await runControlAction(b, () => b.dig(current,true), { cleanup: "dig" });
       await delay(350);
       if(!air(home.read(p)))throw Error("service removal unconfirmed");
       if(name==="chest"){
@@ -1892,7 +1988,7 @@ export async function workshop(
         checkBuilder(s,halted);
         if(!block || !b.canDigBlock(block) || !matchesBuildState(c,block.name,block.getProperties()))
           throw Error("changed attachment");
-        await b.dig(block,true);
+        await runControlAction(b, () => b.dig(block,true), { cleanup: "dig" });
         await delay(350);
       },remove:async c=>{
         const p=pos(c.at);
@@ -1986,7 +2082,7 @@ export async function workshop(
           t.name.endsWith(cover.name==="polished_diorite"?"_pickaxe":"_axe"));
         if(!tool)continue;
         await reachHouseBlock(s,coverPos,feet=>site.stand(feet)&&!feet.equals(coverPos.offset(0,1,0)),halted);
-        await b.equip(tool,"hand");
+        await runControlAction(b, () => b.equip(tool,"hand"), { cleanup: "use" });
         checkBuilder(s,halted);
         const coverBlock=b.blockAt(coverPos);
         const actors=[b.entity.position,...Object.values(b.entities)
@@ -1996,7 +2092,7 @@ export async function workshop(
           reader.read(cell)?.name!=="cobblestone" || !removableSupport(coverPos,reader.readAt,actors))continue;
         // Only expose the deck. The normal journalled builder handles both
         // the replacement and restoring this cover after any interruption.
-        await b.dig(coverBlock,true);
+        await runControlAction(b, () => b.dig(coverBlock,true), { cleanup: "dig" });
         await delay(300);
         if(!air(reader.readAt(cover.at)?.name)) throw Error("unbury cover not removed");
         recoverEmptyCells(plan,journal,reader);
@@ -2060,7 +2156,8 @@ export async function workshop(
     if (insideRoom()) await leaveRoom();
     if(await extendAccess(work))return "extend:roof";
   }
-  const houseRefreshBank = async () => {
+  const houseRefreshBank = async () =>
+    withLease("window", "house-bank", async (lease) => {
     home.life.inventoryKnown = false;
     if (!insideRoom() && b.entity.position.distanceTo(base)>8) await home.returnHome(state);
     refreshChests();
@@ -2072,7 +2169,8 @@ export async function workshop(
       await chestAccess(p);
       await emptyHand();
       s.check();
-      const chest = await b.openContainer(block);
+      lease?.check();
+      const chest = await openContainerLeased(block);
       try {
         const contents = chest.containerItems();
         for (const item of contents)
@@ -2099,7 +2197,7 @@ export async function workshop(
     }
     console.log("HOUSE_BANK", JSON.stringify({ opened, chests: chests.length, kinds: Object.keys(receipts).length }));
     return opened;
-  };
+  });
   const insideRoomAt = (p: Vec3) => {
     const r = p.floored().minus(base);
     return r.x >= 1 && r.x <= 3 && r.z >= 1 && r.z <= 5 && r.y === 1;
@@ -2128,6 +2226,14 @@ export async function workshop(
   }
 
   async function bedMenu(option: "white_bed" | "oak_door") {
+    return withLease("use", "bed-menu", (lease) =>
+      bedMenuOnLease(option, lease),
+    );
+  }
+  async function bedMenuOnLease(
+    option: "white_bed" | "oak_door",
+    lease?: ControlLease,
+  ) {
     if(!state.bed || !safeBed(b,pos(state.bed)))return false;
     if (b.entity.position.distanceTo(pos(state.bed))>10) {
       await home.returnHome(state);
@@ -2181,7 +2287,7 @@ export async function workshop(
     const block = b.blockAt(spots[0]);
     if (!block || !safeBed(b, spots[0])) return false;
     s.check();
-    await b.activateBlock(block);
+    await runControlAction(b, () => b.activateBlock(block), { cleanup: "use" });
     for (let i = 0; i < 30 && !b.currentWindow; i++) await delay(100);
     const w = b.currentWindow;
     if (!w) return false;
@@ -2189,7 +2295,7 @@ export async function workshop(
       const slot = w.slots.findIndex((item) => item?.name === option);
       if (slot < 0 || !safeBed(b, spots[0], w)) return false;
       s.check();
-      await b.clickWindow(slot, 0, 0);
+      await runControlAction(b, () => b.clickWindow(slot, 0, 0), { cleanup: "window" });
       await delay(500);
       return true;
     } finally {
@@ -2200,6 +2306,9 @@ export async function workshop(
   // Actions that stay at the lit base and are safe to continue at night.
   const nightHomeActions = new Set(["forge", "bench", "spare", "lights", "store", "audit", "farm", "bake"]);
   async function sleepThroughNight() {
+    return withLease("use", "sleep", () => sleepThroughNightOnLease());
+  }
+  async function sleepThroughNightOnLease() {
     try {
       const before = b.time.timeOfDay;
       // A recent public-chat request can forbid skipping the night for several
@@ -2233,6 +2342,15 @@ export async function workshop(
     }
   }
   async function placeInner(p: Vec3, name: string) {
+    return withLease("use", "place", (lease) =>
+      placeInnerOnLease(p, name, lease),
+    );
+  }
+  async function placeInnerOnLease(
+    p: Vec3,
+    name: string,
+    lease?: ControlLease,
+  ) {
     await enter();
     const occupied = home.read(p) ?? "air";
     if (
@@ -2247,20 +2365,20 @@ export async function workshop(
       const clutter = b.blockAt(p);
       if (!clutter) throw Error("workstation site occupied");
       s.check();
-      await b.dig(clutter, true);
+      await runControlAction(b, () => b.dig(clutter, true), { cleanup: "dig" });
       await delay(300);
       if (!air(home.read(p))) throw Error("workstation site occupied");
     }
     await walk(base.offset(2, 1, p.z - base.z - 1));
     const item = b.inventory.items().find((i) => i.name === name);
     if (!item) throw Error("missing " + name);
-    await b.equip(item, "hand");
+    await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
     s.check();
     const support = b.blockAt(p.offset(0, -1, 0));
     if (!support) throw Error("workstation support missing");
     await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
     await delay(140);
-    await b.placeBlock(support, new Vec3(0, 1, 0));
+    await runControlAction(b, () => b.placeBlock(support, new Vec3(0, 1, 0)), { cleanup: "use" });
     await delay(350);
     if (home.read(p) !== name) throw Error("placement unconfirmed");
     console.log("PLACED", name, xyz(p));
@@ -2471,7 +2589,7 @@ export async function workshop(
       journey.delays.set("animal:" + animal.id, Date.now() + 90000);
       const tool = bestWeapon() ?? weapon;
       if (tool && (!b.heldItem || b.heldItem.slot !== tool.slot))
-        await b.equip(tool, "hand");
+        await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
       try {
         await walkWithSupervisor(
           new pf.goals.GoalNear(
@@ -2690,12 +2808,12 @@ export async function workshop(
         const block = b.blockAt(p);
         if (!block || block.name !== blockName) throw Error("block changed");
         const tool = b.pathfinder.bestHarvestTool(block);
-        if (tool) await b.equip(tool, "hand");
+        if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
         await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
         await delay(120);
         if (!b.canDigBlock(block)) throw Error("cannot dig " + blockName);
         const beforeDig = count();
-        await b.dig(block, true, "raycast");
+        await runControlAction(b, () => b.dig(block, true, "raycast"), { cleanup: "dig" });
         await delay(300);
         if (!air(home.read(p))) throw Error("dig rejected " + blockName);
         for (let tries = 0; tries < 18 && count() < targetCarried; tries++) {
@@ -2743,6 +2861,16 @@ export async function workshop(
   }
 
   async function harvestTree(preferred?: string, wild = false, scouted = false): Promise<void> {
+    return withLease("dig", "timber", (lease) =>
+      harvestTreeOnLease(preferred, wild, scouted, lease),
+    );
+  }
+  async function harvestTreeOnLease(
+    preferred?: string,
+    wild = false,
+    scouted = false,
+    lease?: ControlLease,
+  ): Promise<void> {
     if (insideRoom()) await leaveRoom();
     const skipped = s.skipped;
     const roots: { root: Vec3; species: string }[] = [];
@@ -2953,18 +3081,18 @@ export async function workshop(
               try {
                 if (cellName !== "air") {
                   const plant = b.blockAt(cell);
-                  if (plant) await b.dig(plant, true);
+                  if (plant) await runControlAction(b, () => b.dig(plant, true), { cleanup: "dig" });
                 }
                 await s.go(
                   new pf.goals.GoalNear(cell.x + 0.5, anchor.y, cell.z + 0.5, 1.5),
                 );
-                await b.equip(item, "hand");
+                await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
                 s.check();
                 const support = b.blockAt(cell.offset(0, -1, 0));
                 if (!support) continue;
                 await b.lookAt(support.position.offset(0.5, 1, 0.5), true);
                 await delay(120);
-                await b.placeBlock(support, new Vec3(0, 1, 0));
+                await runControlAction(b, () => b.placeBlock(support, new Vec3(0, 1, 0)), { cleanup: "use" });
                 await delay(250);
                 if (home.read(cell) === item.name) {
                   boostName = item.name;
@@ -3046,7 +3174,7 @@ export async function workshop(
               b.canDigBlock(hit)
             ) {
               try {
-                await b.dig(hit, true, "raycast");
+                await runControlAction(b, () => b.dig(hit, true, "raycast"), { cleanup: "dig" });
               } catch {}
               await delay(120);
               continue;
@@ -3071,10 +3199,10 @@ export async function workshop(
             continue;
           }
           const tool = b.pathfinder.bestHarvestTool(b.blockAt(v)!);
-          if (tool) await b.equip(tool, "hand");
+          if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
           s.check();
           if (home.read(v) !== logName) continue;
-          await b.dig(b.blockAt(v)!, true, "raycast");
+          await runControlAction(b, () => b.dig(b.blockAt(v)!, true, "raycast"), { cleanup: "dig" });
           await delay(250);
           if (!air(home.read(v))) {
             missed++;
@@ -3123,14 +3251,14 @@ export async function workshop(
             const tb = b.blockAt(tempBlock);
             if (tb && tb.name === boostName) {
               const tool = b.pathfinder.bestHarvestTool(tb);
-              if (tool) await b.equip(tool, "hand");
+              if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
               await b.lookAt(tempBlock.offset(0.5, 0.5, 0.5), true);
               await delay(100);
               if (
                 b.canDigBlock(tb) &&
                 b.blockAtCursor(4.5)?.position.equals(tempBlock)
               )
-                await b.dig(tb, true, "raycast");
+                await runControlAction(b, () => b.dig(tb, true, "raycast"), { cleanup: "dig" });
             }
             await delay(300);
             console.log("TREE_BOOST_CLEAN", xyz(tempBlock), home.read(tempBlock));
@@ -3152,9 +3280,9 @@ export async function workshop(
             const tb = b.blockAt(tempBlock);
             if (tb && tb.name === boostName) {
               const tool = b.pathfinder.bestHarvestTool(tb);
-              if (tool) await b.equip(tool, "hand");
+              if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
               await b.lookAt(tempBlock.offset(0.5, 0.5, 0.5), true);
-              if (b.canDigBlock(tb)) await b.dig(tb, true, "raycast");
+              if (b.canDigBlock(tb)) await runControlAction(b, () => b.dig(tb, true, "raycast"), { cleanup: "dig" });
             }
           } catch {}
         }
@@ -3187,6 +3315,15 @@ export async function workshop(
   }
 
   async function storeGoodsInner(reserve = false, pantryOnly = false) {
+    return withLease("window", "storage", (lease) =>
+      storeGoodsInnerOnLease(reserve, pantryOnly, lease),
+    );
+  }
+  async function storeGoodsInnerOnLease(
+    reserve = false,
+    pantryOnly = false,
+    lease?: ControlLease,
+  ) {
     home.life.inventoryKnown = false;
     await enter();
     refreshChests();
@@ -3238,7 +3375,8 @@ export async function workshop(
       await chestAccess(p);
       await emptyHand();
       s.check();
-      const chest = await b.openContainer(b.blockAt(p)!);
+      lease?.check();
+      const chest = await openContainerLeased(b.blockAt(p)!);
       try {
         // Retiring chests are read for stock, but never refilled.
         const retiring=rebuilding && state.farmExclusion && inside(state.farmExclusion,p);
@@ -3250,7 +3388,7 @@ export async function workshop(
           const amount = Math.min(excess(name), capacity);
           if (amount <= 0) continue;
           try {
-            await chest.deposit(it.type, it.metadata, amount);
+            await runControlAction(b, () => chest.deposit(it.type, it.metadata, amount), { cleanup: "window" });
             await delay(150);
           } catch (error) {
             s.check();
@@ -3313,7 +3451,7 @@ export async function workshop(
         if (s.threat() || home.halted || b.currentWindow) break;
         s.check();
         try {
-          await b.tossStack(item);
+          await runControlAction(b, () => b.tossStack(item), { cleanup: "use" });
         } catch {
           break;
         }
@@ -3571,6 +3709,16 @@ export async function workshop(
     explore = false,
     priorityOnly = false,
   ) {
+    return withLease("dig", "mine", (lease) =>
+      mineOnLease(tier, explore, priorityOnly, lease),
+    );
+  }
+  async function mineOnLease(
+    tier: "iron" | "diamond" = "iron",
+    explore = false,
+    priorityOnly = false,
+    lease?: ControlLease,
+  ) {
     if (!s.threat()) await home.greet?.();
     s.check();
     if (atMineDepth() && blockedMineArea(b.entity.position)) return true;
@@ -3753,9 +3901,9 @@ export async function workshop(
           const support = b.blockAt(spot.support);
           if (!support || !air(home.read(spot.cell)))
             throw Error("torch site changed");
-          await b.equip(b.registry.itemsByName.torch.id, "hand");
+          await runControlAction(b, () => b.equip(b.registry.itemsByName.torch.id, "hand"), { cleanup: "use" });
           s.check();
-          await b.placeBlock(support, spot.face);
+          await runControlAction(b, () => b.placeBlock(support, spot.face), { cleanup: "use" });
           await delay(250);
           const placedName = home.read(spot.cell);
           if (!["torch", "wall_torch"].includes(placedName ?? ""))
@@ -3922,7 +4070,7 @@ export async function workshop(
         if (skipped) return skipped;
         throw Error("no durable pick for " + block.name);
       }
-      if (tool) await b.equip(tool, "hand");
+      if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
       if (!block.canHarvest(b.heldItem?.type ?? null) || !b.canDigBlock(block))
         throw Error("cannot harvest " + block.name);
       await b.lookAt(v.offset(0.5, 0.5, 0.5), true);
@@ -3942,7 +4090,7 @@ export async function workshop(
       const loot = (roofMine()===block.name?roofDrop(block.name):undefined) ??
         oreDrop[block.name.replace(/^deepslate_/, "").replace(/_ore$/, "")];
       const before = loot ? s.count(loot) : 0;
-      await b.dig(oreForPick(block, b.heldItem ?? undefined), true, digFace(v));
+      await runControlAction(b, () => b.dig(oreForPick(block, b.heldItem ?? undefined), true, digFace(v)), { cleanup: "dig" });
       await delay(200);
       if (!pass(v)) throw Error("dig rejected " + v);
       if (state.diamondOre && v.equals(pos(state.diamondOre.ore))) clearDiamond();
@@ -3958,7 +4106,7 @@ export async function workshop(
         s.count("raw_iron"),
       );
       if (loot) {
-        const delta = await collectOre(s, v, loot, before, safe);
+        const delta = await collectOreLeased(s, v, loot, before, safe);
         console.log(delta > 0 ? "ORE_PICKUP" : "ORE_PENDING", loot, delta);
       }
       if (
@@ -4284,7 +4432,7 @@ export async function workshop(
               .items()
               .find((i) => i.name === "cobblestone");
             if (!item) throw Error("no cobblestone");
-            await b.equip(item, "hand");
+            await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
             s.check();
             const face = new Vec3(Math.sign(dir.x), 0, Math.sign(dir.z));
             const ref = b.blockAt(support);
@@ -4300,7 +4448,7 @@ export async function workshop(
                 !floorSolid(support) || !clearArea(areaRead, floorPos, zones) ||
                 b.heldItem?.name !== "cobblestone" || !ref.position.plus(face).equals(floorPos))
               throw Error("bridge site changed");
-            await b.placeBlock(ref, face);
+            await runControlAction(b, () => b.placeBlock(ref, face), { cleanup: "use" });
             await delay(320);
             if (home.read(floorPos) !== "cobblestone" || s.count("cobblestone") !== before - 1)
               throw Error("bridge unconfirmed");
@@ -5009,6 +5157,11 @@ export async function workshop(
   };
   const cursorName = () => b.inventory.selectedItem?.name;
   async function dress() {
+    return withLease("use", "dress", (lease) =>
+      dressOnLease(lease),
+    );
+  }
+  async function dressOnLease(lease?: ControlLease) {
     for (const [name, , slot] of [...upgrades].reverse()) {
       if (
         !slot ||
@@ -5028,14 +5181,14 @@ export async function workshop(
           continue;
         }
         const source = item.slot;
-        await b.clickWindow(source, 0, 0);
+        await runControlAction(b, () => b.clickWindow(source, 0, 0), { cleanup: "window" });
         await delay(150);
         if (cursorName() === name) {
-          await b.clickWindow(b.getEquipmentDestSlot(slot), 0, 0);
+          await runControlAction(b, () => b.clickWindow(b.getEquipmentDestSlot(slot), 0, 0), { cleanup: "window" });
           await delay(180);
         }
         if (b.inventory.selectedItem && !b.inventory.slots[source])
-          await b.clickWindow(source, 0, 0);
+          await runControlAction(b, () => b.clickWindow(source, 0, 0), { cleanup: "window" });
         await delay(450);
         if (b.inventory.selectedItem) throw Error("armor cursor occupied");
       }
@@ -5089,7 +5242,7 @@ export async function workshop(
     await craft(name);
     if (slot) await dress();
     else if (s.count(name))
-      await b.equip(b.registry.itemsByName[name].id, "hand");
+      await runControlAction(b, () => b.equip(b.registry.itemsByName[name].id, "hand"), { cleanup: "use" });
     return false;
   }
   // ---- Field workstation: smelt and craft next to the mine face ----
@@ -5231,7 +5384,7 @@ export async function workshop(
           .items()
           .find((i) => i.name === itemName);
         if (!item) throw Error("missing " + itemName);
-        await b.equip(item, "hand");
+        await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
         await b.lookAt(support.position.offset(0.5, 1, 0.5), true);
         await delay(160);
         s.check();
@@ -5241,7 +5394,7 @@ export async function workshop(
           home.read(cell.offset(0, -1, 0)) !== support.name
         )
           throw Error("field site changed");
-        await b.placeBlock(support, new Vec3(0, 1, 0));
+        await runControlAction(b, () => b.placeBlock(support, new Vec3(0, 1, 0)), { cleanup: "use" });
         await delay(350);
         if (home.read(cell) !== name)
           throw Error("field place unconfirmed " + (home.read(cell) ?? "?"));
@@ -5369,7 +5522,7 @@ export async function workshop(
           throw Error("field furnace missing");
         await b.lookAt(site.offset(0.5, 0.5, 0.5), true);
         await delay(100);
-        const furnace = await b.openFurnace(block);
+        const furnace = await openFurnaceLeased(block);
         try {
           return await fn(furnace);
         } finally {
@@ -5545,7 +5698,7 @@ export async function workshop(
     if (slot) await dress();
     else {
       const item = b.inventory.items().find((i) => i.name === name);
-      if (item) await b.equip(item, "hand");
+      if (item) await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
     }
     console.log("FIELD_CRAFT", name, inventory(b));
     return true;
@@ -5563,7 +5716,7 @@ export async function workshop(
       if (!item) break;
       s.check();
       try {
-        await b.tossStack(item);
+        await runControlAction(b, () => b.tossStack(item), { cleanup: "use" });
       } catch {
         break;
       }
@@ -5713,12 +5866,12 @@ export async function workshop(
       if (!current || air(current.name)) return false;
       if (current.name !== block.name) throw Error("block changed at " + p);
       const tool = b.pathfinder.bestHarvestTool(current);
-      if (tool) await b.equip(tool, "hand");
+      if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
       s.check();
       await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
       await delay(120);
       if (!b.canDigBlock(current)) throw Error("cannot dig " + p);
-      await b.dig(current, true, "raycast");
+      await runControlAction(b, () => b.dig(current, true, "raycast"), { cleanup: "dig" });
       await delay(180);
       if (!air(home.read(p))) throw Error("dig rejected " + p);
       memory.setBlock(p.x, p.y, p.z, home.read(p));
@@ -5846,11 +5999,11 @@ export async function workshop(
         const block = b.blockAt(p);
         if (!block || !block.diggable) continue;
         const tool = b.pathfinder.bestHarvestTool(block);
-        if (tool) await b.equip(tool, "hand");
+        if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
         await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
         await delay(120);
         if (!b.canDigBlock(block)) continue;
-        await b.dig(block, true, "raycast");
+        await runControlAction(b, () => b.dig(block, true, "raycast"), { cleanup: "dig" });
         await delay(250);
         if (!air(home.read(p))) throw Error("salvage dig rejected " + p);
         dug++;
@@ -6184,13 +6337,13 @@ export async function workshop(
       const anchor = target.offset(0, -1, 0);
       const it = b.inventory.items().find((i) => i.name === item);
       if (!it) throw Error("missing test item " + item);
-      await b.equip(it, "hand");
+      await runControlAction(b, () => b.equip(it, "hand"), { cleanup: "use" });
       await delay(200);
       console.log("STD_PRE", xyz(b.entity.position), b.heldItem?.name, b.blockAt(target)?.name, b.blockAt(anchor)?.name, "dist", b.entity.position.distanceTo(target.offset(0.5, 0.5, 0.5)));
       await b.lookAt(anchor.offset(0.5, 1.0, 0.5), true);
       await delay(250);
       try {
-        await b.placeBlock(b.blockAt(anchor)!, new Vec3(0, 1, 0));
+        await runControlAction(b, () => b.placeBlock(b.blockAt(anchor)!, new Vec3(0, 1, 0)), { cleanup: "use" });
       } catch (error) {
         console.log("STD_ERROR", String(error).slice(0, 300));
       }
@@ -6209,10 +6362,10 @@ export async function workshop(
       await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
       await delay(180);
       const tool = b.pathfinder.bestHarvestTool(block);
-      if (tool) await b.equip(tool, "hand");
+      if (tool) await runControlAction(b, () => b.equip(tool, "hand"), { cleanup: "use" });
       await b.lookAt(p.offset(0.5, 0.5, 0.5), true);
       await delay(150);
-      await b.dig(block, true);
+      await runControlAction(b, () => b.dig(block, true), { cleanup: "dig" });
       await delay(300);
       console.log("TEST_DUG", xyz(p), b.blockAt(p)?.name);
     });
@@ -6423,7 +6576,7 @@ export async function workshop(
       if (!block) throw Error("no block");
       const axe = ["diamond_axe", "iron_axe", "stone_axe", "wooden_axe"].find((n) => s.count(n) > 0);
       if (!axe) throw Error("no axe");
-      await b.equip(b.inventory.items().find((i) => i.name === axe)!, "hand");
+      await runControlAction(b, () => b.equip(b.inventory.items().find((i) => i.name === axe)!, "hand"), { cleanup: "use" });
       await delay(150);
       await b.lookAt(target.offset(0.5, 0.5, 0.5), true);
       await delay(150);
@@ -6436,7 +6589,7 @@ export async function workshop(
       if (Math.abs(dx) >= Math.abs(dz) && Math.abs(dx) >= Math.abs(dy)) face = new Vec3(Math.sign(dx) || 1, 0, 0);
       else if (Math.abs(dz) >= Math.abs(dy)) face = new Vec3(0, 0, Math.sign(dz) || 1);
       else face = new Vec3(0, Math.sign(dy) || -1, 0);
-      await b.activateBlock(cur, face);
+      await runControlAction(b, () => b.activateBlock(cur, face), { cleanup: "use" });
       await delay(700);
       const after = b.blockAt(target);
       console.log("FINISH_AFTER", after?.name, after?.stateId, JSON.stringify(after?.getProperties()), "pos", xyz(b.entity.position));
@@ -6513,13 +6666,13 @@ export async function workshop(
       };
       b.on("messagestr", listen);
       try {
-        await b.activateBlock(footBlock);
+        await runControlAction(b, () => b.activateBlock(footBlock), { cleanup: "use" });
         await delay(700);
         const menu = b.currentWindow;
         if (menu?.inventoryStart === 9 && menu.slots[1]?.name === "white_bed" &&
             menu.slots[3]?.name === "oak_door") {
           s.check();
-          await b.clickWindow(3, 0, 0);
+          await runControlAction(b, () => b.clickWindow(3, 0, 0), { cleanup: "window" });
         } else if (menu) console.log("BED_MENU", menu.slots.map((slot: { name?: string } | null) => slot?.name ?? "-"));
         await delay(1400);
       } finally {
@@ -6744,14 +6897,14 @@ export async function workshop(
         if (here && !["air", "short_grass", "fern", "tall_grass"].includes(here.name))
           throw Error("plant spot occupied " + here.name);
         if (here && here.name !== "air") {
-          try { await b.dig(here, true); await delay(200); } catch {}
+          try { await runControlAction(b, () => b.dig(here, true), { cleanup: "dig" }); await delay(200); } catch {}
         }
         const sap = b.inventory.items().find((i) => i.name === "oak_sapling");
         if (!sap) throw Error("no sapling item");
-        await b.equip(sap, "hand");
+        await runControlAction(b, () => b.equip(sap, "hand"), { cleanup: "use" });
         await b.lookAt(below.position.offset(0.5, 1, 0.5), true);
         await delay(150);
-        await b.placeBlock(below, new Vec3(0, 1, 0));
+        await runControlAction(b, () => b.placeBlock(below, new Vec3(0, 1, 0)), { cleanup: "use" });
         await delay(600);
         if (b.blockAt(target)?.name !== "oak_sapling")
           throw Error("sapling place failed got " + (b.blockAt(target)?.name ?? "unknown"));
@@ -6771,11 +6924,11 @@ export async function workshop(
           bmItem = b.inventory.items().find((it) => it.name === "bone_meal");
         }
         if (!bmItem) break;
-        await b.equip(bmItem, "hand");
+        await runControlAction(b, () => b.equip(bmItem, "hand"), { cleanup: "use" });
         await b.lookAt(target.offset(0.5, 0.5, 0.5), true);
         await delay(120);
         const beforeCount = s.count("bone_meal");
-        try { await b.activateBlock(cur, new Vec3(0, 1, 0)); } catch (error) { console.log("PLANT_BONE_ERR", String(error).slice(0, 120)); }
+        try { await runControlAction(b, () => b.activateBlock(cur, new Vec3(0, 1, 0)), { cleanup: "use" }); } catch (error) { console.log("PLANT_BONE_ERR", String(error).slice(0, 120)); }
         await delay(600);
         if (s.count("bone_meal") < beforeCount) used++;
         else console.log("PLANT_BONE_NO_USE", i);
@@ -7019,7 +7172,7 @@ export async function workshop(
           }
           if (dist <= 4.3) {
             const sword = b.inventory.items().find((i) => i.name === "diamond_sword") ?? b.inventory.items().find((i) => i.name.endsWith("_sword"));
-            if (sword) await b.equip(sword, "hand");
+            if (sword) await runControlAction(b, () => b.equip(sword, "hand"), { cleanup: "use" });
             await b.lookAt(target.position.offset(0, (target.height ?? 1.8) * 0.65, 0), true);
             await delay(100);
             if (target.isValid) { b.attack(target); attacks++; }
@@ -7173,11 +7326,11 @@ export async function workshop(
             }
             const anchor = B(stand[0], surfaceY, stand[1]);
             if (!anchor || !solidish(anchor.name)) { console.log("BRIDGE_ANCHOR_BAD", stand.join(","), anchor?.name); blocked = true; break; }
-            await b.equip(cob, "hand");
+            await runControlAction(b, () => b.equip(cob, "hand"), { cleanup: "use" });
             await b.lookAt(new Vec3(px + 0.5, surfaceY + 0.5, pz + 0.5), true);
             await delay(120);
             try {
-              await b.placeBlock(anchor, new Vec3(px - stand[0], 0, pz - stand[1]));
+              await runControlAction(b, () => b.placeBlock(anchor, new Vec3(px - stand[0], 0, pz - stand[1])), { cleanup: "use" });
             } catch (error) {
               console.log("BRIDGE_PLACE_ERROR", px, pz, String(error).slice(0, 120));
             }
@@ -7215,7 +7368,7 @@ export async function workshop(
       const item = b.inventory.items().find((i) => i.name === itemName);
       if (!item) throw Error("item not carried " + itemName);
       const dirs = [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 1, 0), new Vec3(0, -1, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)];
-      await b.equip(item, "hand");
+      await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
       for (const dir of dirs) {
         const anchor = target.minus(dir);
         const ab = b.blockAt(anchor);
@@ -7223,7 +7376,7 @@ export async function workshop(
         const face = target.offset(0.5, 0.5, 0.5).minus(dir.scaled(0.5));
         await b.lookAt(face, true);
         await delay(160);
-        try { await b.placeBlock(ab, dir); } catch (error) { console.log("PLACE_BLOCK_TRY", String(error).slice(0, 100)); }
+        try { await runControlAction(b, () => b.placeBlock(ab, dir), { cleanup: "use" }); } catch (error) { console.log("PLACE_BLOCK_TRY", String(error).slice(0, 100)); }
         await delay(350);
         const now = b.blockAt(target)?.name ?? "air";
         if (now === itemName) {
@@ -7710,7 +7863,7 @@ export async function workshop(
   if (mode === "equip") {
     const pick = b.inventory.items().find((i) => i.name === "iron_pickaxe");
     if (!pick) throw Error("no iron pickaxe");
-    await b.equip(pick, "hand");
+    await runControlAction(b, () => b.equip(pick, "hand"), { cleanup: "use" });
     await delay(500);
     console.log("HAND", b.heldItem?.name, b.health, b.food);
     return;
@@ -7895,6 +8048,17 @@ export async function workshop(
     index?: number,
     optional = false,
   ) {
+    return withLease("window", "withdraw", (lease) =>
+      withdrawInnerOnLease(name, quantity, index, optional, lease),
+    );
+  }
+  async function withdrawInnerOnLease(
+    name: string,
+    quantity: number,
+    index?: number,
+    optional = false,
+    lease?: ControlLease,
+  ) {
     refreshChests();
     const order = index === undefined ? [...chests.keys()].reverse() : [index];
     for (const idx of order) {
@@ -7904,7 +8068,7 @@ export async function workshop(
       await chestAccess(chests[idx]);
       await emptyHand();
       s.check();
-      const chest = await b.openContainer(block);
+      const chest = await openContainerLeased(block);
       try {
         const matching = chest.containerItems().filter((i) => i.name === name);
         const item =
@@ -7914,7 +8078,7 @@ export async function workshop(
         s.check();
         const taken = Math.min(item.count, quantity);
         const before = matching.reduce((sum, i) => sum + i.count, 0);
-        await chest.withdraw(item.type, item.metadata, taken);
+        await runControlAction(b, () => chest.withdraw(item.type, item.metadata, taken), { cleanup: "window" });
         const left = chest.containerItems().reduce((sum, i) => sum + (i.name === name ? i.count : 0), 0);
         if (before - left !== taken || chest.selectedItem) {
           home.life.inventoryKnown = false;
@@ -8366,6 +8530,14 @@ export async function workshop(
     }
 
     async function irrigate(plots: Vec3[]): Promise<boolean> {
+      return withLease("use", "irrigate", (lease) =>
+        irrigateOnLease(plots, lease),
+      );
+    }
+    async function irrigateOnLease(
+      plots: Vec3[],
+      lease?: ControlLease,
+    ): Promise<boolean> {
       if (!kitReady("irrigation") || !plots.length) return false;
       if (!s.count("water_bucket") && !s.count("bucket") &&
           !(bank.bucket ?? 0) && s.count("iron_ingot") < 3) return false;
@@ -8410,7 +8582,12 @@ export async function workshop(
           return true;
         }
         if (insideRoom()) await leaveRoom();
-        const filled = await fetchWater(s, pos(state.site.marker));
+        const filled = await runWithControlLease(
+          b,
+          lease,
+          () => fetchWater(s, pos(state.site.marker)),
+          { cleanup: "use" },
+        );
         if (filled) record("farm", "water-bucket");
         else kitDelay("irrigation", 120000);
         return filled;
@@ -8424,21 +8601,24 @@ export async function workshop(
       state.pendingWater = xyz(target);
       home.save(state);
       if (["grass_block", "dirt"].includes(home.read(target) ?? "")) {
-        await b.dig(b.blockAt(target)!, true);
+        await runControlAction(b, () => b.dig(b.blockAt(target)!, true), { cleanup: "dig" });
         await delay(250);
       }
       if (!air(home.read(target))) throw Error("irrigation basin unavailable");
       if (!basinInReach(b, target)) await s.approach(target.offset(0, -1, 0), 3.8);
       const water = b.inventory.items().find((i) => i.name === "water_bucket");
       if (!water) return false;
-      await b.equip(water, "hand");
+      await runControlAction(b, () => b.equip(water, "hand"), { cleanup: "use" });
       await b.lookAt(target.offset(0.5, 0, 0.5), true);
       s.check();
       if (s.threat() || !valid(target) || !air(home.read(target)) ||
           b.heldItem?.name !== "water_bucket" || !basinInReach(b, target))
         throw Error("irrigation basin changed or obscured");
+      lease?.check();
       b.activateItem();
-      await delay(500);
+      await runWithControlLease(b, lease, () => delay(500), {
+        cleanup: "use",
+      });
       b.deactivateItem();
       if (home.read(target) !== "water") throw Error("irrigation unconfirmed");
       delete state.pendingWater;
@@ -8778,9 +8958,9 @@ export async function workshop(
           await s.approach(p.offset(0, -1, 0), 3.8);
           const block = b.blockAt(p);
           if (block?.name !== "wheat" || !b.canSeeBlock(block)) return false;
-          await b.equip(meal, "hand");
+          await runControlAction(b, () => b.equip(meal, "hand"), { cleanup: "use" });
           s.check();
-          await b.activateBlock(block, new Vec3(0, 1, 0));
+          await runControlAction(b, () => b.activateBlock(block, new Vec3(0, 1, 0)), { cleanup: "use" });
           await delay(350);
           record("farm", "fertilize");
           return true;
@@ -9154,7 +9334,7 @@ export async function workshop(
               if (bush?.name === "sweet_berry_bush" && Number(bush.getProperties().age) >= 2) {
                 await emptyHand();
                 s.check();
-                await b.activateBlock(bush);
+                await runControlAction(b, () => b.activateBlock(bush), { cleanup: "use" });
                 await pickup(s, "sweet_berries", berries);
                 return;
               }
@@ -9222,14 +9402,14 @@ export async function workshop(
           const check=()=>checkBuilder(s,()=>dusk(b.time.timeOfDay)||(!constructionOnly && !!missingArmorIron()),13);
           await walkWithSupervisor(new pf.goals.GoalNear(...xyz(animal.position.floored()),2),check,
             {acceptPath:dryPath,searchMs:500,timeoutMs:10000}, "shear");
-          await b.equip(shears,"hand");
+          await runControlAction(b, () => b.equip(shears,"hand"), { cleanup: "use" });
           await b.lookAt(animal.position.offset(0,0.8,0),true);
           check();
           const eye=b.entity.position.offset(0,1.62,0);
           const ray=animal.position.offset(0,0.8,0).minus(eye);
           if(!wild(animal)||ray.norm()>3 || b.heldItem?.name!=="shears" ||
               b.world.raycast(eye,ray.normalize(),ray.norm()))return;
-          await b.activateEntity(animal);
+          await runControlAction(b, () => b.activateEntity(animal), { cleanup: "use" });
           check();
           await pickup(s,"white_wool",animal.position);
         } else if (t.goal === "clay" && found.has("clay")) {

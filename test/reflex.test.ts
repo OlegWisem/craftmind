@@ -27,6 +27,7 @@ function fakeBot(
     position?: Vec3;
     velocity?: Vec3;
     yaw?: number;
+    pitch?: number;
     onGround?: boolean;
     isInWater?: boolean;
     isInLava?: boolean;
@@ -43,6 +44,7 @@ function fakeBot(
 ) {
   const controls = new Map<string, boolean>();
   const controlLog: [string, boolean][] = [];
+  const events: string[] = [];
   const calls = {
     cleared: 0,
     activate: [] as boolean[],
@@ -50,11 +52,17 @@ function fakeBot(
     attacks: 0,
     pathQueries: 0,
     pathGoals: 0,
+    looks: [] as { yaw: number; pitch: number }[],
+    lookAts: [] as Vec3[],
+    equips: [] as { name?: string; destination?: string }[],
+    quickBarSlots: [] as number[],
+    placeBlocks: [] as { reference: unknown; face: Vec3 }[],
   };
   const self = {
     position: options.position ?? new Vec3(0, 0, 0),
     velocity: options.velocity ?? new Vec3(0, 0, 0),
     yaw: options.yaw ?? 0,
+    pitch: options.pitch ?? 0,
     onGround: options.onGround ?? true,
     height: 1.8,
     isInWater: options.isInWater ?? false,
@@ -63,6 +71,8 @@ function fakeBot(
     ...(options.elytraFlying ? { elytraFlying: true } : {}),
   };
   const entities = options.entities ?? {};
+  const slots = options.slots ?? [];
+  const items = options.items ?? [];
   const bot = Object.assign(new EventEmitter(), {
     entity: self,
     entities,
@@ -73,8 +83,9 @@ function fakeBot(
     heldItem: options.heldItem ?? null,
     quickBarSlot: options.quickBarSlot ?? 0,
     inventory: {
-      slots: options.slots ?? [],
-      items: () => options.items ?? [],
+      slots,
+      hotbarStart: 36,
+      items: () => items,
       selectedItem: options.heldItem ?? null,
     },
     blockAt: options.blocks ?? (() => ({ name: "air" })),
@@ -83,6 +94,7 @@ function fakeBot(
     setControlState(name: string, state: boolean) {
       controls.set(name, state);
       controlLog.push([name, state]);
+      if (state) events.push(`control:${name}`);
     },
     clearControlStates() {
       calls.cleared++;
@@ -90,22 +102,48 @@ function fakeBot(
     },
     activateItem(offhand?: boolean) {
       calls.activate.push(!!offhand);
+      events.push(offhand ? "activate:offhand" : "activate:hand");
     },
     deactivateItem() {
       calls.deactivate++;
+      events.push("deactivate");
     },
-    equip() {
+    equip(item: { name?: string; slot?: number | string }, destination?: string) {
+      calls.equips.push({ name: item?.name, destination });
+      events.push(`equip:${item?.name ?? "unknown"}`);
+      if (destination === "hand" && item) bot.heldItem = item as ItemLike;
       return Promise.resolve();
     },
-    look() {
-      return Promise.resolve();
+    setQuickBarSlot(slot: number) {
+      calls.quickBarSlots.push(slot);
+      events.push(`quickbar:${slot}`);
+      bot.quickBarSlot = slot;
+      const selected = slots[36 + slot];
+      if (selected) {
+        bot.heldItem = selected;
+        bot.inventory.selectedItem = selected;
+      }
     },
-    lookAt() {
+    placeBlock(reference: unknown, face: Vec3) {
+      calls.placeBlocks.push({ reference, face });
+      events.push("placeBlock");
       return Promise.resolve();
     },
     entityAtCursor: () => undefined,
     attack() {
       calls.attacks++;
+    },
+    look(yaw: number, pitch: number) {
+      calls.looks.push({ yaw, pitch });
+      events.push("look");
+      self.yaw = yaw;
+      self.pitch = pitch;
+      return Promise.resolve();
+    },
+    lookAt(point: Vec3) {
+      calls.lookAts.push(point);
+      events.push("lookAt");
+      return Promise.resolve();
     },
     pathfinder: {
       movements: {},
@@ -118,7 +156,7 @@ function fakeBot(
       },
     },
   });
-  return { bot, self, controls, controlLog, calls };
+  return { bot, self, controls, controlLog, calls, events };
 }
 
 function projectile(
@@ -695,4 +733,532 @@ test("guard tick handles falling locally and keeps lava emergency teleport behav
   assert.equal(lavaWatch.escaped(), true);
   assert.equal(lavaRetreats, 1);
   lavaWatch.close();
+});
+
+test("shield block faces the projectile before raising and cleans up on abort", async () => {
+  const arrow = projectile("arrow", new Vec3(6, 1, 0), new Vec3(-1, 0, 0), {
+    id: 80,
+  });
+  const slots: (ItemLike | null | undefined)[] = [];
+  slots[45] = { name: "shield" };
+  const fixture = fakeBot({
+    slots,
+    entities: { 80: arrow },
+    yaw: Math.PI,
+  });
+  const bot = asBot(fixture.bot);
+  const action = detectReflex(bot);
+  assert.equal(action?.action, "block");
+  assert.equal(action?.shieldHand, "offhand");
+  assert.ok(action?.aimPoint);
+  const aborter = new AbortController();
+  assert.equal(applyReflex(bot, action, { signal: aborter.signal }), true);
+  assert.deepEqual(fixture.calls.activate, [true]);
+  assert.equal(fixture.calls.looks.length, 1);
+  const look = fixture.calls.looks[0];
+  // Facing +X from mineflayer yaw convention is -PI/2 (wrapped).
+  const yawError = Math.atan2(
+    Math.sin(look.yaw + Math.PI / 2),
+    Math.cos(look.yaw + Math.PI / 2),
+  );
+  assert.ok(Math.abs(yawError) < 0.02, `yaw was ${look.yaw}`);
+  assert.ok(look.pitch < 0 && look.pitch > -Math.PI / 2);
+  const lookIndex = fixture.events.indexOf("look");
+  const activateIndex = fixture.events.indexOf("activate:offhand");
+  assert.ok(lookIndex >= 0 && activateIndex > lookIndex);
+  aborter.abort();
+  assert.equal(fixture.calls.deactivate, 1);
+  clearReflex(bot);
+  assert.equal(fixture.calls.deactivate, 1);
+
+  // If look is unavailable, fall back to lookAt; a rejecting look promise is
+  // swallowed and must not leave an unhandled rejection.
+  const fallback = fakeBot({ slots, entities: { 80: arrow } });
+  const fallbackBot = asBot(fallback.bot);
+  const fallbackAction = detectReflex(fallbackBot);
+  Reflect.deleteProperty(fallback.bot, "look");
+  assert.equal(applyReflex(fallbackBot, fallbackAction), true);
+  assert.equal(fallback.calls.lookAts.length, 1);
+  assert.equal(fallback.calls.activate.length, 1);
+  clearReflex(fallbackBot);
+
+  const rejecting = fakeBot({ slots, entities: { 80: arrow } });
+  const rejectingBot = asBot(rejecting.bot);
+  const rejectingAction = detectReflex(rejectingBot);
+  rejecting.bot.look = () => Promise.reject(new Error("look failed"));
+  assert.equal(applyReflex(rejectingBot, rejectingAction), true);
+  assert.deepEqual(rejecting.calls.activate, [true]);
+  await Promise.resolve();
+  clearReflex(rejectingBot);
+  assert.equal(rejecting.calls.deactivate, 1);
+});
+
+test("shield block requires both a carried shield and a blockable projectile", () => {
+  const arrow = projectile("arrow", new Vec3(0, 1, 6), new Vec3(0, 0, -1), {
+    id: 81,
+  });
+  const noShield = fakeBot({ entities: { 81: arrow } });
+  const noShieldBot = asBot(noShield.bot);
+  const dodge = detectReflex(noShieldBot);
+  assert.equal(dodge?.action, "dodge");
+  assert.equal(applyReflex(noShieldBot, dodge), true);
+  assert.equal(noShield.calls.activate.length, 0);
+
+  // A crafted block action cannot raise a shield that is not carried.
+  const crafted: ReflexResult = {
+    id: "projectile:arrow:manual",
+    kind: "projectile",
+    action: "block",
+    priority: REFLEX_PRIORITY.projectile,
+    controls: {},
+    reason: "manual block",
+    hazard: "arrow",
+    sourceName: "arrow",
+    shieldHand: "offhand",
+    aimPoint: new Vec3(0, 1, 6),
+  };
+  const missing = fakeBot();
+  assert.equal(applyReflex(asBot(missing.bot), crafted), false);
+  assert.equal(missing.calls.activate.length, 0);
+
+  // Non-blockable projectile-like entities do not trigger detection or block.
+  const slots: (ItemLike | null | undefined)[] = [];
+  slots[45] = { name: "shield" };
+  const bottle = fakeBot({
+    slots,
+    entities: {
+      82: projectile(
+        "experience_bottle",
+        new Vec3(0, 1, 2),
+        new Vec3(0, 0, -1),
+        { id: 82 },
+      ),
+    },
+  });
+  const bottleBot = asBot(bottle.bot);
+  assert.equal(detectReflex(bottleBot), undefined);
+  assert.equal(
+    applyReflex(bottleBot, {
+      ...crafted,
+      hazard: "experience_bottle",
+      sourceName: "experience_bottle",
+    }),
+    false,
+  );
+  assert.equal(bottle.calls.activate.length, 0);
+});
+
+test("falling clutch uses a carried water bucket and deactivates on landing", () => {
+  const falling = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 10 ? { name: "stone" } : { name: "air" }),
+  });
+  const bot = asBot(falling.bot);
+  const result = detectEnvironmentalReflex(bot);
+  assert.equal(result?.kind, "fall");
+  assert.equal(result?.action, "safe_block");
+  assert.equal(result?.waterBucket, true);
+  assert.equal(result?.controls.stop, true);
+  assert.equal(result?.blockClutch, undefined);
+
+  const controller = createReflexController({
+    now: () => 1000,
+    cooldownMs: { fall: 700 },
+  });
+  assert.equal(controller.check(bot)?.waterBucket, true);
+  assert.deepEqual(falling.calls.activate, [false]);
+  assert.ok(
+    falling.calls.equips.some(
+      (call) => call.name === "water_bucket" && call.destination === "hand",
+    ) || falling.calls.quickBarSlots.length > 0,
+  );
+  const down = falling.calls.looks.at(-1);
+  assert.ok(down && down.pitch <= -Math.PI / 2 + 0.01);
+  assert.ok(
+    falling.events.indexOf("look") < falling.events.indexOf("activate:hand"),
+  );
+  assert.equal(falling.calls.deactivate, 0);
+
+  // Still falling: same hazard stays active without re-activating the bucket.
+  assert.equal(controller.check(bot), undefined);
+  assert.equal(falling.calls.activate.length, 1);
+  assert.equal(falling.calls.deactivate, 0);
+
+  // Landing clears the hazard and deactivates the bucket state.
+  falling.self.onGround = true;
+  falling.self.velocity = new Vec3(0, 0, 0);
+  assert.equal(controller.check(bot), undefined);
+  assert.equal(falling.calls.deactivate, 1);
+  assert.equal(controller.current(bot), undefined);
+
+  const voidFall = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "water_bucket", slot: 36 }],
+  });
+  const voidResult = detectEnvironmentalReflex(asBot(voidFall.bot));
+  assert.equal(voidResult?.kind, "fall");
+  assert.equal(voidResult?.hazard, "void");
+  assert.equal(voidResult?.waterBucket, true);
+});
+
+test("fall clutch falls back safely when equipment or APIs are absent and cancellation stops pending use", async () => {
+  const fallingBlocks = (p: Vec3) =>
+    p.y < 10 ? { name: "stone" } : { name: "air" };
+  const bare = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    blocks: fallingBlocks,
+  });
+  const bareResult = detectEnvironmentalReflex(asBot(bare.bot));
+  assert.equal(bareResult?.action, "safe_block");
+  assert.equal(bareResult?.waterBucket, undefined);
+  assert.equal(bareResult?.blockClutch, undefined);
+  assert.equal(bareResult?.controls.stop, true);
+  assert.equal(applyReflex(asBot(bare.bot), bareResult), true);
+  assert.equal(bare.calls.activate.length, 0);
+  assert.equal(bare.calls.placeBlocks.length, 0);
+  clearReflex(asBot(bare.bot));
+
+  // Carried bucket without activateItem: no fake clutch, conservative fallback
+  // even when a disposable block and placement API exist.
+  const noActivate = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [
+      { name: "water_bucket", slot: 36 },
+      { name: "dirt", slot: 37 },
+    ],
+    blocks: (p) => {
+      const y = Math.floor(p.y);
+      if (p.x === 1 && p.z === 0 && y === 19) return { name: "stone" };
+      if (y <= 15) return { name: "stone" };
+      return { name: "air" };
+    },
+  });
+  Reflect.deleteProperty(noActivate.bot, "activateItem");
+  const noActivateResult = detectEnvironmentalReflex(asBot(noActivate.bot));
+  assert.equal(noActivateResult?.waterBucket, undefined);
+  assert.equal(noActivateResult?.blockClutch, undefined);
+  assert.equal(noActivateResult?.controls.stop, true);
+  assert.equal(applyReflex(asBot(noActivate.bot), noActivateResult), true);
+  assert.equal(noActivate.calls.activate.length, 0);
+  assert.equal(noActivate.calls.placeBlocks.length, 0);
+
+  // Bucket in the main inventory without equip/setQuickBarSlot selection.
+  const noSelect = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "water_bucket", slot: 10 }],
+    blocks: fallingBlocks,
+  });
+  Reflect.deleteProperty(noSelect.bot, "equip");
+  const noSelectResult = detectEnvironmentalReflex(asBot(noSelect.bot));
+  assert.equal(noSelectResult?.waterBucket, undefined);
+  assert.equal(noSelectResult?.controls.stop, true);
+  assert.equal(applyReflex(asBot(noSelect.bot), noSelectResult), true);
+  assert.equal(noSelect.calls.activate.length, 0);
+
+  // Pending async equip cancelled before resolution must not activate later.
+  const pending = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "water_bucket", slot: 10 }],
+    blocks: fallingBlocks,
+  });
+  let resolveEquip!: () => void;
+  pending.bot.equip = () =>
+    new Promise<void>((resolve) => {
+      resolveEquip = resolve;
+    });
+  const pendingBot = asBot(pending.bot);
+  const pendingAction = detectEnvironmentalReflex(pendingBot);
+  assert.equal(pendingAction?.waterBucket, true);
+  const aborter = new AbortController();
+  assert.equal(
+    applyReflex(pendingBot, pendingAction, { signal: aborter.signal }),
+    true,
+  );
+  assert.equal(pending.calls.activate.length, 0);
+  aborter.abort();
+  resolveEquip();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(pending.calls.activate.length, 0);
+  assert.equal(pending.calls.deactivate, 0);
+  assert.equal(createReflexController().current(pendingBot), undefined);
+});
+
+test("falling clutch places a supported disposable block when no water bucket is carried", () => {
+  const supportBlocks = (p: Vec3) => {
+    const y = Math.floor(p.y);
+    if (p.x === 1 && p.z === 0 && y === 19) return { name: "stone" };
+    if (y <= 15) return { name: "stone" };
+    return { name: "air" };
+  };
+  const fixture = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "dirt", slot: 37 }],
+    blocks: supportBlocks,
+  });
+  const bot = asBot(fixture.bot);
+  const result = detectEnvironmentalReflex(bot);
+  assert.equal(result?.action, "safe_block");
+  assert.equal(result?.waterBucket, undefined);
+  assert.ok(result?.blockClutch);
+  assert.equal(result?.blockClutch.itemName, "dirt");
+  assert.ok(result?.blockClutch.target.equals(new Vec3(0, 19, 0)));
+  assert.ok(result?.blockClutch.reference.equals(new Vec3(1, 19, 0)));
+  assert.ok(result?.blockClutch.face.equals(new Vec3(-1, 0, 0)));
+  assert.equal(result?.controls.stop, true);
+  assert.equal(applyReflex(bot, result), true);
+  assert.equal(fixture.calls.placeBlocks.length, 1);
+  const placed = fixture.calls.placeBlocks[0];
+  const reference = placed.reference as { name?: string; position?: Vec3 };
+  assert.equal(reference.name, "stone");
+  assert.ok(reference.position?.equals(new Vec3(1, 19, 0)));
+  assert.ok(placed.face.equals(new Vec3(-1, 0, 0)));
+  assert.ok(fixture.calls.equips.some((call) => call.name === "dirt"));
+  assert.ok(
+    fixture.events.indexOf("placeBlock") >
+      fixture.events.findIndex((event) => event.startsWith("equip:")),
+  );
+  clearReflex(bot);
+  assert.equal(fixture.calls.deactivate, 0);
+  for (const [name, value] of fixture.controls)
+    assert.equal(value, false, name);
+
+  // No supported neighbor: no fake placement success, keep stop fallback.
+  const noSupport = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "dirt", slot: 37 }],
+    blocks: (p) => (Math.floor(p.y) <= 15 ? { name: "stone" } : { name: "air" }),
+  });
+  const noSupportResult = detectEnvironmentalReflex(asBot(noSupport.bot));
+  assert.equal(noSupportResult?.blockClutch, undefined);
+  assert.equal(noSupportResult?.controls.stop, true);
+  assert.equal(applyReflex(asBot(noSupport.bot), noSupportResult), true);
+  assert.equal(noSupport.calls.placeBlocks.length, 0);
+
+  // Gravity/valuable blocks are not considered harmless disposable blocks.
+  const sand = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "sand", slot: 37 }],
+    blocks: supportBlocks,
+  });
+  assert.equal(
+    detectEnvironmentalReflex(asBot(sand.bot))?.blockClutch,
+    undefined,
+  );
+
+  // Missing placeBlock API keeps the steering/stopping fallback.
+  const noPlace = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "dirt", slot: 37 }],
+    blocks: supportBlocks,
+  });
+  Reflect.deleteProperty(noPlace.bot, "placeBlock");
+  const noPlaceResult = detectEnvironmentalReflex(asBot(noPlace.bot));
+  assert.equal(noPlaceResult?.blockClutch, undefined);
+  assert.equal(noPlaceResult?.controls.stop, true);
+  assert.equal(applyReflex(asBot(noPlace.bot), noPlaceResult), true);
+  assert.equal(noPlace.calls.deactivate, 0);
+});
+
+test("environment escape activates a water bucket before movement and cleans up", () => {
+  const lava = fakeBot({
+    position: new Vec3(0, 10, 0),
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 10 ? { name: "lava" } : { name: "air" }),
+  });
+  const lavaBot = asBot(lava.bot);
+  const lavaResult = detectEnvironmentalReflex(lavaBot);
+  assert.equal(lavaResult?.kind, "lava");
+  assert.equal(lavaResult?.action, "escape");
+  assert.equal(lavaResult?.waterBucket, true);
+  assert.ok(
+    lavaResult?.controls.jump ||
+      lavaResult?.controls.back ||
+      lavaResult?.controls.left ||
+      lavaResult?.controls.right ||
+      lavaResult?.controls.forward,
+  );
+  const controller = createReflexController({ now: () => 100 });
+  assert.equal(controller.check(lavaBot)?.waterBucket, true);
+  assert.deepEqual(lava.calls.activate, [false]);
+  const activateIndex = lava.events.indexOf("activate:hand");
+  const firstControl = lava.events.findIndex((event) =>
+    event.startsWith("control:"),
+  );
+  assert.ok(activateIndex >= 0 && firstControl > activateIndex);
+  const down = lava.calls.looks.at(-1);
+  assert.ok(down && down.pitch <= -Math.PI / 2 + 0.01);
+  const held = [...lava.controls.entries()]
+    .filter(([, value]) => value)
+    .map(([name]) => name);
+  assert.ok(held.length > 0);
+  assert.equal(controller.check(lavaBot), undefined);
+  assert.equal(lava.calls.activate.length, 1);
+  lava.bot.blockAt = () => ({ name: "air" });
+  assert.equal(controller.check(lavaBot), undefined);
+  assert.equal(lava.calls.deactivate, 1);
+  for (const name of held) assert.equal(lava.controls.get(name), false, name);
+
+  const burning = fakeBot({
+    position: new Vec3(0, 10, 0),
+    onFire: true,
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 10 ? { name: "stone" } : { name: "air" }),
+  });
+  const burningBot = asBot(burning.bot);
+  const burnResult = detectEnvironmentalReflex(burningBot);
+  assert.equal(burnResult?.kind, "on_fire");
+  assert.equal(burnResult?.action, "escape");
+  assert.equal(burnResult?.waterBucket, true);
+  assert.equal(applyReflex(burningBot, burnResult), true);
+  assert.deepEqual(burning.calls.activate, [false]);
+  const burnActivate = burning.events.indexOf("activate:hand");
+  const burnControl = burning.events.findIndex((event) =>
+    event.startsWith("control:"),
+  );
+  assert.ok(burnActivate >= 0 && burnControl > burnActivate);
+  clearReflex(burningBot);
+  assert.equal(burning.calls.deactivate, 1);
+  for (const [name, value] of burning.controls)
+    assert.equal(value, false, name);
+
+  // No bucket: existing movement-only escape behavior is preserved.
+  const bare = fakeBot({
+    position: new Vec3(0, 10, 0),
+    onFire: true,
+    blocks: (p) => (p.y < 10 ? { name: "stone" } : { name: "air" }),
+  });
+  const bareBot = asBot(bare.bot);
+  const bareResult = detectEnvironmentalReflex(bareBot);
+  assert.equal(bareResult?.action, "escape");
+  assert.equal(bareResult?.waterBucket, undefined);
+  assert.equal(applyReflex(bareBot, bareResult), true);
+  assert.equal(bare.calls.activate.length, 0);
+  clearReflex(bareBot);
+  assert.equal(bare.calls.deactivate, 0);
+});
+
+test("water escape cancellation releases bucket and movement controls", () => {
+  const fixture = fakeBot({
+    position: new Vec3(0, 10, 0),
+    onFire: true,
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 10 ? { name: "stone" } : { name: "air" }),
+  });
+  const bot = asBot(fixture.bot);
+  let alive = true;
+  const controller = createReflexController({ now: () => 1 });
+  assert.equal(
+    controller.check(bot, { active: () => alive })?.kind,
+    "on_fire",
+  );
+  assert.deepEqual(fixture.calls.activate, [false]);
+  assert.ok([...fixture.controls.values()].some(Boolean));
+  alive = false;
+  assert.equal(controller.check(bot, { active: () => alive }), undefined);
+  assert.equal(fixture.calls.deactivate, 1);
+  assert.equal(controller.current(bot), undefined);
+  for (const [name, value] of fixture.controls)
+    assert.equal(value, false, name);
+
+  // Replacing an active water escape releases the bucket before new controls.
+  const replacement = fakeBot({
+    position: new Vec3(0, 10, 0),
+    onFire: true,
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 10 ? { name: "stone" } : { name: "air" }),
+  });
+  const replacementBot = asBot(replacement.bot);
+  const action = detectReflex(replacementBot);
+  assert.equal(applyReflex(replacementBot, action), true);
+  assert.equal(replacement.calls.activate.length, 1);
+  const dodge: ReflexResult = {
+    id: "projectile:arrow:override",
+    kind: "projectile",
+    action: "dodge",
+    priority: REFLEX_PRIORITY.projectile,
+    controls: { left: true },
+    reason: "override",
+  };
+  assert.equal(applyReflex(replacementBot, dodge), true);
+  assert.equal(replacement.calls.deactivate, 1);
+  assert.equal(replacement.controls.get("left"), true);
+  clearReflex(replacementBot);
+  assert.equal(replacement.controls.get("left"), false);
+});
+
+test("guard keeps emergency spawn ahead of water reflex and leaves leases alone for on-fire escape", () => {
+  const lava = fakeBot({
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 0 ? { name: "lava" } : { name: "air" }),
+  });
+  let retreats = 0;
+  const lavaWatch = guard(asBot(lava.bot), () => true, () => {
+    retreats++;
+  });
+  lavaWatch.tick();
+  assert.equal(lavaWatch.escaped(), true);
+  assert.equal(retreats, 1);
+  assert.equal(lava.calls.activate.length, 0);
+  lavaWatch.close();
+
+  const supervisor = createControlSupervisor();
+  const moveLease = supervisor.acquire({ owner: "runner", category: "move" });
+  const epoch = supervisor.epoch;
+  const burning = fakeBot({
+    position: new Vec3(0, 10, 0),
+    onFire: true,
+    items: [{ name: "water_bucket", slot: 36 }],
+    blocks: (p) => (p.y < 10 ? { name: "stone" } : { name: "air" }),
+  });
+  const watch = guard(
+    asBot(burning.bot),
+    () => true,
+    () => {
+      retreats++;
+    },
+    undefined,
+    undefined,
+    undefined,
+    { supervisor },
+  );
+  try {
+    watch.tick();
+    assert.equal(watch.reflex()?.kind, "on_fire");
+    assert.equal(watch.reflex()?.waterBucket, true);
+    assert.deepEqual(burning.calls.activate, [false]);
+    assert.equal(retreats, 1);
+    assert.equal(moveLease.ended, false);
+    assert.equal(moveLease.endReason, undefined);
+    assert.equal(supervisor.epoch, epoch);
+    assert.equal(supervisor.holder("bot")?.owner, "runner");
+  } finally {
+    watch.close();
+    moveLease.release();
+    supervisor.close();
+  }
+  assert.equal(burning.calls.deactivate, 1);
+  for (const [name, value] of burning.controls)
+    assert.equal(value, false, name);
 });

@@ -40,7 +40,12 @@ import { Courtesy } from "./courtesy.ts";
 import { guard } from "./defense.ts";
 import { runtimePath } from "./runtime-state.ts";
 import { Store } from "./store.ts";
-import { inventory, Skills, stop } from "./skills.ts";
+import {
+  inventory,
+  Skills,
+  stop,
+  withScopedLease,
+} from "./skills.ts";
 import { walkPauses } from "./walk.ts";
 import { createControlSupervisor } from "./supervisor.ts";
 import { serveLive } from "./live-control.ts";
@@ -521,12 +526,53 @@ export async function runProfile(profile: Profile) {
         1500,
       );
       courtesy.aiReply = (text, context) =>
-        advisor.reply(text, {
-          ...context,
-          persona: profile.persona,
-          botName: b.username,
-          goal: mission!.goal,
-        });
+        withScopedLease(
+          supervisor,
+          {
+            owner: "runner",
+            category: "chat",
+            label: "chat",
+            optional: true,
+          },
+          async (lease, signal) => {
+            const pending = advisor.reply(text, {
+              ...context,
+              persona: profile.persona,
+              botName: b.username,
+              goal: mission!.goal,
+            });
+            if (signal.aborted) {
+              lease?.check();
+              return undefined;
+            }
+            const reply = await new Promise<
+              Awaited<ReturnType<Advisor["reply"]>>
+            >((resolve, reject) => {
+              const onAbort = () => {
+                try {
+                  lease?.check();
+                  reject(new Error("chat lease ended"));
+                } catch (failure) {
+                  reject(failure);
+                }
+              };
+              signal.addEventListener("abort", onAbort, { once: true });
+              pending.then(
+                (value) => {
+                  signal.removeEventListener("abort", onAbort);
+                  resolve(value);
+                },
+                (failure) => {
+                  signal.removeEventListener("abort", onAbort);
+                  reject(failure);
+                },
+              );
+            });
+            if (signal.aborted || !lease?.isCurrent()) return undefined;
+            lease.check();
+            return reply;
+          },
+        );
       home.greet = () => courtesy.greet(false);
       walkPauses.set(b, () =>
         courtesy.needsAttention() ? home.greet : undefined,
@@ -658,25 +704,40 @@ export async function runProfile(profile: Profile) {
       const planning = new AbortController();
       controller = planning;
       const token = supervisor.snapshot();
-      void advisor.mission(snapshot, homestead, planning.signal).then((choice) => {
-        if (
-          planning.signal.aborted ||
-          !supervisor.isCurrent(token) ||
-          !active() ||
-          mission!.goal !== snapshot.goal
-        )
-          return;
-        preparedPlan = choice ?? (
-          homestead && snapshot.goal === profile.goal && snapshot.project &&
-          (cooldown.get("auto") ?? 0) <= Date.now()
-            ? { kind: "workshop", action: "auto", reason: "Continue the configured house and its supplies" }
-            : undefined
-        );
-        if (!choice) {
-          error = "Mission planner unavailable; local survival remains active";
-          nextPlanAt = Date.now() + 15000;
-        }
-      }).finally(() => {
+      let leased = false;
+      void withScopedLease(
+        supervisor,
+        {
+          owner: "runner",
+          category: "model",
+          label: "mission",
+          signal: planning.signal,
+          optional: true,
+        },
+        async (lease, signal) => {
+          leased = true;
+          const choice = await advisor.mission(snapshot, homestead, signal);
+          if (
+            planning.signal.aborted ||
+            !lease?.isCurrent() ||
+            !supervisor.isCurrent(token) ||
+            !active() ||
+            mission!.goal !== snapshot.goal
+          )
+            return;
+          preparedPlan = choice ?? (
+            homestead && snapshot.goal === profile.goal && snapshot.project &&
+            (cooldown.get("auto") ?? 0) <= Date.now()
+              ? { kind: "workshop", action: "auto", reason: "Continue the configured house and its supplies" }
+              : undefined
+          );
+          if (!choice) {
+            error = "Mission planner unavailable; local survival remains active";
+            nextPlanAt = Date.now() + 15000;
+          }
+        },
+      ).finally(() => {
+        if (!leased) nextPlanAt = Date.now() + 2000;
         if (controller === planning) controller = undefined;
       });
     };
@@ -690,25 +751,40 @@ export async function runProfile(profile: Profile) {
       recoveryController = abort;
       nextRecoveryAt = Date.now() + 45000;
       const token = supervisor.snapshot();
-      void advisor.recover({
-        failedAction: request.action,
-        failure: request.category,
-        detail: request.detail,
-        available: ["store", "audit", "farm", "explore", "new-mine", "blocked"],
-        stock: snapshot.inventory,
-        stored: snapshot.stored,
-        recent: snapshot.history.slice(-5),
-      }, abort.signal).then((advice) => {
-        if (
-          advice &&
-          !abort.signal.aborted &&
-          request === recovery &&
-          supervisor.isCurrent(token)
-        ) {
-          request.suggestion = advice.action;
-          record("recovery", `${request.category}: ${advice.action}`);
-        }
-      }).finally(() => {
+      let leased = false;
+      void withScopedLease(
+        supervisor,
+        {
+          owner: "runner",
+          category: "model",
+          label: "recovery",
+          signal: abort.signal,
+          optional: true,
+        },
+        async (lease, signal) => {
+          leased = true;
+          const advice = await advisor.recover({
+            failedAction: request.action,
+            failure: request.category,
+            detail: request.detail,
+            available: ["store", "audit", "farm", "explore", "new-mine", "blocked"],
+            stock: snapshot.inventory,
+            stored: snapshot.stored,
+            recent: snapshot.history.slice(-5),
+          }, signal);
+          if (
+            advice &&
+            !abort.signal.aborted &&
+            request === recovery &&
+            supervisor.isCurrent(token) &&
+            lease?.isCurrent()
+          ) {
+            request.suggestion = advice.action;
+            record("recovery", `${request.category}: ${advice.action}`);
+          }
+        },
+      ).finally(() => {
+        if (!leased) nextRecoveryAt = Date.now() + 5000;
         if (recoveryController === abort) recoveryController = undefined;
       });
     };
