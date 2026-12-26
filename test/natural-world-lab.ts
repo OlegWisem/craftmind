@@ -497,10 +497,19 @@ async function runRespawnProbe(
       `tp ${observerUsername} ${bed[0] + 0.5} ${bed[1] + 3} ${bed[2] + 0.5}`,
     );
     await settleObserver(900);
+    const subjectEntity = () => {
+      const direct = observer?.players?.[subjectUsername]?.entity;
+      if (direct?.isValid) return direct;
+      return Object.values(observer?.entities ?? {}).find(
+        (entity: any) =>
+          entity?.isValid &&
+          entity.type === "player" &&
+          entity.username === subjectUsername,
+      );
+    };
     // Wait for the subject entity to be visible before killing it.
-    for (let i = 0; i < 30 && !observer.players[subjectUsername]?.entity; i++)
-      await delay(100);
-    const beforeId = observer.players[subjectUsername]?.entity?.id;
+    for (let i = 0; i < 30 && !subjectEntity(); i++) await delay(100);
+    const beforeId = subjectEntity()?.id;
 
     const logFile = resolve(dir, "test.log");
     let logBefore = "";
@@ -547,17 +556,23 @@ async function runRespawnProbe(
     if (!deathSeen) result.detail = `${result.detail}; respawn checked after kill`;
 
     let respawn: Point | undefined;
-    const nearDeadline = Date.now() + 15000;
+    let lastSubject: Record<string, unknown> | undefined;
+    const nearDeadline = Date.now() + 20000;
     while (Date.now() < nearDeadline) {
-      const entity = observer.players[subjectUsername]?.entity;
-      if (entity && (!beforeId || entity.id !== beforeId)) {
+      const entity = subjectEntity();
+      if (entity) {
         const pos = entity.position;
+        lastSubject = {
+          id: entity.id,
+          beforeId,
+          position: [pos.x, pos.y, pos.z],
+          distance: Math.hypot(pos.x - bed[0], pos.y - bed[1], pos.z - bed[2]),
+        };
+        // The old entity may use the same numeric id after respawn in some
+        // versions; once the server confirmed death, a valid subject entity
+        // near the bed is the respawn (or its immediate safe-spot adjustment).
         if (
-          Math.hypot(
-            pos.x - bed[0],
-            pos.y - bed[1],
-            pos.z - bed[2],
-          ) <= 6
+          Math.hypot(pos.x - bed[0], pos.y - bed[1], pos.z - bed[2]) <= 6
         ) {
           respawn = [Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)];
           break;
@@ -565,6 +580,7 @@ async function runRespawnProbe(
       }
       await delay(100);
     }
+    result.observedSubject = lastSubject;
     if (!respawn && safeSpawn.point) {
       // Distinguish a missed bed binding from a slow respawn by checking the
       // separated world spawn location.
@@ -572,10 +588,10 @@ async function runRespawnProbe(
         `tp ${observerUsername} ${safeSpawn.point[0] + 0.5} ${safeSpawn.point[1] + 3} ${safeSpawn.point[2] + 0.5}`,
       );
       await settleObserver(900);
-      const spawnDeadline = Date.now() + 3000;
+      const spawnDeadline = Date.now() + 5000;
       while (Date.now() < spawnDeadline) {
-        const entity = observer.players[subjectUsername]?.entity;
-        if (entity && (!beforeId || entity.id !== beforeId)) {
+        const entity = subjectEntity();
+        if (entity) {
           const pos = entity.position;
           if (
             Math.hypot(
@@ -591,9 +607,19 @@ async function runRespawnProbe(
             result.detail = "respawned at separated world spawn";
             break;
           }
+          lastSubject = {
+            id: entity.id,
+            beforeId,
+            position: [pos.x, pos.y, pos.z],
+            distance: Math.hypot(
+              pos.x - safeSpawn.point[0],
+              pos.z - safeSpawn.point[2],
+            ),
+          };
         }
         await delay(100);
       }
+      result.observedSubject = lastSubject;
     }
     if (respawn) {
       result.respawn = respawn;

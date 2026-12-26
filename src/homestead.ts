@@ -259,6 +259,62 @@ export class HomeReturnError extends Error {
   }
 }
 
+/** Direct natural dye sources for a wool color. Every entry is one item ->
+ * one dye of that color in the server's crafting recipes; craft failures fall
+ * back to ordinary sheep gathering. White is handled by chooseBedColor/gather
+ * because white_wool has a dedicated gathering shortcut. */
+export const BED_DYE_SOURCES: Record<string, readonly string[]> = {
+  brown: ["cocoa_beans"],
+  blue: ["lapis_lazuli", "cornflower"],
+  red: ["poppy", "beetroot", "red_tulip", "rose_bush"],
+  yellow: ["dandelion", "sunflower"],
+  black: ["ink_sac"],
+  green: ["cactus"],
+  magenta: ["allium", "lilac"],
+  light_blue: ["blue_orchid"],
+  pink: ["pink_petals", "peony"],
+  orange: ["orange_tulip", "torchflower"],
+  light_gray: ["azure_bluet", "oxeye_daisy"],
+};
+
+export function planBedDye(
+  woolCounts: Record<string, number>,
+  stock: Record<string, number>,
+) {
+  const entries = Object.entries(woolCounts)
+    .filter(([name, count]) => name.endsWith("_wool") && count > 0)
+    .map(([name, count]) => [name.slice(0, -5), count] as const)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const totalWool = entries.reduce((sum, [, count]) => sum + count, 0);
+  const byColor = new Map(entries);
+  const candidates = [
+    ...entries.map(([color]) => color),
+    ...Object.keys(BED_DYE_SOURCES).filter((color) => !byColor.has(color)),
+  ];
+  for (const color of candidates) {
+    const count = byColor.get(color) ?? 0;
+    if (color === "white" || count >= 3) continue;
+    const conversions = 3 - count;
+    if (totalWool - count < conversions) continue;
+    const dye = `${color}_dye`;
+    const haveDye = stock[dye] ?? 0;
+    const dyeToCraft = Math.max(0, conversions - haveDye);
+    const source = (BED_DYE_SOURCES[color] ?? []).find(
+      (item) => (stock[item] ?? 0) >= dyeToCraft,
+    );
+    if (dyeToCraft > 0 && !source) continue;
+    return {
+      color,
+      targetWool: `${color}_wool`,
+      dye,
+      conversions,
+      dyeToCraft,
+      source: source ?? dye,
+    };
+  }
+  return undefined;
+}
+
 export function chooseBedColor(counts: Record<string, number>) {
   const options = Object.entries(counts)
     .filter(([name, count]) => name.endsWith("_wool") && count >= 3)
@@ -908,11 +964,11 @@ export class HomesteadBot {
       root.z + 0.5,
       1.1,
     );
-    for (let round = 0; round < 12; round++) {
+    for (let round = 0; round < 8; round++) {
       sk.check();
       if (
         round > 0 &&
-        (await sk.reachable(goal, true, 6000))
+        (await sk.reachable(goal, true, 1500))
       )
         return true;
       let target: Vec3 | undefined;
@@ -956,7 +1012,7 @@ export class HomesteadBot {
       }
     }
     try {
-      return await sk.reachable(goal, true, 8000);
+      return await sk.reachable(goal, true, 2500);
     } catch {
       return false;
     }
@@ -3035,6 +3091,46 @@ export class HomesteadBot {
               wool[item.name] = (wool[item.name] ?? 0) + item.count;
           const color = chooseBedColor(wool);
           if (!color) {
+            const dyePlan = planBedDye(wool, inventory(b));
+            if (dyePlan) {
+              console.log("BED_DYE_PLAN", JSON.stringify(dyePlan));
+              try {
+                for (let step = 0; step < dyePlan.conversions; step++) {
+                  if (sk.count(dyePlan.dye) <= 0) {
+                    await sk.craft(dyePlan.dye);
+                    if (sk.count(dyePlan.dye) <= 0)
+                      throw Error("dye craft unconfirmed");
+                  }
+                  const source = b.inventory
+                    .items()
+                    .filter(
+                      (item) =>
+                        item?.name?.endsWith("_wool") &&
+                        item.name !== dyePlan.targetWool &&
+                        (item.count ?? 0) > 0,
+                    )
+                    .sort(
+                      (a, c) =>
+                        (c.count ?? 0) - (a.count ?? 0) ||
+                        a.name.localeCompare(c.name),
+                    )[0]?.name;
+                  if (!source || !sk.dyeWool)
+                    throw Error("no source wool for dye");
+                  const before = sk.count(dyePlan.targetWool);
+                  await sk.dyeWool(dyePlan.dye, source, dyePlan.targetWool);
+                  if (sk.count(dyePlan.targetWool) <= before)
+                    throw Error("dyed wool unconfirmed");
+                }
+                const after: Record<string, number> = {};
+                for (const item of b.inventory.items())
+                  if (item.name.endsWith("_wool"))
+                    after[item.name] = (after[item.name] ?? 0) + item.count;
+                if (chooseBedColor(after)) return;
+                throw Error("dyed wool reserve incomplete");
+              } catch (error) {
+                console.log("BED_DYE_FAILED", String(error).slice(0, 140));
+              }
+            }
             console.log("BED_WOOL_NEEDED", JSON.stringify(wool));
             try {
               await sk.gatherWool();

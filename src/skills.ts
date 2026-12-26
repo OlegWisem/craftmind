@@ -2072,6 +2072,67 @@ export class Skills {
       craftStack.pop();
     }
   }
+  /** Dye one wool stack with one dye stack. The recipe database collapses
+   * vanilla's any-wool ingredient tag to a single wool species, so compose the
+   * server-valid shapeless recipe from the carried dye and source wool and
+   * verify both inventory deltas. */
+  async dyeWool(dye: string, sourceWool: string, targetWool: string): Promise<void> {
+    const b = this.b;
+    if (
+      !dye.endsWith("_dye") ||
+      !sourceWool.endsWith("_wool") ||
+      !targetWool.endsWith("_wool") ||
+      sourceWool === targetWool ||
+      !b.registry.itemsByName[dye] ||
+      !b.registry.itemsByName[sourceWool] ||
+      !b.registry.itemsByName[targetWool]
+    )
+      throw Error("invalid wool dye recipe");
+    await this.withControl("window", "dye-wool", async () => {
+      this.check();
+      const before = {
+        dye: this.count(dye),
+        source: this.count(sourceWool),
+        target: this.count(targetWool),
+      };
+      if (before.dye < 1 || before.source < 1)
+        throw Error(`missing wool dye ingredients: ${dye} ${before.dye}, ${sourceWool} ${before.source}`);
+      const recipe = {
+        result: {
+          id: b.registry.itemsByName[targetWool].id,
+          count: 1,
+          metadata: null,
+        },
+        inShape: null,
+        ingredients: [
+          { id: b.registry.itemsByName[dye].id, metadata: null, count: -1 },
+          { id: b.registry.itemsByName[sourceWool].id, metadata: null, count: -1 },
+        ],
+        requiresTable: false,
+      };
+      await runControlAction(
+        this.b,
+        () => b.craft(recipe as unknown as Parameters<Bot["craft"]>[0], 1),
+        { cleanup: "window" },
+      );
+      await delay(400);
+      await this.settleCursor();
+      this.check();
+      const after = {
+        dye: this.count(dye),
+        source: this.count(sourceWool),
+        target: this.count(targetWool),
+      };
+      if (
+        before.dye - after.dye !== 1 ||
+        before.source - after.source !== 1 ||
+        after.target - before.target !== 1
+      )
+        throw Error(
+          `dye wool receipt mismatch: ${dye} ${before.dye}->${after.dye}, ${sourceWool} ${before.source}->${after.source}, ${targetWool} ${before.target}->${after.target}`,
+        );
+    });
+  }
   private async craftInner(name: string): Promise<void> {
     if (name === "white_wool") { await this.gatherWool(); return; }
     const b = this.b;

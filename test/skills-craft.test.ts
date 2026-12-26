@@ -383,3 +383,24 @@ test("bed/wool recolor recipe cycles fail honestly instead of overflowing the st
     /No sheep found/,
   );
 });
+
+test("dyeWool composes the server any-wool recipe for the carried colour", async () => {
+  const env = setupCraft({ inventory: { brown_dye: 1, white_wool: 1 } });
+  await env.skill.dyeWool("brown_dye", "white_wool", "brown_wool");
+  assert.equal(env.skill.count("brown_dye"), 0);
+  assert.equal(env.skill.count("white_wool"), 0);
+  assert.equal(env.skill.count("brown_wool"), 1);
+  const operation = env.craftOperations.at(-1);
+  assert.equal(operation?.name, "brown_wool");
+  const used = (operation?.recipe.ingredients ?? [])
+    .map((ingredient) =>
+      ingredient && "id" in ingredient
+        ? env.registry.items[ingredient.id]?.name
+        : undefined,
+    );
+  assert.deepEqual(used, ["brown_dye", "white_wool"]);
+  await assert.rejects(
+    env.skill.dyeWool("brown_dye", "white_wool", "brown_wool"),
+    /missing wool dye ingredients/,
+  );
+});

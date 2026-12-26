@@ -61,6 +61,7 @@ export type RespawnProbe = {
   worldSpawnDistanceToBed?: number;
   blockers?: string[];
   detail?: string;
+  observedSubject?: Record<string, unknown>;
 };
 
 export type StrictGeometry = {

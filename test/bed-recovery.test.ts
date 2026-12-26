@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { Bot } from "mineflayer";
 import { Vec3 } from "vec3";
-import { HomesteadBot, chooseBedColor } from "../src/homestead.ts";
+import { HomesteadBot, chooseBedColor, planBedDye } from "../src/homestead.ts";
 import { Skills } from "../src/skills.ts";
 import type { Zone } from "../src/world.ts";
 
@@ -97,6 +97,7 @@ function bedHome(initial: Record<string, any> & { silentAck?: boolean }) {
   const blocks = new Map<string, any>();
   const counts: Record<string, number> = { ...(initial.inventory ?? {}) };
   const craftCalls: string[] = [];
+  const dyeCalls: Array<[string, string, string]> = [];
   const gatherCalls: number[] = [];
   const placeCalls: string[] = [];
   let saveCount = 0;
@@ -143,9 +144,22 @@ function bedHome(initial: Record<string, any> & { silentAck?: boolean }) {
     check: () => {},
     craft: async (name: string) => {
       craftCalls.push(name);
+      if (name === "brown_dye") {
+        counts.cocoa_beans = (counts.cocoa_beans ?? 0) - 1;
+        counts[name] = (counts[name] ?? 0) + 1;
+        return;
+      }
       counts[`${name.replace(/_bed$/, "")}_wool`] -= 3;
       counts.oak_planks = (counts.oak_planks ?? 0) - 3;
       counts[name] = (counts[name] ?? 0) + 1;
+    },
+    dyeWool: async (dye: string, source: string, target: string) => {
+      dyeCalls.push([dye, source, target]);
+      if ((counts[dye] ?? 0) < 1) throw Error("missing dye " + dye);
+      if ((counts[source] ?? 0) < 1) throw Error("missing source wool");
+      counts[dye] -= 1;
+      counts[source] -= 1;
+      counts[target] = (counts[target] ?? 0) + 1;
     },
     gatherWool: async () => {
       gatherCalls.push(Date.now());
@@ -205,7 +219,7 @@ function bedHome(initial: Record<string, any> & { silentAck?: boolean }) {
     Object.assign(state, next);
   };
   home.skills = () => skills as never;
-  return { home, state, bot, counts, craftCalls, gatherCalls, placeCalls, saves: () => saveCount };
+  return { home, state, bot, counts, craftCalls, dyeCalls, gatherCalls, placeCalls, saves: () => saveCount };
 }
 
 test("bed uses actual matching wool and crafts a coloured bed instead of demanding white wool", async () => {
@@ -288,4 +302,74 @@ test("a completed sealed cabin opens the verified starter door before placing an
   assert.equal(door.open, true, "starter door was opened through a valid stand");
   assert.deepEqual(env.state.bed, [2, 65, 4]);
   assert.equal(env.state.respawn, true);
+});
+
+test("mixed natural wool is dyed with gathered cocoa beans before seeking another sheep", () => {
+  assert.deepEqual(
+    planBedDye(
+      { white_wool: 2, brown_wool: 2 },
+      { cocoa_beans: 10, brown_dye: 0 },
+    ),
+    {
+      color: "brown",
+      targetWool: "brown_wool",
+      dye: "brown_dye",
+      conversions: 1,
+      dyeToCraft: 1,
+      source: "cocoa_beans",
+    },
+  );
+  assert.equal(
+    planBedDye({ white_wool: 2, brown_wool: 1 }, { cocoa_beans: 0 }),
+    undefined,
+    "one white + one brown cannot both be dyed without two dyes",
+  );
+  assert.deepEqual(
+    planBedDye({ white_wool: 1, brown_wool: 1, black_wool: 1 }, { ink_sac: 2 }),
+    {
+      color: "black",
+      targetWool: "black_wool",
+      dye: "black_dye",
+      conversions: 2,
+      dyeToCraft: 2,
+      source: "ink_sac",
+    },
+  );
+});
+
+test("bed dyes a mixed wool reserve with harvested cocoa beans before seeking sheep", async () => {
+  const env = bedHome({
+    inventory: {
+      white_wool: 2,
+      brown_wool: 2,
+      cocoa_beans: 10,
+      oak_planks: 6,
+    },
+  });
+  await env.home.bed();
+  assert.deepEqual(env.craftCalls, ["brown_dye"]);
+  assert.deepEqual(env.dyeCalls, [["brown_dye", "white_wool", "brown_wool"]]);
+  assert.equal(env.counts.brown_wool, 3);
+  assert.equal(env.counts.white_wool, 1);
+  assert.equal(env.counts.cocoa_beans, 9);
+  assert.equal(env.gatherCalls.length, 0);
+  await env.home.bed();
+  assert.equal(env.craftCalls.at(-1), "brown_bed");
+  await env.home.bed();
+  assert.deepEqual(env.placeCalls, ["brown_bed"]);
+  assert.deepEqual(env.state.bed, [2, 65, 4]);
+});
+
+test("mixed wool with no matching sheep can all be dyed to a gathered dye color", () => {
+  assert.deepEqual(
+    planBedDye({ white_wool: 2, gray_wool: 1 }, { cocoa_beans: 10 }),
+    {
+      color: "brown",
+      targetWool: "brown_wool",
+      dye: "brown_dye",
+      conversions: 3,
+      dyeToCraft: 3,
+      source: "cocoa_beans",
+    },
+  );
 });
