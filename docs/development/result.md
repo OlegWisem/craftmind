@@ -166,3 +166,30 @@ Observed:
   `NATURAL_TIMEOUT=90 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=15 bash lab/natural-check` -> exit 1 at deadline (expected for a 90s incomplete run), `NATURAL_RESULT` emitted compact strict evidence, observer recorded `NATURAL_SCAFFOLD_BASELINE` for 10 cells (7 air, 3 leaf-litter baseline), reported `survey` ok, `door-mismatched` (birch leaves at doorway), `bed-record-missing`, `respawn-flag-missing`, `respawn-probe-pending`, and closed cleanly; no observer errors.
 
 Remaining: the full seed-1567 strict run (`NATURAL_TIMEOUT=1800 ...`) has not yet reached completion evidence; run it next and handle any gameplay blocker under A3.
+
+### A3 — First strict gameplay blocker: bed/respawn and post-completion spin
+
+First full strict seed-1567 run (`NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check`) observed:
+
+- Fresh seed-1567 natural world; survey chose `oak` site `[52,72,111]` with `reachable: true`, claim confirmed, dimension `overworld`.
+- Independent strict evidence reached **143/143 permanent blocks** (0 missing/mismatched/unloaded), door verified (`oak_door`, facing south, lower/upper halves), scaffold ledger empty and all 10 external stair cells clear, no deaths, health/food 20.
+- Bed/respawn failed: `bed-record-missing`, `respawn: false`; runner log showed repeated `HOME_STEP_FAILED Error: No white wool collected` and `Sheep moved beyond reach`, while inventory accumulated `white_wool:1` and `gray_wool:1`.
+- After 143/143 and door completion the runner exited code 0 at ~1038s: `home.run()` returned immediately on job `done` with `respawn: false` while `bedRetry` was in the future, the runner loop re-invoked it without yielding, saturated logs (`11,448` `HOUSE_COMPLETE` lines) and starved the connection (`CONNECTION_ERROR write EPIPE`, server saw `LabNatural lost connection: Disconnected`) before bed binding. A1 correctly reported `stopReason: runner-exit:code 0` and did not emit `NATURAL_STRICT_OK`.
+
+Focused fixes:
+
+- `src/skills.ts` `gatherWool()` now accepts naturally coloured sheep drops, picks nearby `*_wool` drops, and verifies the actual per-colour inventory delta (`WOOL_GATHERED`) instead of requiring `white_wool`.
+- `src/homestead.ts` exports `chooseBedColor()` and `bed()` chooses a matching wool colour with at least 3 units (white on ties), crafts that coloured bed, journals `pendingBed`, reconciles an interrupted pair without placing twice, and logs bounded server feedback if binding does not arrive. `respawn` remains true only after the genuine server acknowledgment (`RESPAWN_CONFIRMED`).
+- `HomesteadBot.run()` now handles the `done + respawn:false` state inside the slice with bounded 15s source retries/seekSheep and 500ms yields instead of returning in a tight loop; `bed` source failures no longer fail construction; completion logs once and waits for verified binding.
+- Added `test/bed-recovery.test.ts`: matching wool colour selection, coloured wool collection delta, coloured bed crafting, pendingBed pair reconciliation without second placement, and no `respawn` without server ack.
+
+Verified:
+
+- `npm run check` passed.
+- `node --test --test-isolation=none test/bed-recovery.test.ts`: 5/5 passed.
+- `npm test`: **636/636** passed (0 failed/cancelled/skipped).
+- `bash lab/workshop-check --only --house-navigation`: passed (`OPEN_PASSAGE_OK`, `LADDER_OK`).
+- Disposable loopback vanilla 26.1 bed diagnostic: right-clicking a valid red bed emitted `{"origin":"system","text":"Respawn point set"}`; the existing server-notice pattern accepts it, so adapter verification was not loosened.
+- `test/natural-world-lab.ts` now supports `NATURAL_RESTART_AT=scaffold` for one controlled restart after a recorded non-empty scaffold ledger checkpoint, verifies same site/plan and new progress after the resumed runner reports READY, and records `NATURAL_RESTART*` evidence in `NATURAL_RESULT`.
+
+Remaining: rerun the full seed-1567 strict command with a recorded scaffold restart and verify all five A2 criteria, `NATURAL_STRICT_OK`, and the independent respawn probe.

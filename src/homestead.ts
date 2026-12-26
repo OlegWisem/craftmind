@@ -259,6 +259,19 @@ export class HomeReturnError extends Error {
   }
 }
 
+export function chooseBedColor(counts: Record<string, number>) {
+  const options = Object.entries(counts)
+    .filter(([name, count]) => name.endsWith("_wool") && count >= 3)
+    .map(([name, count]) => [name.slice(0, -5), count] as const)
+    .sort(
+      (a, b) =>
+        b[1] - a[1] ||
+        (a[0] === "white" ? -1 : 0) - (b[0] === "white" ? -1 : 0) ||
+        a[0].localeCompare(b[0]),
+    );
+  return options[0]?.[0];
+}
+
 export class HomesteadBot {
   bot: Bot;
   ready: () => boolean;
@@ -2068,6 +2081,25 @@ export class HomesteadBot {
         if (!sk.threat()) await this.greet?.();
         sk.check();
         if (b.food < 9) throw Error("food reserve depleted");
+        if (home.job.status === "done" && !home.respawn) {
+          // The cabin and door are complete; finish verified bed binding
+          // without spinning the runner or starving the game connection.
+          if (Date.now() >= this.bedRetry) {
+            const latest = this.load();
+            this.save(latest);
+            try {
+              await this.bed();
+            } catch (error) {
+              if (!(await this.retryBedSource(error, home, sk))) throw error;
+            }
+          }
+          const latest = this.load();
+          if (latest.respawn) home.respawn = true;
+          else {
+            await delay(500);
+            continue;
+          }
+        }
         if (
           b.time.timeOfDay >= 12500 &&
           b.time.timeOfDay < 23000 &&
@@ -2168,13 +2200,17 @@ export class HomesteadBot {
             try {
               await this.bed();
             } catch (error) {
-              if (!/No sheep found/.test(String(error)) || retreat || this.halted) throw error;
-              await this.seekSheep(home, sk);
-              // The walls need not wait for a sheep.
-              if (diff(cells, this.read).todo.length) this.bedRetry = Date.now() + 120000;
-              else throw error;
+              if (retreat || this.halted || !(await this.retryBedSource(error, home, sk)))
+                throw error;
+              // The walls need not wait for a sheep or wool trip.
               continue;
             }
+            if (this.load().respawn) {
+              home.respawn = true;
+              return;
+            }
+            if (diff(cells, this.read).todo.length) continue;
+            await delay(500);
             return;
           }
           if (home.timber) {
@@ -2244,11 +2280,16 @@ export class HomesteadBot {
             sk.count(plan.wood + "_log"),
             sk.count(plan.wood + "_planks"),
           );
+          const wasDone = home.job.status === "done";
           home.job.status = finished ? "done" : "running";
           this.save(home);
           failures = 0;
           if (finished) {
-            console.log("HOUSE_COMPLETE", cells.length);
+            if (!wasDone) console.log("HOUSE_COMPLETE", cells.length);
+            if (!home.respawn) {
+              await delay(100);
+              continue;
+            }
             return;
           }
         } catch (e) {
@@ -2303,6 +2344,22 @@ export class HomesteadBot {
 
   bedRetry = 0;
   woodScout = 0;
+  private isBedSourceError(error: unknown) {
+    return /Bed wool source:|No sheep found|No (?:white )?wool collected|Sheep moved beyond reach|Unsafe wool gathering/.test(
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  private async retryBedSource(error: unknown, home: Home, sk: Skills) {
+    if (!this.isBedSourceError(error)) return false;
+    console.log("BED_SOURCE_RETRY", String(error).slice(0, 160));
+    if (/No sheep found/.test(String(error))) {
+      try { await this.seekSheep(home, sk); } catch (seekError) {
+        console.log("BED_SHEEP_SEARCH_FAILED", String(seekError).slice(0, 140));
+      }
+    }
+    this.bedRetry = Date.now() + 15000;
+    return true;
+  }
   sheepSearch = 0;
   /** Look for sheep in another direction each time. */
   async seekSheep(home: Home, sk: Skills) {
@@ -2765,7 +2822,36 @@ export class HomesteadBot {
       if (!h.pendingBed) {
         if (around.some(p=>!air(this.read(p)))) throw Error("bed needs two clear blocks");
         const bedItem = b.inventory.items().find(i => i.name.endsWith("_bed"));
-        if (!bedItem) { await sk.craft("white_bed"); return; }
+        if (!bedItem) {
+          const wool: Record<string, number> = {};
+          for (const item of b.inventory.items())
+            if (item.name.endsWith("_wool"))
+              wool[item.name] = (wool[item.name] ?? 0) + item.count;
+          const color = chooseBedColor(wool);
+          if (!color) {
+            console.log("BED_WOOL_NEEDED", JSON.stringify(wool));
+            try {
+              await sk.gatherWool();
+            } catch (error) {
+              throw new Error(
+                "Bed wool source: " +
+                  (error instanceof Error ? error.message : String(error)),
+              );
+            }
+            return;
+          }
+          const bedName = color + "_bed";
+          console.log("BED_CRAFT", bedName, JSON.stringify(wool));
+          try {
+            await sk.craft(bedName);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/wool|sheep|Bed wool/i.test(message))
+              throw new Error("Bed wool source: " + message);
+            throw error;
+          }
+          return;
+        }
         h.pendingBed={at:xyz(target),name:bedItem.name,before:sk.count(bedItem.name)};
         this.save(h);
       }
@@ -2785,7 +2871,10 @@ export class HomesteadBot {
     const bed = b.blockAt(target);
     if (!bed?.name.endsWith("_bed")) throw Error("saved bed missing");
     let message = "";
+    const observed: { origin: string; text: string }[] = [];
     const listener = (text: string, origin: string) => {
+      if (serverNotice(text, origin) && observed.length < 6)
+        observed.push({ origin, text: text.slice(0, 180) });
       if (
         serverNotice(text, origin) &&
         /теперь это твой дом|точка возрождения|точка появления|respawn point set|(?:дом|кровать).{0,35}(?:установлен|сохранен|привязан)/i.test(
@@ -2826,7 +2915,11 @@ export class HomesteadBot {
           this.save(h);
           console.log("RESPAWN_CONFIRMED", message);
         } else {
-          console.log("BED_INTERACTED", h.bed);
+          console.log(
+            "BED_INTERACTED",
+            h.bed,
+            JSON.stringify({ feedback: observed }),
+          );
         }
       });
     } finally {

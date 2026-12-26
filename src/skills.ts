@@ -1943,6 +1943,14 @@ export class Skills {
     const allowed = (p: Vec3) => inside(this.z.mine,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
     return this.b.nearestEntity(e => e.name === "sheep" && e.isValid && allowed(e.position) && e.position.distanceTo(this.b.entity.position)<40) ?? undefined;
   }
+  private woolCounts() {
+    const counts: Record<string, number> = {};
+    for (const item of this.b.inventory.items()) {
+      if (!item?.name?.endsWith("_wool") || !item.count) continue;
+      counts[item.name] = (counts[item.name] ?? 0) + item.count;
+    }
+    return counts;
+  }
   async gatherWool() {
     return this.withControl("use", "gather-wool", async () => {
     this.check();
@@ -1954,7 +1962,8 @@ export class Skills {
     await this.go(new goals.GoalNear(...xyz(sheep.position),2));
     if (!sheep.isValid || !allowed(sheep.position) || sheep.position.distanceTo(b.entity.position)>3.5) throw Error("Sheep moved beyond reach");
     const shears = b.inventory.items().find(item=>item.name === "shears");
-    const before = this.count("white_wool");
+    const before = this.woolCounts();
+    const deathSite = sheep.position.clone();
     if (shears) {
       await runControlAction(this.b, () => b.equip(shears,"hand"), { cleanup: "use" });
       await runControlAction(this.b, () => b.activateEntity(sheep), { cleanup: "use" });
@@ -1975,14 +1984,45 @@ export class Skills {
         await runControlAction(this.b, () => b.lookAt(sheep.position.offset(0,0.8,0),true), { cleanup: "control" });
         this.check();
         b.attack(sheep); hits++;
+        deathSite.set(sheep.position.x, sheep.position.y, sheep.position.z);
         await runControlAction(this.b, () => delay(700));
       }
       await delay(600);
     }
-    const drop = b.nearestEntity(e=>e.name === "item" && e.getDroppedItem()?.name === "white_wool" && allowed(e.position) && e.position.distanceTo(sheep.position)<5);
-    if (drop) await this.go(new goals.GoalNear(...xyz(drop.position),0));
+    // Natural sheep can drop any wool colour. Collect every nearby wool drop
+    // and confirm an actual inventory delta instead of assuming white wool.
+    const drops = (Object.values(b.entities) as typeof b.entities[keyof typeof b.entities][])
+      .filter((e: any) =>
+        e.name === "item" &&
+        e.isValid &&
+        /_wool$/.test(e.getDroppedItem?.()?.name ?? "") &&
+        allowed(e.position) &&
+        (e.position.distanceTo(deathSite) < 8 ||
+          e.position.distanceTo(b.entity.position) < 8),
+      )
+      .sort((a: any, c: any) => a.position.distanceTo(b.entity.position) - c.position.distanceTo(b.entity.position));
+    for (const drop of drops.slice(0, 4)) {
+      for (let attempt = 0; attempt < 2 && drop.isValid; attempt++) {
+        try {
+          await this.go(new goals.GoalNear(...xyz(drop.position), 0.4));
+        } catch {
+          this.check();
+        }
+        for (let i = 0; i < 15 && drop.isValid; i++) {
+          this.check();
+          await delay(100);
+        }
+        if (!drop.isValid) break;
+      }
+    }
     await delay(500);
-    if (this.count("white_wool")<=before) throw Error("No white wool collected");
+    const after = this.woolCounts();
+    const gained = Object.keys({ ...before, ...after }).filter((name) => (after[name] ?? 0) > (before[name] ?? 0));
+    if (!gained.length) throw Error("No wool collected");
+    console.log(
+      "WOOL_GATHERED",
+      JSON.stringify(Object.fromEntries(gained.map((name) => [name, (after[name] ?? 0) - (before[name] ?? 0)]))),
+    );
     });
   }
   async craft(name: string): Promise<void> {

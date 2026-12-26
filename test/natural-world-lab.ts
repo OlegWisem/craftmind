@@ -2,7 +2,7 @@
 // Run only through lab/natural-check so the server stays private and isolated.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import mf from "mineflayer";
@@ -269,31 +269,40 @@ let naturalSpawn: Vec3 | undefined;
 
 let output = "";
 const runnerLog = resolve(dir, "runner.log");
-const child: ChildProcess = spawn(process.execPath, [entry, "run", "natural"], {
-  cwd: dir,
-  stdio: ["ignore", "pipe", "pipe"],
-});
+let child = null as unknown as ChildProcess;
 let exited = false;
 let exitCode: number | null = null;
 let exitSignal: NodeJS.Signals | null = null;
-child.once("exit", (code, signal) => {
-  exited = true;
-  exitCode = code;
-  exitSignal = signal;
-});
 let teleported = false;
-for (const stream of [child.stdout, child.stderr])
-  stream?.on("data", (chunk) => {
-    const text = String(chunk);
-    output += text;
-    writeFileSync(runnerLog, output);
-    if (!teleported && naturalSpawn && output.includes("READY ")) {
-      teleported = true;
-      command(
-        `tp LabNatural ${naturalSpawn.x + 0.5} ${naturalSpawn.y} ${naturalSpawn.z + 0.5}`,
-      );
-    }
+function startRunner() {
+  exited = false;
+  exitCode = null;
+  exitSignal = null;
+  const proc = spawn(process.execPath, [entry, "run", "natural"], {
+    cwd: dir,
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  child = proc;
+  proc.once("exit", (code, signal) => {
+    if (child !== proc) return;
+    exited = true;
+    exitCode = code;
+    exitSignal = signal;
+  });
+  for (const stream of [proc.stdout, proc.stderr])
+    stream?.on("data", (chunk) => {
+      const text = String(chunk);
+      output += text;
+      writeFileSync(runnerLog, output);
+      if (!teleported && naturalSpawn && output.includes("READY ")) {
+        teleported = true;
+        command(
+          `tp LabNatural ${naturalSpawn.x + 0.5} ${naturalSpawn.y} ${naturalSpawn.z + 0.5}`,
+        );
+      }
+    });
+}
+startRunner();
 
 const subjectUsername = "LabNatural";
 const observerUsername = "LabObserver";
@@ -669,6 +678,23 @@ let observerNavKey = "";
 let observerNavAt = 0;
 let probeResult: RespawnProbe | undefined;
 let probeStarted = false;
+const restartAt = process.env.NATURAL_RESTART_AT ?? "";
+type RestartEvidence = {
+  checkpoint: string;
+  oldPid?: number;
+  newPid?: number;
+  siteBase?: Point;
+  plan?: unknown;
+  scaffold?: number;
+  progressBefore: number;
+  progressAfter?: number;
+  sameSite?: boolean;
+  samePlan?: boolean;
+  ready?: boolean;
+  resumed: boolean;
+  outputOffset?: number;
+};
+let restartEvidence: RestartEvidence | undefined;
 
 function staticStrictReady(evidence: StrictEvidence, home: StrictHome) {
   return (
@@ -771,6 +797,89 @@ try {
       : survey?.chosen
         ? "surveyed"
         : "starting";
+    if (
+      restartAt &&
+      !restartEvidence &&
+      home &&
+      home.claimed === true &&
+      home.job?.status === "running" &&
+      Array.isArray(home.job.scaffold) &&
+      home.job.scaffold.length > 0 &&
+      home.site?.base &&
+      home.job?.plan
+    ) {
+      const basePoint = home.site.base as Point;
+      restartEvidence = {
+        checkpoint: restartAt,
+        oldPid: child.pid,
+        siteBase: basePoint,
+        plan: home.job.plan,
+        scaffold: home.job.scaffold.length,
+        progressBefore: progress,
+        sameSite: undefined,
+        samePlan: undefined,
+        ready: false,
+        resumed: false,
+      };
+      console.log(
+        "NATURAL_RESTART",
+        JSON.stringify({ phase: "stopping", ...restartEvidence }),
+      );
+      await stopChild();
+      const pidFile = resolve(state, "runner.pid");
+      for (let i = 0; i < 50 && existsSync(pidFile); i++) await delay(100);
+      restartEvidence.outputOffset = output.length;
+      startRunner();
+      restartEvidence.newPid = child.pid;
+      console.log(
+        "NATURAL_RESTART",
+        JSON.stringify({
+          phase: "started",
+          checkpoint: restartAt,
+          oldPid: restartEvidence.oldPid,
+          newPid: restartEvidence.newPid,
+        }),
+      );
+      continue;
+    }
+    if (restartEvidence && !restartEvidence.resumed && home) {
+      const sameSite =
+        JSON.stringify(home.site?.base) ===
+        JSON.stringify(restartEvidence.siteBase);
+      const samePlan =
+        JSON.stringify(home.job?.plan) === JSON.stringify(restartEvidence.plan);
+      if (restartEvidence.sameSite !== sameSite || restartEvidence.samePlan !== samePlan) {
+        restartEvidence.sameSite = sameSite;
+        restartEvidence.samePlan = samePlan;
+        if (!sameSite || !samePlan)
+          console.log(
+            "NATURAL_RESTART_MISMATCH",
+            JSON.stringify({ sameSite, samePlan }),
+          );
+      }
+      const ready = output
+        .slice(restartEvidence.outputOffset ?? 0)
+        .includes("READY ");
+      if (ready && !restartEvidence.ready) {
+        restartEvidence.ready = true;
+        console.log(
+          "NATURAL_RESTART_READY",
+          JSON.stringify({
+            sameSite,
+            samePlan,
+            progress: home.job?.progress,
+          }),
+        );
+      }
+      if (ready && sameSite && samePlan && progress > restartEvidence.progressBefore) {
+        restartEvidence.progressAfter = progress;
+        restartEvidence.resumed = true;
+        console.log(
+          "NATURAL_RESTART_RESUMED",
+          JSON.stringify(restartEvidence),
+        );
+      }
+    }
     if (requireComplete && home && observerReady && observer) {
       await updateStrictObserver(home, (survey ?? {}) as StrictSurvey);
       if (strictEvidence && home.job?.status === "done" && !strictEvidence.ok)
@@ -942,6 +1051,12 @@ try {
       progress,
       strict: compactStrict,
       respawnProbe: probeResult,
+      restart: restartEvidence
+        ? {
+            ...restartEvidence,
+            outputOffset: undefined,
+          }
+        : undefined,
       outputTail: output.slice(-600),
     }),
   );
@@ -968,6 +1083,13 @@ try {
       strictEvidence?.respawn.ok && probeResult?.ok,
       "respawn binding or probe unverified",
     );
+    if (restartAt)
+      assert.ok(
+        restartEvidence?.resumed &&
+          restartEvidence.sameSite === true &&
+          restartEvidence.samePlan === true,
+        "restart did not resume the same plan with new progress",
+      );
   }
   assert.ok(
     progress >= targetProgress,
