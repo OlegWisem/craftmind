@@ -1,5 +1,20 @@
 # Unattended development mission: build, survive, and adapt
 
+## Current status and remaining work — 2026-12-26
+
+Latest integrated revision: `main` at `fcee462` plus recipe-cycle/animal-lab fix `6e25f7a` (see [result.md](result.md) for full evidence and reproduction commands).
+
+Completed and verified in the local labs: registry-backed recipes/acquisition; survey/site/blueprint/schedule and prepared-material cottage builds; common control leases across all bot action categories and helper modules; guard/reflexes; death accounting; executable stonecutter/smithing/brewing with live 26.1 lab; water-capable pickup planner/executor; farming/fishing/breeding/shearing/sapling/berry/stalk executors and renewable farm planner; deterministic skill runner/live `skill` command; durable multi-bot plans/leases/knowledge/chat with three real independent agent processes, shared 92-cell build, chest supply chain, worker kill/coordinator failover, knowledge validation/depletion and single-responder chat. The bounded natural smoke (`NATURAL_OK`) passes; the 1200-second natural run reached 143/143 starter-cabin blocks before its timeout.
+
+Still open and explicitly not claimed complete:
+
+- Full unaccelerated natural-generation survival run through strict house completion, scaffold cleanup, door/bed/respawn and a sustained food/resource cycle. The 1200-second run reached 143/143 starter-cabin blocks with no deaths and health/food 20, but at timeout 10 owned temporary scaffold blocks remained and the door, bed/respawn and renewable food cycle were unfinished (see [result.md](result.md)); natural terrain remains slow/flaky and passive sheep availability can delay/block bed crafting.
+- Real configured model-provider trials for mission/design/chat (labs use deterministic local stubs); Amata-compatible random-travel/onboarding live fixture and additional terrain/resource cases.
+- Live water-death/moving-drop/swim recovery fixture and live unaccelerated crop growth/animal breeding/fishing verification (currently unit/regression and planner/dry-run evidence; farming/water capabilities are wired but not all exercised in a real server scenario).
+- Advanced farm variants beyond planner coverage (melon/pumpkin/mushroom/cobblestone generator execution and semi-automation), and full natural provisioning of the permanent researched medieval house.
+- Multi-bot extensions: live member-to-member drop/trade transfer adapter beyond the verified chest task supply chain, richer atomic exchange/loan settlement, model-backed multi-party chat generation, legacy `village*.ts` state migration, and integrating team mode into the ordinary solo `runner.ts` path (teams currently run through `team-agent.ts`).
+- Remaining real-gameplay acceptance matrices: full combat/chat/interrupt latency and warp-reason metrics, all scaffold/removal/inventory-pressure interruption cases, and the one-hour uninterrupted natural survival report.
+
 ## Assignment
 
 You are the implementation agent for CraftMind. The owner wants a player capable of designing an attractive original medieval-inspired house, surveying a world before choosing its site and materials, constructing it in a planned sequence, and remaining responsive to survival, communication, and changing conditions. The mission also requires a reusable architecture for controlling several independently profiled bots concurrently, with separate knowledge, personalities and tasks, shared coordination, resource exchange and multi-party chat. Improve the shared engine and use disposable development profiles.
