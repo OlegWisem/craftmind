@@ -12,6 +12,18 @@ import {
   type NaturalDecision,
   type NaturalPoll,
 } from "./natural-check.ts";
+import {
+  evaluateStrictEvidence,
+  starterGeometry,
+  type ObservedBlock,
+  type RespawnProbe,
+  type ScaffoldBaseline,
+  type StrictEvidence,
+  type StrictHome,
+  type StrictSurvey,
+  type StrictRead,
+} from "./natural-strict.ts";
+import type { Point } from "../src/world.ts";
 
 const dir = process.argv[2];
 const entry = resolve(process.env.CRAFTMIND_ENTRY ?? "src/main.ts");
@@ -90,6 +102,7 @@ writeFileSync(
 command(
   "difficulty peaceful",
   "gamerule minecraft:advance_time false",
+  "gamerule minecraft:respawn_radius 0",
   "time set noon",
 );
 await delay(1000);
@@ -244,8 +257,13 @@ let naturalSpawn: Vec3 | undefined;
       await delay(500);
     }
   } finally {
+    const ended = new Promise<void>((resolve) => {
+      scout.once("end", () => resolve());
+      setTimeout(resolve, 2000);
+    });
     scout.quit();
-    await delay(700);
+    await ended;
+    await delay(200);
   }
 }
 
@@ -277,6 +295,326 @@ for (const stream of [child.stdout, child.stderr])
     }
   });
 
+const subjectUsername = "LabNatural";
+const observerUsername = "LabObserver";
+let observer: mf.Bot | undefined;
+let observerReady = false;
+let observerClosed = false;
+let observerError = "";
+let observerStart: Promise<void> | undefined;
+if (requireComplete) {
+  observerStart = (async () => {
+    const bot = mf.createBot({
+      host: "127.0.0.1",
+      port,
+      version: "26.1",
+      username: observerUsername,
+      auth: "offline",
+    });
+    observer = bot;
+    bot.on("error", (error) => {
+      observerError = String(error);
+      console.log("OBSERVER_ERROR", String(error).slice(0, 200));
+    });
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(Error("observer spawn timeout")),
+        30000,
+      );
+      const ok = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      bot.once("spawn", ok);
+      bot.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+    });
+    await bot.waitForChunksToLoad().catch(() => {});
+    command(`gamemode spectator ${observerUsername}`);
+    await delay(250);
+    observerReady = true;
+  })().catch((error) => {
+    observerError = String(error);
+    console.log("OBSERVER_START_FAILED", String(error).slice(0, 200));
+  });
+}
+
+function observeBlock(p: Point): ObservedBlock | undefined {
+  if (!observer || !observerReady || observerClosed) return undefined;
+  try {
+    const block = observer.blockAt(new Vec3(p[0], p[1], p[2]));
+    if (!block || typeof block.name !== "string") return undefined;
+    const props =
+      typeof block.getProperties === "function"
+        ? (block.getProperties() as Record<string, unknown>)
+        : {};
+    return { name: block.name, state: props };
+  } catch {
+    return undefined;
+  }
+}
+
+async function stopObserver() {
+  if (!observer || observerClosed) return;
+  observerClosed = true;
+  try {
+    observer.quit();
+  } catch {}
+  await delay(500);
+}
+
+async function settleObserver(ms = 900) {
+  await delay(ms);
+  if (observer)
+    await Promise.race([
+      observer.waitForChunksToLoad().catch(() => {}),
+      delay(2000),
+    ]);
+  await delay(150);
+}
+
+const naturalGroundName =
+  /^(grass_block|dirt|coarse_dirt|podzol|rooted_dirt|mycelium|stone|andesite|diorite|granite|sand|red_sand|gravel|moss_block)$/;
+
+async function findSeparatedWorldSpawn(bed: Point) {
+  if (!observer) return undefined;
+  const minY = (observer.game as { minY?: number }).minY ?? -64;
+  const height = (observer.game as { height?: number }).height ?? 384;
+  const top = minY + height - 1;
+  const offsets: [number, number][] = [
+    [96, 0],
+    [-96, 0],
+    [0, 96],
+    [0, -96],
+    [128, 0],
+    [-128, 0],
+    [0, 128],
+    [0, -128],
+    [96, 96],
+    [-96, 96],
+    [96, -96],
+    [-96, -96],
+  ];
+  for (const [dx, dz] of offsets) {
+    if (Math.hypot(dx, dz) < 64) continue;
+    const cx = bed[0] + dx;
+    const cz = bed[2] + dz;
+    command(
+      `tp ${observerUsername} ${cx + 0.5} ${Math.min(top - 2, bed[1] + 40)} ${cz + 0.5}`,
+    );
+    await settleObserver(900);
+    let found: Point | undefined;
+    for (const [ox, oz] of [
+      [0, 0],
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [2, 0],
+      [-2, 0],
+      [0, 2],
+      [0, -2],
+      [4, 0],
+      [-4, 0],
+      [0, 4],
+      [0, -4],
+    ]) {
+      const x = cx + ox;
+      const z = cz + oz;
+      for (let y = top - 2; y >= Math.max(minY + 1, bed[1] - 96); y--) {
+        const ground = observeBlock([x, y, z]);
+        if (!ground) break;
+        if (!naturalGroundName.test(ground.name)) continue;
+        const feet = observeBlock([x, y + 1, z]);
+        const head = observeBlock([x, y + 2, z]);
+        if (feet?.name === "air" && head?.name === "air") {
+          found = [x, y + 1, z];
+          break;
+        }
+      }
+      if (found) break;
+    }
+    if (!found) continue;
+    const distance = Math.hypot(found[0] - bed[0], found[2] - bed[2]);
+    if (distance < 64) continue;
+    command(`setworldspawn ${found[0]} ${found[1]} ${found[2]}`);
+    await delay(300);
+    const ground = observeBlock([found[0], found[1] - 1, found[2]]);
+    const feet = observeBlock(found);
+    const head = observeBlock([found[0], found[1] + 1, found[2]]);
+    if (
+      ground &&
+      naturalGroundName.test(ground.name) &&
+      feet?.name === "air" &&
+      head?.name === "air"
+    )
+      return { point: found, distance };
+  }
+  return undefined;
+}
+
+async function runRespawnProbe(
+  bed: Point,
+  dimensionBefore: string,
+): Promise<RespawnProbe> {
+  const result: RespawnProbe = {
+    performed: true,
+    ok: false,
+    dimensionBefore,
+    bed,
+  };
+  const blockers: string[] = [];
+  let onMessage: ((text: string) => void) | undefined;
+  try {
+    if (!observer) {
+      result.blockers = ["respawn-observer-missing"];
+      return result;
+    }
+    const safeSpawn = await findSeparatedWorldSpawn(bed);
+    if (!safeSpawn) {
+      result.blockers = ["respawn-safe-spawn-missing"];
+      return result;
+    }
+    result.worldSpawn = safeSpawn.point;
+    result.worldSpawnDistanceToBed = safeSpawn.distance;
+
+    command(
+      `tp ${observerUsername} ${bed[0] + 0.5} ${bed[1] + 3} ${bed[2] + 0.5}`,
+    );
+    await settleObserver(900);
+    // Wait for the subject entity to be visible before killing it.
+    for (let i = 0; i < 30 && !observer.players[subjectUsername]?.entity; i++)
+      await delay(100);
+    const beforeId = observer.players[subjectUsername]?.entity?.id;
+
+    const logFile = resolve(dir, "test.log");
+    let logBefore = "";
+    try {
+      logBefore = readFileSync(logFile, "utf8");
+    } catch {}
+    let deathMessage = "";
+    onMessage = (text: string) => {
+      if (
+        text.includes(subjectUsername) &&
+        /(?:killed|died|slain|shot|умер|погиб|убит)/i.test(text)
+      )
+        deathMessage = text;
+    };
+    observer.on("messagestr", onMessage);
+    command(`kill ${subjectUsername}`);
+    let deathSeen = false;
+    const deathDeadline = Date.now() + 15000;
+    while (Date.now() < deathDeadline) {
+      if (deathMessage) {
+        deathSeen = true;
+        break;
+      }
+      try {
+        const now = readFileSync(logFile, "utf8");
+        const added = now.startsWith(logBefore)
+          ? now.slice(logBefore.length)
+          : now;
+        if (
+          added.includes(subjectUsername) &&
+          /(?:killed|died|slain|shot|умер|погиб|убит)/i.test(added)
+        ) {
+          deathSeen = true;
+          break;
+        }
+      } catch {}
+      await delay(100);
+    }
+    result.detail = deathSeen
+      ? deathMessage || "death recorded in server log"
+      : "death not observed";
+    if (!deathSeen) blockers.push("respawn-kill-not-observed");
+
+    let respawn: Point | undefined;
+    const nearDeadline = Date.now() + 15000;
+    while (Date.now() < nearDeadline) {
+      const entity = observer.players[subjectUsername]?.entity;
+      if (entity && (!beforeId || entity.id !== beforeId)) {
+        const pos = entity.position;
+        if (
+          Math.hypot(
+            pos.x - bed[0],
+            pos.y - bed[1],
+            pos.z - bed[2],
+          ) <= 6
+        ) {
+          respawn = [Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)];
+          break;
+        }
+      }
+      await delay(100);
+    }
+    if (!respawn && safeSpawn.point) {
+      // Distinguish a missed bed binding from a slow respawn by checking the
+      // separated world spawn location.
+      command(
+        `tp ${observerUsername} ${safeSpawn.point[0] + 0.5} ${safeSpawn.point[1] + 3} ${safeSpawn.point[2] + 0.5}`,
+      );
+      await settleObserver(900);
+      const spawnDeadline = Date.now() + 3000;
+      while (Date.now() < spawnDeadline) {
+        const entity = observer.players[subjectUsername]?.entity;
+        if (entity && (!beforeId || entity.id !== beforeId)) {
+          const pos = entity.position;
+          if (
+            Math.hypot(
+              pos.x - safeSpawn.point[0],
+              pos.z - safeSpawn.point[2],
+            ) < 8
+          ) {
+            respawn = [
+              Math.floor(pos.x),
+              Math.floor(pos.y),
+              Math.floor(pos.z),
+            ];
+            result.detail = "respawned at separated world spawn";
+            break;
+          }
+        }
+        await delay(100);
+      }
+    }
+    if (respawn) {
+      result.respawn = respawn;
+      result.distanceToBed = Math.hypot(
+        respawn[0] - bed[0],
+        respawn[1] - bed[1],
+        respawn[2] - bed[2],
+      );
+    } else blockers.push("respawn-position-not-observed");
+    result.dimensionAfter = observer.game.dimension;
+    result.dimensionSame = result.dimensionAfter === dimensionBefore;
+    if (result.worldSpawnDistanceToBed !== undefined &&
+        result.worldSpawnDistanceToBed < 64)
+      blockers.push("respawn-spawn-margin");
+    if (result.distanceToBed !== undefined && result.distanceToBed > 4)
+      blockers.push("respawn-not-near-bed");
+    if (!result.dimensionSame) blockers.push("respawn-dimension-changed");
+    result.blockers = [...new Set(blockers)];
+    result.ok =
+      result.blockers.length === 0 && !!result.respawn && !!result.worldSpawn;
+    return result;
+  } catch (error) {
+    blockers.push(`respawn-probe-error:${String(error).slice(0, 120)}`);
+    result.blockers = [...new Set(blockers)];
+    return result;
+  } finally {
+    if (onMessage && observer) observer.off("messagestr", onMessage);
+    if (observer && observerReady && !observerClosed) {
+      command(
+        `tp ${observerUsername} ${bed[0] + 0.5} ${bed[1] + 3} ${bed[2] + 0.5}`,
+      );
+      await settleObserver(500);
+    }
+  }
+}
+
 let terminatedSignal: NodeJS.Signals | undefined;
 const onTerminate = (signal: NodeJS.Signals) => {
   terminatedSignal = signal;
@@ -288,18 +626,13 @@ const homeFile = resolve(state, "home.json");
 const surveyFile = resolve(state, "survey.json");
 function readHome() {
   try {
-    return JSON.parse(readFileSync(homeFile, "utf8")) as {
-      site?: { base: number[]; wood?: string };
-      claimed?: boolean;
-      respawn?: boolean;
-      timber?: boolean;
-      bed?: number[];
+    return JSON.parse(readFileSync(homeFile, "utf8")) as StrictHome & {
       job?: {
         status?: string;
         progress?: string;
         base?: number[];
         plan?: Record<string, unknown>;
-        scaffold?: number[][];
+        scaffold?: unknown[];
       };
     };
   } catch {
@@ -308,14 +641,18 @@ function readHome() {
 }
 function readSurvey() {
   try {
-    return JSON.parse(readFileSync(surveyFile, "utf8")) as {
-      chosen?: { base: number[]; wood?: string; reachable?: boolean };
+    return JSON.parse(readFileSync(surveyFile, "utf8")) as StrictSurvey & {
       palette?: { wood?: string };
     };
   } catch {
     return undefined;
   }
 }
+function readRespawnAck(text: string) {
+  const match = text.match(/^RESPAWN_CONFIRMED (.+)$/m);
+  return match?.[1]?.trim();
+}
+
 const mode = requireComplete ? "strict" : "smoke";
 const scenario = requireComplete ? "strict-cabin" : "smoke";
 const startedAt = Date.now();
@@ -325,6 +662,105 @@ let lastMetricAt = Date.now();
 let currentPhase = "starting";
 let decision: NaturalDecision | undefined;
 let pollError: unknown;
+let strictEvidence: StrictEvidence | undefined;
+let scaffoldBaseline: ScaffoldBaseline = {};
+let baselineCaptured = false;
+let observerNavKey = "";
+let observerNavAt = 0;
+let probeResult: RespawnProbe | undefined;
+let probeStarted = false;
+
+function staticStrictReady(evidence: StrictEvidence, home: StrictHome) {
+  return (
+    home.job?.status === "done" &&
+    evidence.survey.ok &&
+    evidence.claim.ok &&
+    evidence.permanent.ok &&
+    evidence.door.ok &&
+    evidence.bed.ok &&
+    evidence.scaffold.ok &&
+    evidence.respawn.flag &&
+    evidence.respawn.ack &&
+    evidence.respawn.bedVerified &&
+    evidence.respawn.blockers.every((b) => b === "respawn-probe-pending")
+  );
+}
+
+async function updateStrictObserver(home: StrictHome, survey: StrictSurvey) {
+  if (!observerReady || !observer || !home) return;
+  const base = Array.isArray(home.job?.base) ? home.job!.base : undefined;
+  if (
+    base &&
+    base.length === 3 &&
+    base.every((n) => Number.isSafeInteger(n))
+  ) {
+    const navKey = base.join(",");
+    if (observerNavKey !== navKey) {
+      observerNavKey = navKey;
+      observerNavAt = Date.now();
+      command(
+        `tp ${observerUsername} ${base[0] + 0.5} ${base[1] + 8} ${base[2] + 0.5}`,
+      );
+    }
+    const geometry = starterGeometry(home);
+    if (
+      geometry.ok &&
+      !baselineCaptured &&
+      Date.now() - observerNavAt >= 500
+    ) {
+      const reads = geometry.scaffoldCells.map((cell) =>
+        observeBlock(cell.at),
+      );
+      if (reads.every(Boolean)) {
+        scaffoldBaseline = {};
+        for (const [index, cell] of geometry.scaffoldCells.entries())
+          scaffoldBaseline[cell.at.join(",")] = reads[index]!.name;
+        baselineCaptured = true;
+        console.log(
+          "NATURAL_SCAFFOLD_BASELINE",
+          JSON.stringify({
+            cells: geometry.scaffoldCells.length,
+            baseline: scaffoldBaseline,
+          }),
+        );
+      }
+    }
+    if (baselineCaptured) {
+      strictEvidence = evaluateStrictEvidence({
+        home,
+        survey,
+        read: observeBlock as StrictRead,
+        baseline: scaffoldBaseline,
+        dimension: observer.game.dimension,
+        respawnAck: readRespawnAck(output),
+        probe: probeResult,
+      });
+      if (
+        !probeStarted &&
+        !probeResult &&
+        staticStrictReady(strictEvidence, home) &&
+        home.bed &&
+        home.bed.length === 3
+      ) {
+        probeStarted = true;
+        currentPhase = "strict:respawn-probe";
+        const bed = home.bed as Point;
+        probeResult = await runRespawnProbe(bed, observer.game.dimension);
+        console.log("NATURAL_RESPAWN_PROBE", JSON.stringify(probeResult));
+        strictEvidence = evaluateStrictEvidence({
+          home,
+          survey,
+          read: observeBlock as StrictRead,
+          baseline: scaffoldBaseline,
+          dimension: observer.game.dimension,
+          respawnAck: readRespawnAck(output),
+          probe: probeResult,
+        });
+      }
+    }
+  }
+}
+
 try {
   while (true) {
     const home = readHome();
@@ -335,6 +771,12 @@ try {
       : survey?.chosen
         ? "surveyed"
         : "starting";
+    if (requireComplete && home && observerReady && observer) {
+      await updateStrictObserver(home, (survey ?? {}) as StrictSurvey);
+      if (strictEvidence && home.job?.status === "done" && !strictEvidence.ok)
+        currentPhase = `strict:${strictEvidence.blockers[0] ?? "pending"}`;
+      else if (strictEvidence?.ok) currentPhase = "strict-verified";
+    }
     if (terminatedSignal)
       decision = {
         action: "fail",
@@ -343,6 +785,18 @@ try {
         blockers: ["lab-terminated"],
       };
     else {
+      const strictSummary = requireComplete
+        ? strictEvidence
+          ? { ok: strictEvidence.ok, blockers: strictEvidence.blockers }
+          : {
+              ok: false,
+              blockers: [
+                observerError
+                  ? `observer-error:${observerError.slice(0, 120)}`
+                  : "observer-not-ready",
+              ],
+            }
+        : undefined;
       const poll: NaturalPoll = {
         mode,
         surveyChosen: !!survey?.chosen,
@@ -351,6 +805,7 @@ try {
         progress,
         targetProgress,
         jobStatus: home?.job?.status,
+        strictEvidence: strictSummary,
         childExitCode: exited ? exitCode : undefined,
         childSignal: exited ? exitSignal : undefined,
         expired: Date.now() >= deadline,
@@ -372,6 +827,17 @@ try {
           progress: home?.job?.progress ?? null,
           status: home?.job?.status ?? null,
           claimed: home?.claimed === true,
+          strict: strictEvidence
+            ? {
+                ok: strictEvidence.ok,
+                permanent: `${strictEvidence.permanent.matching}/${strictEvidence.permanent.cells}`,
+                door: strictEvidence.door.ok,
+                bed: strictEvidence.bed.ok,
+                scaffold: strictEvidence.scaffold.ok,
+                respawn: strictEvidence.respawn.ok,
+                blockers: strictEvidence.blockers.slice(0, 4),
+              }
+            : undefined,
           deaths: count(/MISSION_RETRY death|death\b/gi),
           failures: count(/MISSION_RETRY/g),
           verifiedReceipts: count(/Verified completion:/g),
@@ -410,6 +876,7 @@ async function stopChild() {
 
 try {
   await stopChild();
+  await stopObserver();
   process.off("SIGINT", onTerminate);
   process.off("SIGTERM", onTerminate);
   const survey = readSurvey();
@@ -426,6 +893,36 @@ try {
   const outstanding =
     decision?.blockers ??
     (pollError ? [String(pollError).slice(0, 180)] : ["unknown-stop"]);
+  const compactChosen = (chosen: unknown) => {
+    if (!chosen || typeof chosen !== "object") return chosen;
+    const c = chosen as Record<string, unknown>;
+    return {
+      base: c.base,
+      marker: c.marker,
+      wood: c.wood,
+      score: c.score,
+      reachable: c.reachable,
+      spacious: c.spacious,
+      parts: c.parts,
+    };
+  };
+  const compactSite = home?.site
+    ? {
+        base: home.site.base,
+        marker: home.site.marker,
+        wood: home.site.wood,
+        score: home.site.score,
+      }
+    : undefined;
+  const compactStrict = strictEvidence
+    ? {
+        ...strictEvidence,
+        survey: {
+          ...strictEvidence.survey,
+          chosen: compactChosen(strictEvidence.survey.chosen),
+        },
+      }
+    : undefined;
   console.log(
     "NATURAL_RESULT",
     JSON.stringify({
@@ -435,13 +932,16 @@ try {
       stopReason,
       phase: currentPhase,
       outstanding,
-      site: home?.site,
+      site: compactSite,
       wood: home?.site?.wood ?? survey?.palette?.wood,
       claimed: home?.claimed === true,
       respawn: home?.respawn === true,
+      dimension: home?.dimension,
       job: home?.job,
-      surveyChosen: survey?.chosen,
+      surveyChosen: compactChosen(survey?.chosen),
       progress,
+      strict: compactStrict,
+      respawnProbe: probeResult,
       outputTail: output.slice(-600),
     }),
   );
@@ -459,6 +959,15 @@ try {
       "done",
       "natural runner did not complete the starter cabin: " + output.slice(-1200),
     );
+    assert.ok(strictEvidence?.ok, "strict world evidence missing: " + strictEvidence?.blockers.join(", "));
+    assert.equal(strictEvidence?.permanent.matching, strictEvidence?.permanent.cells);
+    assert.ok(strictEvidence?.door.ok, "door unverified");
+    assert.ok(strictEvidence?.bed.ok, "bed unverified");
+    assert.ok(strictEvidence?.scaffold.ok, "scaffold cleanup unverified");
+    assert.ok(
+      strictEvidence?.respawn.ok && probeResult?.ok,
+      "respawn binding or probe unverified",
+    );
   }
   assert.ok(
     progress >= targetProgress,
@@ -466,5 +975,8 @@ try {
   );
   console.log(requireComplete ? "NATURAL_STRICT_OK" : "NATURAL_OK");
 } finally {
+  await stopObserver();
   if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
+  const pendingObserver = observerStart;
+  if (pendingObserver) await Promise.race([pendingObserver, delay(100)]);
 }

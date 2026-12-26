@@ -192,6 +192,8 @@ const up = new Vec3(0, 1, 0);
 type Site = { base: Point; marker: Point; wood: string; score: number; /** Work before building; gone once done. */ ground?: Ground; failures?: number };
 type Home = {
   site: Site;
+  /** Active Minecraft dimension where this home was established. */
+  dimension?: string;
   timber?: boolean;
   rebuilt?: boolean;
   rebuildWood?: string;
@@ -674,6 +676,7 @@ export class HomesteadBot {
     };
     const home: Home = {
       site,
+      dimension: this.bot.game.dimension,
       timber: true,
       claimed: false,
       respawn: false,
@@ -1615,6 +1618,10 @@ export class HomesteadBot {
     this.halted = false;
     const home = this.load();
     if (home.claimed) {
+      if (!home.dimension) {
+        home.dimension = this.bot.game.dimension;
+        this.save(home);
+      }
       console.log("CLAIM_ALREADY_CONFIRMED");
       return;
     }

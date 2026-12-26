@@ -146,3 +146,23 @@ Verified:
 - `NATURAL_TIMEOUT=abc bash lab/natural-check` -> `NATURAL_TIMEOUT must be a positive integer`, exit 2.
 - `npm run check` passed.
 - Remaining at this commit: A2 strict world evidence and the live smoke/strict runs on seed 1567.
+
+### A2 — Strict world evidence observer
+
+Implemented:
+
+- `src/homestead.ts`: stores the active `dimension` in saved home state (fresh `choose()` and filling missing on existing claim) so strict verification can tie the claimed home to the observer's active dimension without changing pre-existing ownership fields.
+- `test/natural-strict.ts`: derives starter `house()`, `stairs()` and door geometry from saved `job.base`, `job.plan`, `timber` and wood; evaluates survey choice/route evidence, claimed home/dimension, permanent block counts (missing/mismatched/unloaded separately), both door halves (type/facing/relative position), recorded bed pair (type/facing/relative position), scaffold baseline/ledger cleanup, saved respawn flag backed by `RESPAWN_CONFIRMED` server acknowledgment, and the controlled respawn probe with world-spawn separation margin.
+- `test/natural-world-lab.ts`: starts a read-only Mineflayer observer in strict mode (`LabObserver`, spectator, no edits/materials/inventory changes), positions it near the chosen site to capture the 10-cell scaffold baseline, polls the independent evidence into the strict decision, keeps polling for unloaded chunks, runs one labelled respawn probe after static criteria pass (moves global spawn to a verified natural safe location ≥64 blocks from the bed, kills the subject once, confirms a fresh entity respawned within 4 blocks of the verified bed in the same dimension), logs `NATURAL_RESULT` with compact strict evidence and closes the observer on success/failure.
+- `test/natural-strict.test.ts`: 8 focused tests covering full acceptance, separate missing/mismatched/unloaded counts, door halves/type/facing, bed pair/recorded location, scaffold ledger/baseline/restored/foreign/remaining, survey route/site/claim/dimension, respawn flag/ack/probe margins/dimension, and missing geometry inputs.
+
+Observed:
+
+- `npm run check`: passed.
+- `node --test --test-isolation=none test/natural-check.test.ts test/natural-strict.test.ts`: 16/16 passed.
+- Fresh natural smoke on seed 1567:
+  `NATURAL_TARGET_PROGRESS=2 bash lab/natural-check` -> exit 0, `NATURAL_OK`, budget 300s, elapsed 255s, survey chose `jungle` site `[32,71,121]`, claim confirmed, progress `3/143 blocks` while job still `running` (the corrected smoke accepted initial progress instead of waiting for completion).
+- Short strict observer diagnostic in a fresh world:
+  `NATURAL_TIMEOUT=90 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=15 bash lab/natural-check` -> exit 1 at deadline (expected for a 90s incomplete run), `NATURAL_RESULT` emitted compact strict evidence, observer recorded `NATURAL_SCAFFOLD_BASELINE` for 10 cells (7 air, 3 leaf-litter baseline), reported `survey` ok, `door-mismatched` (birch leaves at doorway), `bed-record-missing`, `respawn-flag-missing`, `respawn-probe-pending`, and closed cleanly; no observer errors.
+
+Remaining: the full seed-1567 strict run (`NATURAL_TIMEOUT=1800 ...`) has not yet reached completion evidence; run it next and handle any gameplay blocker under A3.
