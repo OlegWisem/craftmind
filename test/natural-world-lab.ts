@@ -7,6 +7,11 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import mf from "mineflayer";
 import { Vec3 } from "vec3";
+import {
+  naturalDecision,
+  type NaturalDecision,
+  type NaturalPoll,
+} from "./natural-check.ts";
 
 const dir = process.argv[2];
 const entry = resolve(process.env.CRAFTMIND_ENTRY ?? "src/main.ts");
@@ -250,6 +255,14 @@ const child: ChildProcess = spawn(process.execPath, [entry, "run", "natural"], {
   cwd: dir,
   stdio: ["ignore", "pipe", "pipe"],
 });
+let exited = false;
+let exitCode: number | null = null;
+let exitSignal: NodeJS.Signals | null = null;
+child.once("exit", (code, signal) => {
+  exited = true;
+  exitCode = code;
+  exitSignal = signal;
+});
 let teleported = false;
 for (const stream of [child.stdout, child.stderr])
   stream?.on("data", (chunk) => {
@@ -264,6 +277,13 @@ for (const stream of [child.stdout, child.stderr])
     }
   });
 
+let terminatedSignal: NodeJS.Signals | undefined;
+const onTerminate = (signal: NodeJS.Signals) => {
+  terminatedSignal = signal;
+};
+process.once("SIGINT", onTerminate);
+process.once("SIGTERM", onTerminate);
+
 const homeFile = resolve(state, "home.json");
 const surveyFile = resolve(state, "survey.json");
 function readHome() {
@@ -271,7 +291,16 @@ function readHome() {
     return JSON.parse(readFileSync(homeFile, "utf8")) as {
       site?: { base: number[]; wood?: string };
       claimed?: boolean;
-      job?: { status?: string; progress?: string };
+      respawn?: boolean;
+      timber?: boolean;
+      bed?: number[];
+      job?: {
+        status?: string;
+        progress?: string;
+        base?: number[];
+        plan?: Record<string, unknown>;
+        scaffold?: number[][];
+      };
     };
   } catch {
     return undefined;
@@ -287,19 +316,48 @@ function readSurvey() {
     return undefined;
   }
 }
-const deadline = Date.now() + budgetMs;
+const mode = requireComplete ? "strict" : "smoke";
+const scenario = requireComplete ? "strict-cabin" : "smoke";
+const startedAt = Date.now();
+const deadline = startedAt + budgetMs;
 let lastProgress = "";
 let lastMetricAt = Date.now();
+let currentPhase = "starting";
+let decision: NaturalDecision | undefined;
+let pollError: unknown;
 try {
-  while (Date.now() < deadline) {
-    if (child.exitCode != null)
-      throw Error(
-        "runner exited early (" +
-          child.exitCode +
-          "): " +
-          output.slice(-1200),
-      );
+  while (true) {
     const home = readHome();
+    const survey = readSurvey();
+    const progress = Number((home?.job?.progress ?? "0").split("/")[0]);
+    currentPhase = home?.job?.status
+      ? `${home.job.status}:${home.job.progress ?? "?"}`
+      : survey?.chosen
+        ? "surveyed"
+        : "starting";
+    if (terminatedSignal)
+      decision = {
+        action: "fail",
+        mode,
+        reason: `terminated:${terminatedSignal}`,
+        blockers: ["lab-terminated"],
+      };
+    else {
+      const poll: NaturalPoll = {
+        mode,
+        surveyChosen: !!survey?.chosen,
+        homeSiteBase: Array.isArray(home?.site?.base),
+        claimed: home?.claimed === true,
+        progress,
+        targetProgress,
+        jobStatus: home?.job?.status,
+        childExitCode: exited ? exitCode : undefined,
+        childSignal: exited ? exitSignal : undefined,
+        expired: Date.now() >= deadline,
+      };
+      decision = naturalDecision(poll);
+    }
+    if (decision.action !== "continue") break;
     if (home?.job?.progress && home.job.progress !== lastProgress) {
       lastProgress = home.job.progress;
       console.log("NATURAL_PROGRESS", JSON.stringify(home.job));
@@ -310,7 +368,7 @@ try {
       console.log(
         "NATURAL_METRIC",
         JSON.stringify({
-          elapsedSeconds: Math.round((budgetMs - (deadline - Date.now())) / 1000),
+          elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
           progress: home?.job?.progress ?? null,
           status: home?.job?.status ?? null,
           claimed: home?.claimed === true,
@@ -320,47 +378,93 @@ try {
         }),
       );
     }
-    const progress = Number((home?.job?.progress ?? "0").split("/")[0]);
-    const done = home?.job?.status === "done";
-    if (home?.claimed && (progress >= targetProgress || (requireComplete && done)))
-      break;
-    if (requireComplete && done && progress >= targetProgress) break;
     await delay(500);
   }
+} catch (error) {
+  pollError = error;
+}
+
+async function stopChild() {
+  if (child.exitCode != null || child.signalCode != null) return;
   child.kill("SIGTERM");
-  await new Promise<void>((done) => {
-    if (child.exitCode != null || child.signalCode != null) return done();
-    child.once("exit", () => done());
-    setTimeout(done, 5000);
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (child.exitCode == null && child.signalCode == null)
+        child.kill("SIGKILL");
+      finish();
+    }, 5000);
+    child.once("exit", finish);
   });
+  if (child.exitCode == null && child.signalCode == null) {
+    child.kill("SIGKILL");
+    await delay(100);
+  }
+}
+
+try {
+  await stopChild();
+  process.off("SIGINT", onTerminate);
+  process.off("SIGTERM", onTerminate);
   const survey = readSurvey();
   const home = readHome();
-  assert.ok(survey?.chosen, "natural survey did not choose a site: " + output.slice(-1200));
-  assert.ok(home?.site?.base, "natural runner did not persist a home site");
   const progress = Number((home?.job?.progress ?? "0").split("/")[0]);
+  const stopReason =
+    decision?.action === "accept"
+      ? decision.reason
+      : decision?.action === "fail"
+        ? decision.reason
+        : pollError
+          ? `error:${String(pollError)}`
+          : "unknown";
+  const outstanding =
+    decision?.blockers ??
+    (pollError ? [String(pollError).slice(0, 180)] : ["unknown-stop"]);
   console.log(
     "NATURAL_RESULT",
     JSON.stringify({
-      site: home.site,
-      wood: home.site.wood ?? survey.palette?.wood,
-      claimed: home.claimed === true,
-      job: home.job,
-      surveyChosen: survey.chosen,
+      scenario,
+      budgetSeconds: Math.round(budgetMs / 1000),
+      elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
+      stopReason,
+      phase: currentPhase,
+      outstanding,
+      site: home?.site,
+      wood: home?.site?.wood ?? survey?.palette?.wood,
+      claimed: home?.claimed === true,
+      respawn: home?.respawn === true,
+      job: home?.job,
+      surveyChosen: survey?.chosen,
       progress,
       outputTail: output.slice(-600),
     }),
   );
-  if (requireComplete)
+  if (pollError) throw pollError;
+  if (decision?.action !== "accept")
+    throw Error(
+      `natural lab stopped (${stopReason}); outstanding: ${outstanding.join(", ")}`,
+    );
+  assert.ok(survey?.chosen, "natural survey did not choose a site: " + output.slice(-1200));
+  assert.ok(home?.site?.base, "natural runner did not persist a home site");
+  assert.ok(home?.claimed === true, "natural runner did not confirm the claim");
+  if (requireComplete) {
     assert.equal(
       home?.job?.status,
       "done",
       "natural runner did not complete the starter cabin: " + output.slice(-1200),
     );
+  }
   assert.ok(
     progress >= targetProgress,
     `natural runner progress ${progress} < target ${targetProgress}`,
   );
-  console.log("NATURAL_OK");
+  console.log(requireComplete ? "NATURAL_STRICT_OK" : "NATURAL_OK");
 } finally {
   if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
 }

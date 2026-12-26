@@ -3,6 +3,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project="$PWD"
+
+timeout_seconds="${NATURAL_TIMEOUT-300}"
+if ! [[ "$timeout_seconds" =~ ^[1-9][0-9]*$ ]]; then
+  echo "NATURAL_TIMEOUT must be a positive integer" >&2
+  exit 2
+fi
+grace_seconds=60
+total_seconds=$((timeout_seconds + grace_seconds))
+if [[ "${NATURAL_CHECK_DRY_RUN:-0}" == "1" ]]; then
+  echo "NATURAL_TIMEOUT_OK $timeout_seconds $total_seconds"
+  exit 0
+fi
+
 d=$(mktemp -d /tmp/natural-lab.XXXXXXXX)
 echo "Natural lab $d"
 cp state/server/{eula.txt,server.properties} "$d/"
@@ -17,18 +30,71 @@ exec 4>"$project/state/natural-$port.lock"
 flock -w 300 4
 mkfifo -m 600 console
 exec 3<>console
+server=""
+runner=""
+cleanup(){
+  local code=$?
+  trap - EXIT INT TERM
+  set +e
+  if [[ -n "$runner" ]] && kill -0 "$runner" 2>/dev/null; then
+    kill -TERM "$runner" 2>/dev/null
+    for _ in {1..100}; do
+      kill -0 "$runner" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$runner" 2>/dev/null; then kill -KILL "$runner" 2>/dev/null; fi
+  fi
+  if [[ -n "$runner" ]]; then wait "$runner" 2>/dev/null; fi
+  if [[ -n "$server" ]] && kill -0 "$server" 2>/dev/null; then
+    printf 'stop\n' >&3 2>/dev/null
+    for _ in {1..100}; do
+      kill -0 "$server" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$server" 2>/dev/null; then
+      kill -TERM "$server" 2>/dev/null
+      for _ in {1..50}; do
+        kill -0 "$server" 2>/dev/null || break
+        sleep 0.1
+      done
+    fi
+    if kill -0 "$server" 2>/dev/null; then kill -KILL "$server" 2>/dev/null; fi
+    wait "$server" 2>/dev/null
+  fi
+  exec 3>&- 2>/dev/null
+  exec 4>&- 2>/dev/null
+  exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 /usr/bin/java -Xms512M -Xmx1600M -jar server.jar nogui <&3 >test.log 2>&1 &
 server=$!
-finish_lab(){
- if kill -0 "$server" 2>/dev/null; then printf 'stop\n' >&3; fi
- wait "$server"
-}
-trap finish_lab EXIT
 for attempt in {1..180}; do
- kill -0 "$server" || { tail -40 test.log; exit 1; }
- if grep -Fq 'Done (' test.log; then break; fi
- sleep 1
+  kill -0 "$server" || { tail -40 test.log; exit 1; }
+  if grep -Fq 'Done (' test.log; then break; fi
+  sleep 1
 done
 grep -Fq 'Done (' test.log
 cd "$project"
-NATURAL_TIMEOUT="${NATURAL_TIMEOUT:-300}" timeout "$((NATURAL_TIMEOUT + 60))" node test/natural-world-lab.ts "$d"
+NATURAL_TIMEOUT="$timeout_seconds" node test/natural-world-lab.ts "$d" &
+runner=$!
+SECONDS=0
+while kill -0 "$runner" 2>/dev/null; do
+  if (( SECONDS >= total_seconds )); then
+    kill -TERM "$runner" 2>/dev/null
+    for _ in {1..100}; do
+      kill -0 "$runner" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$runner" 2>/dev/null; then kill -KILL "$runner" 2>/dev/null; fi
+    break
+  fi
+  sleep 0.2
+done
+set +e
+wait "$runner"
+status=$?
+set -e
+runner=""
+exit "$status"

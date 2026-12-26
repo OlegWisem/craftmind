@@ -121,3 +121,28 @@ The bounded smoke (`NATURAL_TIMEOUT=300 bash lab/natural-check`) passes (`NATURA
 - `npm test`: **615/615** passed, 0 failed/cancelled/skipped (46.9s).
 - Lab prerequisites: `state/server/server.jar`, `versions/`, and `libraries/` are present as authorized symlinks; `eula.txt` contains `eula=true`; `server.properties` is present. `node` bound an isolated loopback listener on `127.0.0.1:25682` (`LISTENER_OK`); no lab listeners were already active on ports 25576/25682/25683/25684.
 - Next task: A1 — reproduce and fix the natural-lab exit predicate and shell timeout expansion before any live long run.
+
+### A1 — Natural lab stop decisions and timeout handling
+
+Reproduced before fixing:
+
+- Synthetic old predicate on `claimed=true, job.status=running, progress=143/143, requireComplete=true` returned `broke=true` (`{"status":"running","progress":143,"requireComplete":true,"broke":true}`), confirming the early stop at full block progress while unfinished.
+- Old shell command-local assignment with unset timeout under `set -u`:
+  `env -u NATURAL_TIMEOUT bash -uc 'NATURAL_TIMEOUT="${NATURAL_TIMEOUT:-300}" timeout "$((NATURAL_TIMEOUT + 60))" true'`
+  exited 127 with `NATURAL_TIMEOUT: unbound variable`; explicit `NATURAL_TIMEOUT=1800` exited 0.
+
+Implemented:
+
+- Added pure `test/natural-check.ts` decision helper separating smoke and strict acceptance, terminal `blocked`, early runner exit code/signal, and deadline reasons, retaining blockers for diagnostics.
+- `test/natural-world-lab.ts` now uses the helper, tracks child exit/signals, logs one final `NATURAL_RESULT` with scenario/budget/elapsed/stop reason/phase/outstanding criteria, closes the child on success or failure, and emits `NATURAL_OK` only for smoke or `NATURAL_STRICT_OK` only after strict acceptance.
+- `lab/natural-check` validates positive integer `NATURAL_TIMEOUT` (default 300), passes the same budget to the child, gives the outer wait a separate 60s teardown grace, bounds Java shutdown, and collects the child before releasing the lab lock. Added `NATURAL_CHECK_DRY_RUN=1` timeout check hook only for launcher regression tests.
+
+Verified:
+
+- `node --test --test-isolation=none test/natural-check.test.ts`: 8/8 passed (running-job strict observation, finished below threshold, missing/unfinished strict evidence, full acceptance, missing survey/site/claim, blocked/exit/deadline, unset/explicit/invalid shell timeout).
+- `bash -n lab/natural-check` passed.
+- `env -u NATURAL_TIMEOUT NATURAL_CHECK_DRY_RUN=1 bash lab/natural-check` -> `NATURAL_TIMEOUT_OK 300 360`.
+- `NATURAL_TIMEOUT=1800 NATURAL_CHECK_DRY_RUN=1 bash lab/natural-check` -> `NATURAL_TIMEOUT_OK 1800 1860`.
+- `NATURAL_TIMEOUT=abc bash lab/natural-check` -> `NATURAL_TIMEOUT must be a positive integer`, exit 2.
+- `npm run check` passed.
+- Remaining at this commit: A2 strict world evidence and the live smoke/strict runs on seed 1567.
