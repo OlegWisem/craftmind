@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
-import type { Vec3 } from "vec3";
+import { Vec3 } from "vec3";
 import { air } from "./world.ts";
 import { grown, natural } from "./house-ground.ts";
 import { soil } from "./land.ts";
@@ -25,6 +25,100 @@ export function leafDescent(b: Bot, start: Vec3, allowed: (p: Vec3) => boolean, 
     if (natural.test(landing.name)) return cuts;
     at = landing.position;
   }
+}
+
+const pocketDirs: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
+/** A fresh natural spawn can land on ground inside a leaf pocket with no
+ * standable adjacent cell. Plan the fewest natural-leaf cuts that open one
+ * same-level exit without touching placed leaves, logs or terrain. */
+export function leafPocketPlan(
+  b: Bot,
+  feet: Vec3,
+  allowed: (p: Vec3) => boolean,
+) {
+  const open = (p: Vec3) => {
+    const block = b.blockAt(p, false);
+    return !!block && block.boundingBox === "empty";
+  };
+  const solid = (p: Vec3) => {
+    const block = b.blockAt(p, false);
+    return (
+      !!block &&
+      block.boundingBox === "block" &&
+      !/^(water|lava|fire|magma_block|cactus|powder_snow|sweet_berry_bush)$/.test(
+        block.name,
+      )
+    );
+  };
+  const enterable = (at: Vec3) =>
+    allowed(at) && solid(at.offset(0, -1, 0)) &&
+    open(at) && open(at.offset(0, 1, 0));
+  let best: { cuts: Vec3[]; dir: Vec3 } | undefined;
+  for (const [dx, dz] of pocketDirs) {
+    const at = feet.offset(dx, 0, dz);
+    if (enterable(at)) return { cuts: [], dir: new Vec3(dx, 0, dz) };
+    if (!allowed(at) || !allowed(at.offset(0, 1, 0)) || !solid(at.offset(0, -1, 0)))
+      continue;
+    const cuts: Vec3[] = [];
+    let blocked = false;
+    for (const cell of [at.offset(0, 1, 0), at]) {
+      const block = b.blockAt(cell, false);
+      if (!block) {
+        blocked = true;
+        break;
+      }
+      if (block.boundingBox === "empty") continue;
+      if (!grown(b, cell)) {
+        blocked = true;
+        break;
+      }
+      cuts.push(cell);
+    }
+    if (!blocked && cuts.length &&
+        (!best || cuts.length < best.cuts.length))
+      best = { cuts, dir: new Vec3(dx, 0, dz) };
+  }
+  return best;
+}
+
+/** Open a natural-leaf pocket around the feet, bounded and guarded. */
+export async function clearLeafPocket(
+  b: Bot,
+  ready: () => boolean,
+  allowed: (p: Vec3) => boolean,
+  maxCuts = 8,
+) {
+  let cuts = 0;
+  const check = () => {
+    if (!ready() || b.health <= 0) throw Error("leaf escape stopped");
+  };
+  while (cuts < maxCuts) {
+    check();
+    const plan = leafPocketPlan(b, b.entity.position.floored(), allowed);
+    if (!plan?.cuts.length) return cuts;
+    // Dig the head cell first so the feet cell stays reachable.
+    for (const at of plan.cuts) {
+      check();
+      if (!grown(b, at) || !allowed(at)) throw Error("leaf escape changed");
+      const block = b.blockAt(at, false);
+      if (!block) throw Error("leaf escape unloaded");
+      await b.dig(block, true);
+      for (let n = 0; n < 20 && grown(b, at); n++) {
+        await delay(50);
+        check();
+      }
+      if (grown(b, at)) throw Error("leaf escape unconfirmed");
+      console.log("LEAF_ESCAPE", at.toString());
+      cuts++;
+    }
+  }
+  return cuts;
 }
 
 /** A player may appear in a treetop. Prefer a verified sequence of small

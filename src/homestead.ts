@@ -2,7 +2,7 @@ import { groundSurvey, grown, levelGround, type Ground } from "./house-ground.ts
 import { designHouse } from "./house-design.ts";
 import { choosePlotSlowly } from "./house-plot.ts";
 import { placeHouseCell } from "./house-place.ts";
-import { climbDown } from "./climb-down.ts";
+import { clearLeafPocket, climbDown } from "./climb-down.ts";
 import { climbOut } from "./climb-out.ts";
 import { quickFindBlocks } from "./find-blocks.ts";
 import type { CompiledCell } from "./house.ts";
@@ -594,11 +594,15 @@ export class HomesteadBot {
     const b = this.bot;
     const permissions = land();
     await this.withMove(async (lease) => {
-      await climbDown(b, () => {
+      const readyDown = () => {
         lease?.check();
         return this.ready() && !this.halted;
-      }, p =>
-        permitted(permissions,p,"home") && (!this.allowedZone || inside(this.allowedZone.build,p)));
+      };
+      const allowedDown = (p: Vec3) =>
+        permitted(permissions, p, "home") &&
+        (!this.allowedZone || inside(this.allowedZone.build, p));
+      await climbDown(b, readyDown, allowedDown);
+      await clearLeafPocket(b, readyDown, allowedDown);
     }, "climb-down");
     // Soon after joining, part of the surroundings is still on its way.
     if (b.waitForChunksToLoad) await Promise.race([b.waitForChunksToLoad(), delay(15000)]);
