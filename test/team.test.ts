@@ -4147,3 +4147,421 @@ process.stdout.write("OPEN_OK");
     // temp dirs are under the OS temporary directory; no repository state.
   }
 });
+
+test("chest checkpoint partial retrieve quarantines, resumes same worker and posts ledger once", () => {
+  const config = baseConfig();
+  const { board } = initBoard(config, { cobblestone: 3 });
+  try {
+    joinAll(board, config);
+    const alpha = identityOf(config, "Alpha");
+    const beta = identityOf(config, "Beta");
+    board.addPlan(
+      plan("chest-checkpoint", [
+        task("retrieve-3", westDeliverArea, {
+          kind: "retrieve",
+          target: depotPoint,
+          product: "cobblestone",
+          quantity: 3,
+          phase: "retrieve",
+          reservations: {
+            stock: { cobblestone: 3 },
+            chests: ["depot"],
+          },
+        }),
+      ]),
+    );
+    const first = board.claimTask(alpha, { taskId: "retrieve-3" })!;
+    assert.equal(first.task.checkpoint, undefined);
+    // Legacy tasks with no checkpoint retain their explicit review/completion
+    // path; once a checkpoint is recorded it becomes authoritative.
+    // Record intent before mutation.
+    const recorded = board.recordChestCheckpoint(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestBefore: 3,
+      carriedBefore: 0,
+    });
+    assert.equal(recorded.checkpoint.chestBefore, 3);
+    assert.equal(recorded.checkpoint.carriedBefore, 0);
+    assert.equal(recorded.checkpoint.worker, "Alpha");
+    assert.equal(recorded.checkpoint.direction, "retrieve");
+    assert.throws(
+      () =>
+        board.recordChestCheckpoint(first, {
+          chestId: "depot",
+          item: "cobblestone",
+          chestBefore: 2,
+          carriedBefore: 1,
+        }),
+      /already recorded/,
+    );
+    // First physical chunk moved, then crash before durable completion.
+    const partial = board.verifyChestTransfer(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 2,
+      carriedNow: 1,
+    });
+    assert.equal(partial.moved, 1);
+    assert.equal(partial.remaining, 2);
+    assert.equal(partial.complete, false);
+    assert.equal(board.blockTask(first, "worker crashed after first chunk"), true);
+    let taskView = board.status().tasks.find((t) => t.id === "retrieve-3")!;
+    assert.equal(taskView.status, "review");
+    assert.equal(taskView.checkpoint?.verifiedMoved, 1);
+    assert.equal(taskView.checkpoint?.verifiedRemaining, 2);
+    // Another worker cannot resume, reassign or discard the checkpointed task.
+    assert.equal(board.resumeChestTask(beta, { taskId: "retrieve-3" }), undefined);
+    assert.throws(
+      () => board.reassignTask("retrieve-3", { to: "Beta", evidence: "take over" }),
+      /original worker/,
+    );
+    assert.throws(
+      () => board.reconcileTask("retrieve-3", "done", "free form evidence"),
+      /checkpoint/,
+    );
+    assert.throws(
+      () => board.reconcileTask("retrieve-3", "pending", "discard checkpoint"),
+      /checkpoint/,
+    );
+    // Inconsistent deltas stay quarantined and cannot authorize movement.
+    const resumed = board.resumeChestTask(alpha, { taskId: "retrieve-3" })!;
+    assert.notEqual(resumed.token, first.token);
+    assert.ok(resumed.epoch > first.epoch);
+    assert.equal(resumed.task.checkpoint?.chestBefore, 3);
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(resumed, {
+          chestId: "depot",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: null,
+          chestNow: 1,
+          carriedNow: 1,
+        }),
+      /disagree/,
+    );
+    assert.throws(
+      () => board.completeTask(resumed, "premature"),
+      /verified checkpoint/,
+    );
+    // Full physical checkpoint (including prior partial) completes once.
+    const prior = board.verifyChestTransfer(resumed, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 2,
+      carriedNow: 1,
+    });
+    assert.equal(prior.moved, 1);
+    assert.equal(prior.remaining, 2);
+    const complete = board.verifyChestTransfer(resumed, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 0,
+      carriedNow: 3,
+    });
+    assert.equal(complete.moved, 3);
+    assert.equal(complete.remaining, 0);
+    assert.equal(complete.complete, true);
+    assert.equal(
+      board.completeTask(resumed, "retrieved 3 cobblestone after partial restore"),
+      true,
+    );
+    assert.equal(board.status().stock.cobblestone ?? 0, 0);
+    assert.equal(board.status().holds.cobblestone ?? 0, 0);
+    assert.equal(
+      board.completeTask(resumed, "duplicate completion replay"),
+      false,
+    );
+    assert.equal(board.status().stock.cobblestone ?? 0, 0);
+    // Old ticket token/epoch stays fenced out.
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(first, {
+          chestId: "depot",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: null,
+          chestNow: 0,
+          carriedNow: 3,
+        }),
+      /not current/,
+    );
+    taskView = board.status().tasks.find((t) => t.id === "retrieve-3")!;
+    assert.equal(taskView.status, "done");
+    assert.equal(taskView.checkpoint?.verifiedMoved, 3);
+    assert.ok(
+      board.history(50).some((event) => event.kind === "chest-checkpoint"),
+    );
+    assert.ok(
+      board.history(50).some((event) => event.kind === "task-resume-chest"),
+    );
+  } finally {
+    board.close();
+  }
+});
+
+test("chest checkpoint accepts full prior movement without another chunk and rejects wrong identity", () => {
+  const config = baseConfig();
+  const { board } = initBoard(config, { cobblestone: 3 });
+  try {
+    joinAll(board, config);
+    const alpha = identityOf(config, "Alpha");
+    board.addPlan(
+      plan("full-prior", [
+        task("retrieve-full", westDeliverArea, {
+          kind: "retrieve",
+          target: depotPoint,
+          product: "cobblestone",
+          quantity: 3,
+          reservations: { stock: { cobblestone: 3 }, chests: ["depot"] },
+        }),
+      ]),
+    );
+    const ticket = board.claimTask(alpha, { taskId: "retrieve-full" })!;
+    board.recordChestCheckpoint(ticket, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestBefore: 3,
+      carriedBefore: 0,
+    });
+    const full = board.verifyChestTransfer(ticket, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 0,
+      carriedNow: 3,
+    });
+    assert.equal(full.complete, true);
+    assert.equal(full.moved, 3);
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(ticket, {
+          chestId: "eastChest",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: null,
+          chestNow: 0,
+          carriedNow: 3,
+        }),
+      /chest mismatch/,
+    );
+    assert.equal(board.completeTask(ticket, "full prior movement verified"), true);
+    assert.equal(board.status().stock.cobblestone ?? 0, 0);
+  } finally {
+    board.close();
+  }
+});
+
+test("chest checkpoint partial delivery quarantines, resumes same worker and posts ledger once", () => {
+  const config = baseConfig();
+  const { board } = initBoard(config, {});
+  try {
+    joinAll(board, config);
+    const alpha = identityOf(config, "Alpha");
+    const beta = identityOf(config, "Beta");
+    board.addPlan(
+      plan("deliver-checkpoint", [
+        task("deliver-3", westDeliverArea, {
+          kind: "deliver",
+          target: depotPoint,
+          product: "cobblestone",
+          quantity: 3,
+          reservations: { chests: ["depot"] },
+        }),
+      ]),
+    );
+    const first = board.claimTask(alpha, { taskId: "deliver-3" })!;
+    board.recordChestCheckpoint(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestBefore: 0,
+      carriedBefore: 3,
+    });
+    const partial = board.verifyChestTransfer(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 1,
+      carriedNow: 2,
+    });
+    assert.equal(partial.moved, 1);
+    assert.equal(partial.remaining, 2);
+    assert.equal(partial.complete, false);
+    // A regressed or variant-mismatched observation cannot authorize movement.
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(first, {
+          chestId: "depot",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: null,
+          chestNow: 0,
+          carriedNow: 3,
+        }),
+      /regressed/,
+    );
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(first, {
+          chestId: "depot",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: 1,
+          chestNow: 1,
+          carriedNow: 2,
+        }),
+      /variant/,
+    );
+    assert.equal(board.blockTask(first, "worker crashed during delivery"), true);
+    let view = board.status().tasks.find((t) => t.id === "deliver-3")!;
+    assert.equal(view.status, "review");
+    assert.equal(view.checkpoint?.direction, "deliver");
+    assert.equal(view.checkpoint?.verifiedMoved, 1);
+    assert.equal(view.checkpoint?.verifiedRemaining, 2);
+    assert.equal(board.resumeChestTask(beta, { taskId: "deliver-3" }), undefined);
+    assert.throws(
+      () => board.reassignTask("deliver-3", { to: "Beta", evidence: "take over" }),
+      /original worker/,
+    );
+    assert.throws(
+      () => board.reconcileTask("deliver-3", "done", "free form evidence"),
+      /checkpoint/,
+    );
+    const resumed = board.resumeChestTask(alpha, { taskId: "deliver-3" })!;
+    assert.notEqual(resumed.token, first.token);
+    const two = board.verifyChestTransfer(resumed, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 2,
+      carriedNow: 1,
+    });
+    assert.equal(two.moved, 2);
+    assert.equal(two.remaining, 1);
+    const done = board.verifyChestTransfer(resumed, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 3,
+      carriedNow: 0,
+    });
+    assert.equal(done.moved, 3);
+    assert.equal(done.complete, true);
+    assert.equal(board.completeTask(resumed, "delivered 3 cobblestone via checkpoint"), true);
+    assert.equal(board.status().stock.cobblestone, 3);
+    assert.equal(board.status().holds.cobblestone ?? 0, 0);
+    // Replaying completion or a stale observation cannot post the ledger twice.
+    assert.equal(board.completeTask(resumed, "duplicate delivery replay"), false);
+    assert.equal(board.status().stock.cobblestone, 3);
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(first, {
+          chestId: "depot",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: null,
+          chestNow: 3,
+          carriedNow: 0,
+        }),
+      /not current/,
+    );
+    view = board.status().tasks.find((t) => t.id === "deliver-3")!;
+    assert.equal(view.status, "done");
+    assert.equal(view.checkpoint?.verifiedMoved, 3);
+    assert.equal(view.checkpoint?.verifiedRemaining, 0);
+    assert.ok(
+      board.history(50).some(
+        (event) => event.kind === "chest-verified" && event.detail.includes("moved=3/3"),
+      ),
+    );
+  } finally {
+    board.close();
+  }
+});
+
+test("chest checkpoint zero movement stays resumable until physical movement is verified", () => {
+  const config = baseConfig();
+  const { board } = initBoard(config, { cobblestone: 3 });
+  try {
+    joinAll(board, config);
+    const alpha = identityOf(config, "Alpha");
+    board.addPlan(
+      plan("zero-movement", [
+        task("retrieve-zero", westDeliverArea, {
+          kind: "retrieve",
+          target: depotPoint,
+          product: "cobblestone",
+          quantity: 3,
+          reservations: { stock: { cobblestone: 3 }, chests: ["depot"] },
+        }),
+      ]),
+    );
+    const first = board.claimTask(alpha, { taskId: "retrieve-zero" })!;
+    board.recordChestCheckpoint(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestBefore: 3,
+      carriedBefore: 0,
+    });
+    const zero = board.verifyChestTransfer(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 3,
+      carriedNow: 0,
+    });
+    assert.equal(zero.moved, 0);
+    assert.equal(zero.remaining, 3);
+    assert.equal(zero.complete, false);
+    assert.equal(board.blockTask(first, "no movement before interruption"), true);
+    assert.equal(board.status().holds.cobblestone, 3);
+    const resumed = board.resumeChestTask(alpha, { taskId: "retrieve-zero" })!;
+    const stillZero = board.verifyChestTransfer(resumed, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 3,
+      carriedNow: 0,
+    });
+    assert.equal(stillZero.remaining, 3);
+    assert.throws(
+      () => board.completeTask(resumed, "claim completion with zero movement"),
+      /verified checkpoint/,
+    );
+    const full = board.verifyChestTransfer(resumed, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 0,
+      carriedNow: 3,
+    });
+    assert.equal(full.complete, true);
+    assert.equal(board.completeTask(resumed, "full quantity moved later"), true);
+    assert.equal(board.status().stock.cobblestone ?? 0, 0);
+    assert.equal(board.status().holds.cobblestone ?? 0, 0);
+  } finally {
+    board.close();
+  }
+});

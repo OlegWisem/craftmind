@@ -18,6 +18,7 @@ import {
   expeditionPick,
   storageCapacity,
 } from "./expedition.ts";
+import { chestTransferDeltas, countChestItems } from "./chest-transfer.ts";
 import { works, classic, simple, palette, smithy, trestles } from "./smithy.ts";
 import { estate, cottage, bill, chooseEntry, cottageStyle } from "./estate.ts";
 import {
@@ -8103,10 +8104,28 @@ export async function workshop(
         if (!item || name === "gold_nugget") continue;
         s.check();
         const taken = Math.min(item.count, quantity);
-        const before = matching.reduce((sum, i) => sum + i.count, 0);
+        const before = countChestItems(chest.containerItems() as any[], { name });
+        const carriedBefore = countChestItems(b.inventory.items() as any[], { name });
         await runControlAction(b, () => chest.withdraw(item.type, item.metadata, taken), { cleanup: "window" });
-        const left = chest.containerItems().reduce((sum, i) => sum + (i.name === name ? i.count : 0), 0);
-        if (before - left !== taken || chest.selectedItem) {
+        let left = countChestItems(chest.containerItems() as any[], { name });
+        let carriedNow = countChestItems(b.inventory.items() as any[], { name });
+        for (let wait = 0; wait < 10; wait++) {
+          const delta = chestTransferDeltas(
+            "retrieve",
+            { chestBefore: before, carriedBefore },
+            { chestNow: left, carriedNow },
+          );
+          if (delta.equal && delta.chestDelta === taken) break;
+          await delay(50);
+          left = countChestItems(chest.containerItems() as any[], { name });
+          carriedNow = countChestItems(b.inventory.items() as any[], { name });
+        }
+        const receipt = chestTransferDeltas(
+          "retrieve",
+          { chestBefore: before, carriedBefore },
+          { chestNow: left, carriedNow },
+        );
+        if (!receipt.equal || receipt.chestDelta !== taken || chest.selectedItem) {
           home.life.inventoryKnown = false;
           throw Error("unconfirmed withdrawal " + name);
         }

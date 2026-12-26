@@ -13,6 +13,7 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import type { Box, Point } from "./world.ts";
+import { chestTransferDeltas } from "./chest-transfer.ts";
 
 export const TEAM_ROLES = [
   "owner",
@@ -317,6 +318,7 @@ export type TaskView = {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+  checkpoint?: ChestTransferCheckpoint;
 };
 
 export type TaskTicket = {
@@ -326,6 +328,50 @@ export type TaskTicket = {
   epoch: number;
   leaseUntil: number;
   task: TaskView;
+};
+
+export type ChestTransferCheckpoint = {
+  direction: "deliver" | "retrieve";
+  chestId: string;
+  worker: string;
+  item: string;
+  itemType?: number;
+  itemMetadata?: number | null;
+  quantity: number;
+  chestBefore: number;
+  carriedBefore: number;
+  token: string;
+  epoch: number;
+  createdAt: number;
+  verifiedMoved?: number;
+  verifiedRemaining?: number;
+  verifiedAt?: number;
+};
+
+export type ChestCheckpointInput = {
+  chestId: string;
+  item: string;
+  itemType?: number;
+  itemMetadata?: number | null;
+  chestBefore: number;
+  carriedBefore: number;
+};
+
+export type ChestVerificationInput = {
+  chestId: string;
+  item: string;
+  itemType?: number;
+  itemMetadata?: number | null;
+  chestNow: number;
+  carriedNow: number;
+};
+
+export type ChestVerification = {
+  ok: true;
+  moved: number;
+  remaining: number;
+  complete: boolean;
+  checkpoint: ChestTransferCheckpoint;
 };
 
 export type ReservationTicket = {
@@ -1182,6 +1228,7 @@ type TaskRecord = {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+  checkpoint?: ChestTransferCheckpoint;
 };
 
 type PlanRecord = {
@@ -2694,6 +2741,233 @@ export class TeamBoard {
     });
   }
 
+  recordChestCheckpoint(
+    ticket: { taskId: string; worker: string; token: string; epoch?: number },
+    input: ChestCheckpointInput,
+  ): { checkpoint: ChestTransferCheckpoint } {
+    const raw = assertObject(input, "chest checkpoint");
+    assertKeys(
+      raw,
+      ["chestId", "item", "itemType", "itemMetadata", "chestBefore", "carriedBefore"],
+      "chest checkpoint",
+    );
+    const chestId = assertId(raw.chestId, "chest checkpoint chest");
+    if (typeof raw.item !== "string" || !ITEM_RE.test(raw.item))
+      throw Error("invalid chest checkpoint item");
+    const itemType =
+      raw.itemType === undefined
+        ? undefined
+        : assertInt(raw.itemType, 0, 10_000_000, "item type");
+    let itemMetadata: number | null | undefined;
+    if (raw.itemMetadata !== undefined && raw.itemMetadata !== null)
+      itemMetadata = assertInt(raw.itemMetadata, 0, 10_000_000, "item metadata");
+    else if (raw.itemMetadata === null) itemMetadata = null;
+    const chestBefore = assertInt(raw.chestBefore, 0, 100_000, "chest before");
+    const carriedBefore = assertInt(raw.carriedBefore, 0, 100_000, "carried before");
+    return this.tx((s, { now }) => {
+      const task = this.ownedTask(s, ticket);
+      if (!task) throw Error("task lease is not current");
+      if (task.kind !== "deliver" && task.kind !== "retrieve")
+        throw Error("chest checkpoint requires deliver/retrieve task");
+      if (task.checkpoint) throw Error("chest checkpoint already recorded");
+      if (!task.product || task.quantity === undefined)
+        throw Error("chest task product or quantity missing");
+      if (raw.item !== task.product) throw Error("chest checkpoint item mismatch");
+      const chest = s.config.shared.chests?.find((entry) => entry.id === chestId);
+      if (!chest) throw Error("chest checkpoint target is not a registered chest");
+      if (!task.reservations.chests.includes(chestId))
+        throw Error("task does not hold the chest lock");
+      if (
+        task.target &&
+        !task.target.every((value, index) => value === chest.position[index])
+      )
+        throw Error("chest checkpoint target position mismatch");
+      if (task.dimension && chest.dimension && task.dimension !== chest.dimension)
+        throw Error("chest checkpoint dimension mismatch");
+      const checkpoint: ChestTransferCheckpoint = {
+        direction: task.kind,
+        chestId,
+        worker: task.worker!,
+        item: raw.item,
+        ...(itemType !== undefined ? { itemType } : {}),
+        ...(itemMetadata !== undefined ? { itemMetadata } : {}),
+        quantity: task.quantity,
+        chestBefore,
+        carriedBefore,
+        token: ticket.token,
+        epoch: task.epoch,
+        createdAt: now,
+      };
+      task.checkpoint = checkpoint;
+      task.progress = `checkpoint ${task.kind} ${raw.item} chest=${chestBefore} carried=${carriedBefore}`;
+      task.updatedAt = now;
+      this.log(
+        s,
+        "chest-checkpoint",
+        task.worker!,
+        `${task.id} ${task.kind} ${raw.item} chest=${chestBefore} carried=${carriedBefore}`,
+      );
+      return { checkpoint: clone(checkpoint) };
+    });
+  }
+
+  verifyChestTransfer(
+    ticket: { taskId: string; worker: string; token: string; epoch?: number },
+    input: ChestVerificationInput,
+  ): ChestVerification {
+    const raw = assertObject(input, "chest verification");
+    assertKeys(
+      raw,
+      ["chestId", "item", "itemType", "itemMetadata", "chestNow", "carriedNow"],
+      "chest verification",
+    );
+    const chestId = assertId(raw.chestId, "chest verification chest");
+    if (typeof raw.item !== "string" || !ITEM_RE.test(raw.item))
+      throw Error("invalid chest verification item");
+    const chestNow = assertInt(raw.chestNow, 0, 100_000, "chest now");
+    const carriedNow = assertInt(raw.carriedNow, 0, 100_000, "carried now");
+    return this.tx((s, { now }) => {
+      const task = this.ownedTask(s, ticket);
+      if (!task) throw Error("task lease is not current");
+      const cp = task.checkpoint;
+      if (!cp) throw Error("chest checkpoint missing");
+      if (cp.worker !== ticket.worker || task.worker !== cp.worker)
+        throw Error("chest checkpoint worker mismatch");
+      if (raw.chestId !== cp.chestId) throw Error("chest checkpoint chest mismatch");
+      if (raw.item !== cp.item) throw Error("chest checkpoint item mismatch");
+      if (cp.itemType !== undefined && raw.itemType !== cp.itemType)
+        throw Error("chest checkpoint item type mismatch");
+      if (cp.itemMetadata !== undefined && raw.itemMetadata !== cp.itemMetadata)
+        throw Error("chest checkpoint item variant mismatch");
+      const { chestDelta, carriedDelta, equal } = chestTransferDeltas(
+        cp.direction,
+        { chestBefore: cp.chestBefore, carriedBefore: cp.carriedBefore },
+        { chestNow, carriedNow },
+      );
+      if (!equal)
+        throw Error(
+          `chest checkpoint deltas disagree: chest ${chestDelta}, carried ${carriedDelta}`,
+        );
+      if (!Number.isSafeInteger(chestDelta) || chestDelta < 0 || chestDelta > cp.quantity)
+        throw Error("chest checkpoint movement outside bounds: " + chestDelta);
+      if (chestDelta < (cp.verifiedMoved ?? 0))
+        throw Error(
+          `chest checkpoint movement regressed: ${chestDelta} < ${cp.verifiedMoved}`,
+        );
+      cp.verifiedMoved = chestDelta;
+      cp.verifiedRemaining = cp.quantity - chestDelta;
+      cp.verifiedAt = now;
+      task.progress = `moved ${chestDelta}/${cp.quantity} ${cp.item} ${cp.direction}`;
+      task.updatedAt = now;
+      this.log(
+        s,
+        "chest-verified",
+        task.worker!,
+        `${task.id} moved=${chestDelta}/${cp.quantity} remaining=${cp.verifiedRemaining}`,
+      );
+      return {
+        ok: true,
+        moved: chestDelta,
+        remaining: cp.verifiedRemaining,
+        complete: cp.verifiedRemaining === 0,
+        checkpoint: clone(cp),
+      };
+    });
+  }
+
+  resumeChestTask(
+    identity: MemberIdentity,
+    options: { ttlMs?: number; taskId?: string } = {},
+  ): TaskTicket | undefined {
+    if (options.ttlMs !== undefined)
+      assertInt(options.ttlMs, 1000, 300000, "task lease");
+    return this.tx((s, { now }) => {
+      const { memberConfig, record } = this.assertIdentity(s, identity);
+      if (options.taskId !== undefined) assertId(options.taskId, "task id");
+      if (s.control.paused || s.control.halted) return undefined;
+      if (record.status !== "online" || record.paused || record.busy) return undefined;
+      if (record.health < memberConfig.minHealth || record.food < memberConfig.minFood)
+        return undefined;
+      if (record.night && !memberConfig.night) return undefined;
+      const ttl = options.ttlMs ?? s.config.policy.taskLeaseMs;
+      const candidates = s.tasks
+        .filter(
+          (task) =>
+            task.status === "review" &&
+            (task.kind === "deliver" || task.kind === "retrieve") &&
+            !!task.checkpoint &&
+            task.checkpoint.worker === record.name &&
+            (options.taskId === undefined || task.id === options.taskId),
+        )
+        .filter((task) => {
+          if (task.assignedTo && task.assignedTo !== record.name) return false;
+          if (!this.taskConfigEligible(s, memberConfig, task)) return false;
+          if (
+            s.tasks.some(
+              (other) =>
+                other.id !== task.id &&
+                (other.status === "running" || other.status === "review") &&
+                other.worker === record.name,
+            )
+          )
+            return false;
+          for (const dep of task.after) {
+            const depTask = s.tasks.find((t) => t.id === dep);
+            if (!depTask || depTask.status !== "done") return false;
+          }
+          const chests = new Set<string>();
+          for (const other of this.activeTasks(s)) {
+            if (other.id === task.id) continue;
+            for (const chest of other.reservations.chests) chests.add(chest);
+          }
+          for (const reservation of s.reservations)
+            if (reservation.kind === "chest" && reservation.status === "active")
+              chests.add(reservation.chestId!);
+          for (const transfer of s.transfers) {
+            if (transfer.status !== "open" && transfer.status !== "review") continue;
+            for (const endpoint of [transfer.source, transfer.destination])
+              if (endpoint.kind === "chest") chests.add(endpoint.chestId);
+          }
+          if (task.reservations.chests.some((chest) => chests.has(chest)))
+            return false;
+          return true;
+        })
+        .sort(
+          (a, b) =>
+            (s.plans.find((p) => p.id === b.planId)?.priority ?? 0) -
+              (s.plans.find((p) => p.id === a.planId)?.priority ?? 0) ||
+            b.priority - a.priority ||
+            a.sequence - b.sequence ||
+            a.id.localeCompare(b.id),
+        );
+      const task = candidates[0];
+      if (!task) return undefined;
+      task.epoch++;
+      task.status = "running";
+      task.worker = record.name;
+      task.token = this.nextToken(s, "task");
+      task.leaseUntil = now + ttl;
+      task.attempts++;
+      task.detail = undefined;
+      task.progress = `resumed chest ${task.checkpoint!.verifiedMoved ?? 0}/${task.checkpoint!.quantity}`;
+      task.updatedAt = now;
+      this.log(
+        s,
+        "task-resume-chest",
+        record.name,
+        `${task.id} epoch ${task.epoch}`,
+      );
+      return {
+        taskId: task.id,
+        worker: record.name,
+        token: task.token,
+        epoch: task.epoch,
+        leaseUntil: task.leaseUntil,
+        task: this.taskView(s, task),
+      };
+    });
+  }
+
   completeTask(
     ticket: { taskId: string; worker: string; token: string; epoch?: number },
     evidence: string,
@@ -2706,6 +2980,15 @@ export class TeamBoard {
       if (!task || s.control.paused || s.control.halted) return false;
       const record = s.members[task.worker!];
       if (!record || record.status !== "online" || record.paused) return false;
+      if (task.checkpoint) {
+        const cp = task.checkpoint;
+        if (
+          cp.worker !== task.worker ||
+          cp.verifiedRemaining !== 0 ||
+          cp.verifiedMoved !== cp.quantity
+        )
+          throw Error("chest task cannot complete without verified checkpoint movement");
+      }
       const reserved = task.reservations.stock;
       for (const [item, count] of Object.entries(reserved))
         if ((s.stock[item] ?? 0) < count)
@@ -2762,6 +3045,8 @@ export class TeamBoard {
       const task = this.taskRecord(s, taskId);
       if (task.status !== "review")
         throw Error("task is not quarantined for review: " + taskId);
+      if (task.checkpoint)
+        throw Error("journaled chest task requires original worker checkpoint completion");
       const trimmed = evidence.trim().slice(0, 500);
       if (decision === "done") {
         const reserved = task.reservations.stock;
@@ -2811,6 +3096,8 @@ export class TeamBoard {
       const task = this.taskRecord(s, taskId);
       if (task.status !== "review")
         throw Error("only quarantined tasks can be reassigned");
+      if (task.checkpoint)
+        throw Error("journaled chest task must resume the original worker");
       if (input.to !== undefined) {
         const member = s.config.members.find((m) => m.name === input.to);
         if (!member) throw Error("unknown reassign target " + input.to);

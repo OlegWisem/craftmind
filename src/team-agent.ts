@@ -44,6 +44,7 @@ type TeamAgentRuntimeConfig = {
   replyText?: Record<string, string>;
   announceTaskDone?: boolean;
   pollMs?: number;
+  chestChunkSize?: number;
 };
 
 function arg(name: string): string | undefined {
@@ -239,12 +240,40 @@ async function main() {
     canChange: canEdit,
     canHarvestAt: canHarvest,
     announceTaskDone: runtimeConfig.announceTaskDone !== false,
+    ...(runtimeConfig.chestChunkSize !== undefined
+      ? { chestChunkSize: runtimeConfig.chestChunkSize }
+      : {}),
     reply: (_decision, _speaker, _text) =>
       runtimeConfig.replyText?.[identity.name] ??
       `${identity.name}: acknowledged`,
     log: (kind, data) => log(kind, { member: identity.name, ...(data ?? {}) }),
   };
   runtime = new TeamBotRuntime(options);
+  const chunkSize = Number(
+    process.env.CRAFTMIND_TEAM_CHEST_CHUNK ??
+      runtime.options.chestChunkSize ??
+      64,
+  );
+  if (Number.isFinite(chunkSize) && chunkSize >= 1)
+    runtime.options.chestChunkSize = Math.min(64, Math.floor(chunkSize));
+  const dieAfterChunk = Number(
+    process.env.CRAFTMIND_TEAM_CHEST_DIE_AFTER ?? 0,
+  );
+  if (Number.isFinite(dieAfterChunk) && dieAfterChunk > 0) {
+    runtime.options.onChestChunk = (event) => {
+      if (event.moved >= dieAfterChunk) {
+        log("TEAM_LAB_CHEST_FAILPOINT", {
+          member: identity.name,
+          taskId: event.taskId,
+          direction: event.direction,
+          moved: event.moved,
+          remaining: event.remaining,
+          epoch: event.epoch,
+        });
+        process.kill(process.pid, "SIGKILL");
+      }
+    };
+  }
   const dieAfter = Number(process.env.CRAFTMIND_TEAM_DIE_AFTER_PLACEMENTS ?? 0);
   if (Number.isFinite(dieAfter) && dieAfter > 0) {
     runtime.options.onPlacement = (event) => {

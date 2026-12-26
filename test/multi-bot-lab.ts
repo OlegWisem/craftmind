@@ -125,37 +125,37 @@ const planTasks: TaskInput[] = [
     priority: 18,
   },
   {
-    id: "gather-stone",
+    id: "gather-dirt",
     kind: "gather",
-    product: "cobblestone",
+    product: "dirt",
     quantity: 3,
     area: gatherArea,
     skills: ["gather"],
     priority: 16,
   },
   {
-    id: "deliver-stone",
+    id: "deliver-dirt",
     kind: "deliver",
-    product: "cobblestone",
+    product: "dirt",
     quantity: 3,
     target: chestPoint,
     area: depotArea,
     skills: ["deliver"],
-    after: ["gather-stone"],
+    after: ["gather-dirt"],
     reservations: { chests: ["depot"] },
     priority: 14,
   },
   {
-    id: "retrieve-stone",
+    id: "retrieve-dirt",
     kind: "retrieve",
-    product: "cobblestone",
+    product: "dirt",
     quantity: 3,
     target: chestPoint,
     area: depotArea,
     skills: ["retrieve"],
     worker: "LabBuilder",
-    after: ["deliver-stone"],
-    reservations: { stock: { cobblestone: 3 }, chests: ["depot"] },
+    after: ["deliver-dirt"],
+    reservations: { stock: { dirt: 3 }, chests: ["depot"] },
     priority: 35,
   },
   {
@@ -225,7 +225,7 @@ const planTasks: TaskInput[] = [
     section: "crown",
     area: crownArea,
     skills: ["build"],
-    after: ["build-roof", "retrieve-stone"],
+    after: ["build-roof", "retrieve-dirt"],
     priority: 15,
   },
 ];
@@ -427,6 +427,12 @@ let owner: mf.Bot | undefined;
 let ownerReplies: Array<{ username: string; message: string; at: number }> = [];
 let botProtocolMessages: Array<{ username: string; message: string; at: number }> = [];
 let helperFailpointSeen = false;
+let deliverFailpointSeen = false;
+let deliverReviewHandled = false;
+let deliverRestartEvents: Record<string, unknown> = {};
+let retrieveFailpointSeen = false;
+let retrieveReviewHandled = false;
+let retrieveRestartEvents: Record<string, unknown> = {};
 let boardClosed = false;
 
 try {
@@ -439,8 +445,14 @@ try {
     30000,
   );
   await delay(900);
-  spawnAgent("LabMiner");
-  spawnAgent("LabBuilder");
+  spawnAgent("LabMiner", {
+    CRAFTMIND_TEAM_CHEST_CHUNK: "1",
+    CRAFTMIND_TEAM_CHEST_DIE_AFTER: "1",
+  });
+  spawnAgent("LabBuilder", {
+    CRAFTMIND_TEAM_CHEST_CHUNK: "1",
+    CRAFTMIND_TEAM_CHEST_DIE_AFTER: "1",
+  });
   for (const member of ["LabMiner", "LabBuilder"]) {
     await waitFor(
       () => agentLog(member).includes("TEAM_AGENT_READY"),
@@ -484,17 +496,18 @@ try {
       "fill 8 -60 -3 15 -53 7 air",
       "setblock -5 -60 0 chest",
       "setblock -15 -60 0 oak_log",
-      "setblock -13 -60 -1 stone",
-      "setblock -13 -60 0 stone",
-      "setblock -13 -60 1 stone",
+      "setblock -13 -60 -1 dirt",
+      "setblock -13 -60 0 dirt",
+      "setblock -13 -60 1 dirt",
       "tp LabMiner -9.5 -60 0.5",
       "tp LabBuilder 8.5 -60 1.5",
       "tp LabHelper 8.5 -60 6.5",
       "give LabMiner iron_pickaxe 1",
+      "give LabMiner iron_shovel 1",
       "give LabBuilder oak_planks 80",
       "give LabBuilder oak_log 8",
       "give LabBuilder glass_pane 2",
-      "give LabBuilder cobblestone 6",
+      "give LabBuilder cobblestone 9",
       "give LabHelper oak_planks 4",
     ],
     1200,
@@ -588,6 +601,162 @@ try {
       helperFailpointSeen = true;
       log("MULTIBOT_FAILPOINT_OBSERVED", { member: "LabHelper" });
     }
+    if (
+      !deliverFailpointSeen &&
+      agentLog("LabMiner").includes("TEAM_LAB_CHEST_FAILPOINT")
+    ) {
+      deliverFailpointSeen = true;
+      log("MULTIBOT_CHEST_FAILPOINT_OBSERVED", {
+        member: "LabMiner",
+        direction: "deliver",
+      });
+    }
+    const deliverProbe = status.tasks.find((t) => t.id === "deliver-dirt");
+    if (
+      deliverFailpointSeen &&
+      !deliverReviewHandled &&
+      deliverProbe?.status === "review"
+    ) {
+      assert.ok(deliverProbe.checkpoint, "delivery checkpoint must survive restart");
+      assert.equal(deliverProbe.checkpoint.direction, "deliver");
+      assert.equal(deliverProbe.checkpoint.chestBefore, 0);
+      assert.equal(deliverProbe.checkpoint.carriedBefore, 3);
+      assert.equal(deliverProbe.checkpoint.worker, "LabMiner");
+      // The chest lock stays with the quarantined task, and another worker or
+      // generic reconciliation cannot discard the checkpoint.
+      assert.equal(
+        board.resumeChestTask(identities.LabBuilder!, { taskId: "deliver-dirt" }),
+        undefined,
+      );
+      assert.equal(
+        board.resumeChestTask(identities.LabHelper!, { taskId: "deliver-dirt" }),
+        undefined,
+      );
+      assert.throws(
+        () =>
+          board.reassignTask("deliver-dirt", {
+            to: "LabBuilder",
+            evidence: "steal delivery handoff",
+          }),
+        /original worker/,
+      );
+      assert.throws(
+        () =>
+          board.reconcileTask(
+            "deliver-dirt",
+            "done",
+            "free form delivery bypass",
+          ),
+        /checkpoint/,
+      );
+      assert.equal(
+        status.tasks.find((t) => t.id === "retrieve-dirt")?.status,
+        "pending",
+        "dependent retrieval must wait for the quarantined delivery",
+      );
+      await waitFor(
+        () => agents.get("LabMiner")?.exited === true,
+        "LabMiner killed after first delivery chunk",
+        5000,
+      );
+      const priorLog = agentLog("LabMiner").length;
+      spawnAgent("LabMiner");
+      await waitFor(
+        () =>
+          agentLog("LabMiner")
+            .slice(priorLog)
+            .includes("TEAM_AGENT_READY"),
+        "LabMiner restarted for delivery recovery",
+        30000,
+      );
+      deliverReviewHandled = true;
+      deliverRestartEvents = {
+        taskId: "deliver-dirt",
+        checkpoint: deliverProbe.checkpoint,
+        otherWorkerBlocked: true,
+        genericReassignBlocked: true,
+        replayBlocked: true,
+        attemptsBeforeResume: deliverProbe.attempts,
+        dependentStillPending: true,
+      };
+      log("MULTIBOT_CHEST_RESTART", deliverRestartEvents);
+    }
+    if (
+      !retrieveFailpointSeen &&
+      agentLog("LabBuilder").includes("TEAM_LAB_CHEST_FAILPOINT")
+    ) {
+      retrieveFailpointSeen = true;
+      log("MULTIBOT_CHEST_FAILPOINT_OBSERVED", {
+        member: "LabBuilder",
+        direction: "retrieve",
+      });
+    }
+    const retrieveProbe = status.tasks.find((t) => t.id === "retrieve-dirt");
+    if (
+      retrieveFailpointSeen &&
+      !retrieveReviewHandled &&
+      retrieveProbe?.status === "review"
+    ) {
+      assert.ok(retrieveProbe.checkpoint, "chest checkpoint must survive restart");
+      assert.equal(retrieveProbe.checkpoint.direction, "retrieve");
+      assert.equal(retrieveProbe.checkpoint.item, "dirt");
+      assert.equal(retrieveProbe.checkpoint.chestBefore, 3);
+      assert.equal(retrieveProbe.checkpoint.carriedBefore, 0);
+      assert.equal(retrieveProbe.checkpoint.worker, "LabBuilder");
+      // Another worker cannot resume or steal the journaled chest task, and
+      // generic reconciliation/reassignment paths preserve the checkpoint.
+      assert.equal(
+        board.resumeChestTask(identities.LabMiner!, { taskId: "retrieve-dirt" }),
+        undefined,
+      );
+      assert.equal(
+        board.resumeChestTask(identities.LabHelper!, { taskId: "retrieve-dirt" }),
+        undefined,
+      );
+      assert.throws(
+        () =>
+          board.reassignTask("retrieve-dirt", {
+            to: "LabMiner",
+            evidence: "steal chest handoff",
+          }),
+        /original worker/,
+      );
+      assert.throws(
+        () =>
+          board.reconcileTask(
+            "retrieve-dirt",
+            "done",
+            "free form completion bypass",
+          ),
+        /checkpoint/,
+      );
+      assert.equal(status.holds.dirt, 3);
+      await waitFor(
+        () => agents.get("LabBuilder")?.exited === true,
+        "LabBuilder killed after first chest chunk",
+        5000,
+      );
+      const priorLog = agentLog("LabBuilder").length;
+      spawnAgent("LabBuilder");
+      await waitFor(
+        () =>
+          agentLog("LabBuilder")
+            .slice(priorLog)
+            .includes("TEAM_AGENT_READY"),
+        "LabBuilder restarted for chest recovery",
+        30000,
+      );
+      retrieveReviewHandled = true;
+      retrieveRestartEvents = {
+        taskId: "retrieve-dirt",
+        checkpoint: retrieveProbe.checkpoint,
+        otherWorkerBlocked: true,
+        genericReassignBlocked: true,
+        replayBlocked: true,
+        attemptsBeforeResume: retrieveProbe.attempts,
+      };
+      log("MULTIBOT_CHEST_RESTART", retrieveRestartEvents);
+    }
     if (status.tasks.every((t) => t.status === "done")) break;
     if (
       status.tasks.some((t) => t.status === "review") &&
@@ -609,7 +778,10 @@ try {
     status.members.find((m) => m.name === "LabHelper")?.status,
     "offline",
   );
-  assert.equal(status.coordinator?.member, "LabBuilder");
+  assert.ok(
+    ["LabBuilder", "LabMiner"].includes(status.coordinator?.member ?? ""),
+    `coordinator should fail over away from LabHelper: ${status.coordinator?.member}`,
+  );
   const floorTask = status.tasks.find((t) => t.id === "build-floor")!;
   assert.ok(
     floorTask.attempts >= 2,
@@ -631,7 +803,7 @@ try {
         event.member === "LabBuilder",
     ),
   );
-  assert.equal(status.stock.cobblestone ?? 0, 0);
+  assert.equal(status.stock.dirt ?? 0, 0);
   assert.ok(
     Object.values(status.holds).every((count) => count === 0),
     `holds left after completion: ${JSON.stringify(status.holds)}`,
@@ -640,6 +812,49 @@ try {
     status.tasks.every((t) => t.status === "done"),
     "all shared tasks must finish",
   );
+  assert.ok(deliverFailpointSeen, "delivery partial failpoint did not trigger");
+  assert.ok(deliverReviewHandled, "delivery review recovery was not exercised");
+  assert.ok(retrieveFailpointSeen, "retrieval partial failpoint did not trigger");
+  assert.ok(retrieveReviewHandled, "chest review recovery was not exercised");
+  for (const taskId of ["deliver-dirt", "retrieve-dirt"] as const) {
+    const handoff = status.tasks.find((t) => t.id === taskId)!;
+    assert.ok(
+      handoff.attempts >= 2,
+      `${taskId} was not resumed after worker crash: attempts=${handoff.attempts}`,
+    );
+    assert.equal(handoff.checkpoint?.verifiedMoved, 3);
+    assert.equal(handoff.checkpoint?.verifiedRemaining, 0);
+    assert.match(
+      handoff.evidence ?? "",
+      /3\/3|cumulative|checkpoint/,
+    );
+  }
+  const chestEvents = board.history(400);
+  for (const taskId of ["deliver-dirt", "retrieve-dirt"] as const) {
+    assert.ok(
+      chestEvents.some(
+        (event) =>
+          event.kind === "chest-checkpoint" && event.detail.includes(taskId),
+      ),
+      `${taskId} chest intent checkpoint event missing`,
+    );
+    assert.ok(
+      chestEvents.some(
+        (event) =>
+          event.kind === "task-resume-chest" && event.detail.includes(taskId),
+      ),
+      `${taskId} same-worker chest resume event missing`,
+    );
+    assert.ok(
+      chestEvents.some(
+        (event) =>
+          event.kind === "chest-verified" &&
+          event.detail.includes(taskId) &&
+          event.detail.includes("moved=3/3"),
+      ),
+      `${taskId} final cumulative checkpoint verification event missing`,
+    );
+  }
   log("MULTIBOT_TASKS_OK", {
     done: status.tasks.length,
     floorAttempts: floorTask.attempts,
@@ -683,22 +898,65 @@ try {
   const chestBlock = owner.blockAt(new Vec3(...chestPoint));
   assert.equal(chestBlock?.name, "chest");
   const chest = await owner.openContainer(chestBlock!);
-  let chestCobble = 0;
+  let chestDirt = 0;
+  let chestItems = 0;
   try {
-    chestCobble =
-      chest
-        .containerItems()
-        .filter((item) => item.name === "cobblestone")
+    const contents = chest.containerItems();
+    chestItems = contents.reduce((sum, item) => sum + item.count, 0);
+    chestDirt =
+      contents
+        .filter((item) => item.name === "dirt")
         .reduce((sum, item) => sum + item.count, 0);
   } finally {
     chest.close();
   }
-  assert.equal(chestCobble, 0, "shared chest should be empty after exact retrieve");
+  assert.equal(chestItems, 0, "shared chest should be empty after exact retrieve");
+  assert.equal(chestDirt, 0, "shared chest should hold zero dirt after retrieve");
+  // Independent server-side recipient inventory check after both partial resumes.
+  await cmd(
+    [
+      "data get entity LabBuilder Inventory",
+      "data get entity LabMiner Inventory",
+    ],
+    900,
+  );
+  const serverLog = readFileSync(resolve(dir, "test.log"), "utf8");
+  const dataLines = serverLog
+    .split(/\r?\n/)
+    .filter((line) =>
+      /(?:LabBuilder|LabMiner) has the following entity data/.test(line),
+    );
+  const recipientLine =
+    dataLines.filter((line) => line.includes("LabBuilder has the following entity data")).at(-1) ?? "";
+  const giverLine =
+    dataLines.filter((line) => line.includes("LabMiner has the following entity data")).at(-1) ?? "";
+  const dirtCount = (line: string) => {
+    const entry = line.match(
+      /\{[^}]*id:\s*"minecraft:dirt"[^}]*\}|\{[^}]*"minecraft:dirt"[^}]*\}/i,
+    )?.[0];
+    const count = entry?.match(/count:\s*(\d+)/i);
+    return count ? Number(count[1]) : 0;
+  };
+  const recipientDirt = dirtCount(recipientLine);
+  const giverDirt = dirtCount(giverLine);
+  assert.equal(
+    recipientDirt,
+    3,
+    "recipient should hold 3 dirt after resumed retrieve: " + recipientLine.slice(-400),
+  );
+  assert.equal(
+    giverDirt,
+    0,
+    "delivery worker should hold no dirt after resumed delivery: " + giverLine.slice(-400),
+  );
   log("MULTIBOT_WORLD_OK", {
     cells: blueprintCells.length,
     mismatches: 0,
     foreignEdits: 0,
-    chestCobblestone: chestCobble,
+    chestDirt,
+    chestItems,
+    recipientDirt,
+    giverDirt,
   });
 
   // -------------------------------------------------------------------------
@@ -819,6 +1077,10 @@ try {
     chatCollisions: 0,
     knowledgeFact: "confirmed->depleted",
     botProtocolMessages: protocolCount,
+    chestPartialRestart: {
+      deliver: deliverRestartEvents,
+      retrieve: retrieveRestartEvents,
+    },
   });
 } finally {
   for (const handle of agents.values()) {

@@ -8,6 +8,13 @@
  * failed tasks are quarantined for review rather than falsely completed.
  */
 import { createHash } from "node:crypto";
+import {
+  chestTransferDeltas,
+  containerRoom,
+  countChestItems,
+  matchesChestItem,
+  slotRoom,
+} from "./chest-transfer.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
@@ -74,6 +81,21 @@ export type TeamTaskResult = {
   durationMs: number;
 };
 
+export type ChestChunkEvent = {
+  taskId: string;
+  worker: string;
+  epoch: number;
+  direction: "deliver" | "retrieve";
+  chestId: string;
+  item: string;
+  itemType?: number;
+  itemMetadata?: number | null;
+  quantity: number;
+  chunk: number;
+  moved: number;
+  remaining: number;
+};
+
 export type TeamPlacementEvent = {
   member: string;
   taskId: string;
@@ -110,6 +132,11 @@ export type TeamRuntimeOptions = {
   announceTaskDone?: boolean;
   /** Lab/test progress hook, called after each verified permanent placement. */
   onPlacement?: (event: TeamPlacementEvent) => void | Promise<void>;
+  /** Bounded stackable chest movement chunk size (ordinary default 64). */
+  chestChunkSize?: number;
+  /** Fixture-only hook after an observed physical chest chunk, before durable
+   * completion is recorded. Inactive for ordinary agents. */
+  onChestChunk?: (event: ChestChunkEvent) => void | Promise<void>;
   /** Optional log sink; defaults to stdout line logging when enabled. */
   log?: (kind: string, data?: Record<string, unknown>) => void;
   /** Clock override for tests/deterministic fixtures. */
@@ -157,16 +184,6 @@ function boxContaining(boxes: readonly Box[]): Box | undefined {
     }
   }
   return out;
-}
-
-function countItem(items: Array<{ name?: string; count?: number }>, name: string): number {
-  return items
-    .filter((item) => item.name === name)
-    .reduce((sum, item) => sum + Math.max(0, Number(item.count ?? 0)), 0);
-}
-
-function itemStack(items: Array<{ name?: string; count?: number; type?: number; metadata?: number }>, name: string) {
-  return items.find((item) => item.name === name);
 }
 
 export class TeamBotRuntime {
@@ -535,6 +552,11 @@ export class TeamBotRuntime {
         ttlMs: this.options.taskLeaseMs ?? 15000,
         ...(taskId ? { taskId } : {}),
       });
+      if (!ticket)
+        ticket = this.board.resumeChestTask(this.identity, {
+          ttlMs: this.options.taskLeaseMs ?? 15000,
+          ...(taskId ? { taskId } : {}),
+        });
     } catch (error) {
       this.lastError = bounded(error, 200);
       return undefined;
@@ -711,13 +733,13 @@ export class TeamBotRuntime {
     const quantity = task.quantity ?? 1;
     if (!item || quantity < 1)
       throw Error("delivery/retrieval item or quantity missing");
+    if (task.kind !== "deliver" && task.kind !== "retrieve")
+      throw Error("chest transfer task kind invalid");
     const chestConfig = this.chestConfigFor(task);
     const chestPos = new Vec3(...chestConfig.position);
     const allowed = this.allowedForTask(task);
     if (!allowed(chestPos))
       throw Error("registered chest outside member task authorization");
-    const beforeInv = inventory(this.bot);
-    const beforeCarried = beforeInv[item] ?? 0;
     skills.check();
     await skills.approach(chestPos, 3);
     skills.check();
@@ -730,107 +752,292 @@ export class TeamBotRuntime {
     } catch {}
     if (properties.type && properties.type !== "single")
       throw Error("registered chest must be a single chest");
-    const chest = await withControlLease(
+    return await withControlLease(
       this.bot,
       this.supervisor,
-      async () => {
+      async (lease) => {
         skills.check();
-        return this.bot.openContainer(block);
+        lease?.check();
+        const chest = await this.bot.openContainer(block);
+        try {
+          const observed = () => {
+            const chestItems = chest.containerItems() as any[];
+            // While a container window is open the server updates the
+            // window's player-inventory region; bot.inventory is only synced
+            // again after the window closes.
+            const windowInventory =
+              typeof (chest as any).items === "function"
+                ? ((chest as any).items() as any[])
+                : (this.bot.inventory.items() as any[]);
+            const emptySlots =
+              typeof (chest as any).emptySlotCount === "function"
+                ? Number((chest as any).emptySlotCount())
+                : Number(this.bot.inventory.emptySlotCount?.() ?? 0);
+            return {
+              chestItems,
+              carriedItems: windowInventory,
+              emptySlots,
+            };
+          };
+          let checkpoint = task.checkpoint;
+          let itemType: number | undefined;
+          let itemMetadata: number | null | undefined;
+          if (checkpoint) {
+            if (
+              checkpoint.chestId !== chestConfig.id ||
+              checkpoint.item !== item ||
+              checkpoint.quantity !== quantity ||
+              checkpoint.worker !== ticket.worker ||
+              checkpoint.direction !== task.kind
+            )
+              throw Error("chest checkpoint identity mismatch");
+            itemType = checkpoint.itemType;
+            itemMetadata = checkpoint.itemMetadata;
+          } else {
+            const initial = observed();
+            const source =
+              task.kind === "deliver"
+                ? initial.carriedItems.find((entry) => entry.name === item)
+                : initial.chestItems.find((entry) => entry.name === item);
+            if (!source || typeof source.type !== "number")
+              throw Error(
+                task.kind === "deliver"
+                  ? `carried ${item} stack missing`
+                  : `chest ${item} stack missing`,
+              );
+            itemType = source.type;
+            itemMetadata =
+              source.metadata === undefined || source.metadata === null
+                ? null
+                : Number(source.metadata);
+            const chestBefore = countChestItems(
+              initial.chestItems,
+              { name: item, type: itemType, metadata: itemMetadata },
+            );
+            const carriedBefore = countChestItems(initial.carriedItems, { name: item, type: itemType, metadata: itemMetadata, });
+            if (task.kind === "deliver") {
+              if (carriedBefore < quantity)
+                throw Error(
+                  `carried ${item} insufficient for delivery: ${carriedBefore}/${quantity}`,
+                );
+              if (
+                containerRoom(chest.containerItems() as any[], { name: item, type: itemType, metadata: itemMetadata }, 27) < quantity
+              )
+                throw Error("chest destination capacity insufficient");
+            } else {
+              if (chestBefore < quantity)
+                throw Error(
+                  `shared chest ${item} insufficient: ${chestBefore}/${quantity}`,
+                );
+              if (
+                slotRoom(initial.carriedItems, { name: item, type: itemType, metadata: itemMetadata }, initial.emptySlots) <
+                quantity
+              )
+                throw Error("inventory full for retrieval");
+            }
+            checkpoint = this.board.recordChestCheckpoint(ticket, {
+              chestId: chestConfig.id,
+              item,
+              ...(itemType !== undefined ? { itemType } : {}),
+              ...(itemMetadata !== undefined ? { itemMetadata } : {}),
+              chestBefore,
+              carriedBefore,
+            }).checkpoint;
+            ticket.task.checkpoint = checkpoint;
+            this.log("TEAM_CHEST_CHECKPOINT", {
+              member: this.identity.name,
+              taskId: ticket.taskId,
+              direction: checkpoint.direction,
+              chestId: checkpoint.chestId,
+              item,
+              quantity,
+              chestBefore,
+              carriedBefore,
+              epoch: ticket.epoch,
+            });
+          }
+          const cp = checkpoint;
+          if (!cp) throw Error("chest checkpoint missing after preparation");
+          const currentCounts = () => {
+            const items = observed();
+            return {
+              chest: countChestItems(items.chestItems, { name: item, type: cp.itemType, metadata: cp.itemMetadata }),
+              carried: countChestItems(items.carriedItems, { name: item, type: cp.itemType, metadata: cp.itemMetadata }),
+            };
+          };
+          const verify = () => {
+            const now = currentCounts();
+            return this.board.verifyChestTransfer(ticket, {
+              chestId: chestConfig.id,
+              item,
+              ...(cp.itemType !== undefined ? { itemType: cp.itemType } : {}),
+              ...(cp.itemMetadata !== undefined
+                ? { itemMetadata: cp.itemMetadata }
+                : {}),
+              chestNow: now.chest,
+              carriedNow: now.carried,
+            });
+          };
+          skills.check();
+          lease?.check();
+          let verification = verify();
+          if (verification.complete) {
+            return bounded(
+              `${cp.direction === "deliver" ? "delivered" : "retrieved"} ${cp.quantity} ${item} to registered chest ${chestConfig.id}; existing checkpoint verified complete with no new movement`,
+            );
+          }
+          let remaining = verification.remaining;
+          const chunkLimit = Math.max(
+            1,
+            Math.min(64, Math.floor(this.options.chestChunkSize ?? 64)),
+          );
+          let guard = 0;
+          while (remaining > 0) {
+            if (++guard > cp.quantity + 2)
+              throw Error("chest transfer chunk loop exceeded");
+            skills.check();
+            lease?.check();
+            const beforeCounts = currentCounts();
+            if (task.kind === "deliver") {
+              if (beforeCounts.carried < remaining)
+                throw Error(
+                  `carried ${item} insufficient for delivery: ${beforeCounts.carried}/${remaining}`,
+                );
+              if (
+                containerRoom(chest.containerItems() as any[], { name: item, type: cp.itemType, metadata: cp.itemMetadata }, 27) <
+                Math.min(chunkLimit, remaining)
+              )
+                throw Error("chest destination capacity insufficient");
+              const stack = (observed().carriedItems as any[]).find(
+                (entry) =>
+                  matchesChestItem(entry, {
+                    name: item,
+                    type: cp.itemType,
+                    metadata: cp.itemMetadata,
+                  }) && typeof entry.type === "number",
+              );
+              if (!stack) throw Error(`carried ${item} stack missing`);
+              const chunk = Math.max(
+                1,
+                Math.min(
+                  chunkLimit,
+                  remaining,
+                  Number(stack.count ?? 1),
+                ),
+              );
+              await runControlAction(
+                this.bot,
+                () =>
+                  chest.deposit(stack.type!, stack.metadata ?? null, chunk),
+                { cleanup: "window" },
+              );
+            } else {
+              if (beforeCounts.chest < remaining)
+                throw Error(
+                  `shared chest ${item} insufficient: ${beforeCounts.chest}/${remaining}`,
+                );
+              if (
+                slotRoom(observed().carriedItems, { name: item, type: cp.itemType, metadata: cp.itemMetadata }, observed().emptySlots) <
+                Math.min(chunkLimit, remaining)
+              )
+                throw Error("inventory full for retrieval");
+              const stack = (observed().chestItems as any[]).find(
+                (entry) =>
+                  matchesChestItem(entry, {
+                    name: item,
+                    type: cp.itemType,
+                    metadata: cp.itemMetadata,
+                  }) && typeof entry.type === "number",
+              );
+              if (!stack) throw Error(`chest ${item} stack missing`);
+              const chunk = Math.max(
+                1,
+                Math.min(
+                  chunkLimit,
+                  remaining,
+                  Number(stack.count ?? 1),
+                ),
+              );
+              await runControlAction(
+                this.bot,
+                () =>
+                  chest.withdraw(stack.type!, stack.metadata ?? null, chunk),
+                { cleanup: "window" },
+              );
+            }
+            let observedMoved = verification.moved;
+            for (let wait = 0; wait < 30; wait++) {
+              await delay(100);
+              skills.check();
+              lease?.check();
+              const counts = currentCounts();
+              const deltas = chestTransferDeltas(
+                cp.direction,
+                { chestBefore: cp.chestBefore, carriedBefore: cp.carriedBefore },
+                { chestNow: counts.chest, carriedNow: counts.carried },
+              );
+              const chestDelta = deltas.chestDelta;
+              if (
+                deltas.equal &&
+                Number.isSafeInteger(chestDelta) &&
+                chestDelta > verification.moved &&
+                chestDelta <= cp.quantity
+              ) {
+                observedMoved = chestDelta;
+                break;
+              }
+            }
+            if (observedMoved <= verification.moved)
+              throw Error(
+                `${cp.direction} chunk receipt mismatch: chest ${currentCounts().chest}, carried ${currentCounts().carried}`,
+              );
+            await this.options.onChestChunk?.({
+              taskId: ticket.taskId,
+              worker: ticket.worker,
+              epoch: ticket.epoch,
+              direction: cp.direction,
+              chestId: cp.chestId,
+              item,
+              ...(cp.itemType !== undefined ? { itemType: cp.itemType } : {}),
+              ...(cp.itemMetadata !== undefined
+                ? { itemMetadata: cp.itemMetadata }
+                : {}),
+              quantity: cp.quantity,
+              chunk: observedMoved - verification.moved,
+              moved: observedMoved,
+              remaining: cp.quantity - observedMoved,
+            });
+            verification = verify();
+            if (verification.moved < observedMoved)
+              throw Error(
+                `verified checkpoint moved ${verification.moved} behind observed ${observedMoved}`,
+              );
+            remaining = verification.remaining;
+          }
+          if (!verification.complete || verification.moved !== cp.quantity)
+            throw Error(
+              `final chest checkpoint incomplete: ${verification.moved}/${cp.quantity}`,
+            );
+          this.log("TEAM_CHEST_VERIFIED", {
+            member: this.identity.name,
+            taskId: ticket.taskId,
+            direction: cp.direction,
+            chestId: cp.chestId,
+            item,
+            moved: verification.moved,
+            remaining: verification.remaining,
+          });
+          return bounded(
+            `${cp.direction === "deliver" ? "delivered" : "retrieved"} ${cp.quantity} ${item} ${cp.direction === "deliver" ? "to" : "from"} registered chest ${chestConfig.id}; cumulative checkpoint receipt ${verification.moved}/${cp.quantity} verified`,
+          );
+        } finally {
+          try {
+            chest.close();
+          } catch {}
+        }
       },
       { category: "window", label: "team-chest", owner: "team" },
     );
-    try {
-      const countChest = () =>
-        countItem(chest.containerItems() as any[], item);
-      const chestBefore = countChest();
-      if (task.kind === "deliver") {
-        if (beforeCarried < quantity)
-          throw Error(
-            `carried ${item} insufficient for delivery: ${beforeCarried}/${quantity}`,
-          );
-        if ((this.bot.inventory.emptySlotCount?.() ?? 0) < 0)
-          throw Error("inventory unavailable");
-        const stack = itemStack(this.bot.inventory.items() as any[], item);
-        if (!stack || typeof stack.type !== "number")
-          throw Error(`carried ${item} stack missing`);
-        skills.check();
-        await runControlAction(
-          this.bot,
-          () => chest.deposit(stack.type!, stack.metadata ?? null, quantity),
-          { cleanup: "window" },
-        );
-        let chestAfter = countChest();
-        let afterCarried = inventory(this.bot)[item] ?? 0;
-        for (let wait = 0; wait < 30; wait++) {
-          if (
-            chestAfter - chestBefore === quantity &&
-            beforeCarried - afterCarried === quantity
-          )
-            break;
-          await delay(100);
-          skills.check();
-          chestAfter = countChest();
-          afterCarried = countItem(chest.items() as any[], item);
-        }
-        if (
-          chestAfter - chestBefore !== quantity ||
-          beforeCarried - afterCarried !== quantity
-        )
-          throw Error(
-            `delivery receipt mismatch: chest ${chestBefore}->${chestAfter}, carried ${beforeCarried}->${afterCarried}`,
-          );
-        return bounded(
-          `delivered ${quantity} ${item} to registered chest ${chestConfig.id}; container and inventory deltas verified`,
-        );
-      }
-      if (chestBefore < quantity)
-        throw Error(
-          `shared chest ${item} insufficient: ${chestBefore}/${quantity}`,
-        );
-      if (this.bot.inventory.emptySlotCount() < 1 &&
-          !(this.bot.inventory.items() as any[]).some(
-            (entry) =>
-              entry.name === item &&
-              Number(entry.count ?? 0) < Number(entry.stackSize ?? 64),
-          ))
-        throw Error("inventory full for retrieval");
-      const stack = itemStack(chest.containerItems() as any[], item);
-      if (!stack || typeof stack.type !== "number")
-        throw Error(`chest ${item} stack missing`);
-      skills.check();
-      await runControlAction(
-        this.bot,
-        () => chest.withdraw(stack.type!, stack.metadata ?? null, quantity),
-        { cleanup: "window" },
-      );
-      let chestAfter = countChest();
-      let afterCarried = inventory(this.bot)[item] ?? 0;
-      for (let wait = 0; wait < 30; wait++) {
-        if (
-          chestBefore - chestAfter === quantity &&
-          afterCarried - beforeCarried === quantity
-        )
-          break;
-        await delay(100);
-        skills.check();
-        chestAfter = countChest();
-        afterCarried = countItem(chest.items() as any[], item);
-      }
-      if (
-        chestBefore - chestAfter !== quantity ||
-        afterCarried - beforeCarried !== quantity
-      )
-        throw Error(
-          `retrieval receipt mismatch: chest ${chestBefore}->${chestAfter}, carried ${beforeCarried}->${afterCarried}`,
-        );
-      return bounded(
-        `retrieved ${quantity} ${item} from registered chest ${chestConfig.id}; container and inventory deltas verified`,
-      );
-    } finally {
-      try {
-        chest.close();
-      } catch {}
-    }
   }
 
   private async placeWithStandFallback(
