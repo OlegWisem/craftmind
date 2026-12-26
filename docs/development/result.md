@@ -193,3 +193,22 @@ Verified:
 - `test/natural-world-lab.ts` now supports `NATURAL_RESTART_AT=scaffold` for one controlled restart after a recorded non-empty scaffold ledger checkpoint, verifies same site/plan and new progress after the resumed runner reports READY, and records `NATURAL_RESTART*` evidence in `NATURAL_RESULT`.
 
 Remaining: rerun the full seed-1567 strict command with a recorded scaffold restart and verify all five A2 criteria, `NATURAL_STRICT_OK`, and the independent respawn probe.
+
+### A3 follow-up — restart checkpoint and canopy recovery
+
+Second strict restart run:
+`NATURAL_RESTART_AT=scaffold NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check`
+
+Observed:
+
+- Controlled restart at a non-empty scaffold checkpoint worked: old runner PID `3511532` stopped, new PID `3514886` joined, `NATURAL_RESTART_READY` reported `sameSite:true, samePlan:true, progress:"35/143 blocks"`, and `NATURAL_RESTART_RESUMED` reported new progress `36/143` (`siteBase [52,72,111]`).
+- The resumed runner then reached `87/143` but stalled for the rest of the 1800s budget: `HOME_STEP_FAILED Error: path noPath` repeated, `MISSION_RETRY house progress stalled`, and `SHEEP_SEARCH ... Error: path noPath`. Independent evidence showed player at `[54,75,108]` on an `oak_leaves` canopy next to the unfinished north wall, with 10 scaffold cells still ledgered; `Skills.step` placement pathfinding could not leave the canopy (drop below leaf allowed range), and bed wool was still pending (`gray_wool:1`). No deaths; health/food remained 20.
+- `NATURAL_RESULT` ended `stopReason: deadline`, expiry explicit; no `NATURAL_STRICT_OK`.
+
+Focused fixes:
+
+- `src/homestead.ts` `run()` now catches movement failures (`path noPath/timeout`, `walk stuck/stalled`), attempts bounded `climbDown()` from natural leaf/log canopy onto a permitted loaded landing (`BUILD_STAND_RECOVERED`), resets the stall counter only after actual descent, and retries the existing build plan.
+- `seekSheep()` now approaches an already-visible sheep within its permitted ground step instead of aborting the walk the moment it becomes visible at range 40, then falls back to directional scouting with a nearer (16-block) stop threshold.
+- Verified `npm run check`; focused tests `test/bed-recovery.test.ts`, `test/natural-check.test.ts`, `test/natural-strict.test.ts`, `test/climb-down.test.ts`: 22/22 passed (`climbDown` loaded/permitted landing coverage included).
+
+Remaining: rerun fresh seed-1567 strict with restart and verify cabin+door+bed+respawn+probe+scaffold plus same-plan resume.

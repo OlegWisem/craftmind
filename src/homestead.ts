@@ -2295,6 +2295,43 @@ export class HomesteadBot {
         } catch (e) {
           if (this.halted || retreat) break;
           console.log("HOME_STEP_FAILED", String(e));
+          const failureMessage = String(e);
+          if (
+            /path (noPath|timeout)|walk stuck|walk stalled/.test(failureMessage) &&
+            !this.halted &&
+            !retreat
+          ) {
+            try {
+              const zones = land();
+              const descended = await climbDown(
+                b,
+                () => this.ready() && !this.halted && !retreat,
+                (p) =>
+                  inside(sk.z.travel, p) &&
+                  !zones.protected.some((box) => inside(box, p)) &&
+                  sk.canChange?.(p) !== false,
+              );
+              if (descended) {
+                console.log(
+                  "BUILD_STAND_RECOVERED",
+                  xyz(b.entity.position),
+                  this.read(b.entity.position.offset(0, -0.5, 0)) ?? "",
+                );
+                failures = 0;
+                home.job.failures = 0;
+                delete home.job.error;
+                this.save(home);
+                await delay(250);
+                continue;
+              }
+            } catch (recoverError) {
+              if (!this.ready() || this.halted || retreat) break;
+              console.log(
+                "BUILD_STAND_RECOVERY_FAILED",
+                String(recoverError).slice(0, 140),
+              );
+            }
+          }
           home.job.error = String(e);
           home.job.failures = ++failures;
           this.save(home);
@@ -2361,11 +2398,44 @@ export class HomesteadBot {
     return true;
   }
   sheepSearch = 0;
-  /** Look for sheep in another direction each time. */
+  /** Approach a visible sheep, or scout one direction if none is in range. */
   async seekSheep(home: Home, sk: Skills) {
     const b = this.bot, [x, , z] = home.site.marker;
+    const current = sk.woolSheep();
+    if (current) {
+      try {
+        await this.withMove(async (lease) => {
+          const check = () => {
+            sk.check();
+            lease?.check();
+          };
+          check();
+          await walkGoal(b, new goals.GoalNear(...xyz(current.position), 2), check, {
+            timeoutMs: 20000,
+            searchMs: 4000,
+            canStep: groundStep(b),
+            lease,
+          });
+        }, "sheep-approach");
+        console.log(
+          "SHEEP_APPROACH",
+          xyz(b.entity.position),
+          xyz(current.position),
+        );
+        return;
+      } catch (error) {
+        if (!this.ready() || this.halted) throw error;
+        console.log(
+          "SHEEP_APPROACH_FAILED",
+          String(error).slice(0, 100),
+        );
+      }
+    }
     const [dx, dz] = [[1, 0], [0, 1], [-1, 0], [0, -1]][this.sheepSearch++ % 4];
-    const seen = () => !!sk.woolSheep();
+    const near = () => {
+      const sheep = sk.woolSheep();
+      return !!sheep && sheep.position.distanceTo(b.entity.position) < 16;
+    };
     try {
       await this.withMove(async (lease) => {
         const check = () => {
@@ -2374,11 +2444,11 @@ export class HomesteadBot {
         };
         check();
         await walkGoal(b, new goals.GoalNearXZ(x + dx * 36, z + dz * 36, 5), check,
-          { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: seen, lease });
+          { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: near, lease });
       }, "sheep");
     } catch (error) {
       if (!this.ready() || this.halted) throw error;
-      console.log("SHEEP_SEARCH", dx, dz, seen(), String(error).slice(0, 100));
+      console.log("SHEEP_SEARCH", dx, dz, !!sk.woolSheep(), String(error).slice(0, 100));
     }
   }
 
