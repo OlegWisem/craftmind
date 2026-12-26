@@ -158,6 +158,10 @@ function setupCraft(options: {
     entity: { position: new Vec3(0, 64, 0) },
     game: { dimension: "overworld" },
     version: options.version,
+    health: 20,
+    food: 20,
+    time: { timeOfDay: 6000 },
+    nearestEntity: () => undefined,
     registry,
     inventory: {
       items: () => stacks,
@@ -360,4 +364,22 @@ test("bots without recipesAll still resolve missing raw prerequisites gracefully
   const env = setupCraft({ inventory: {}, recipesAll: false });
   await env.skill.craft("oak_planks");
   assert.deepEqual(env.collectCalls, ["oak_log"]);
+});
+
+
+test("bed/wool recolor recipe cycles fail honestly instead of overflowing the stack", async () => {
+  const env = setupCraft({
+    inventory: { jungle_planks: 5, oak_log: 4, stick: 5, jungle_log: 1 },
+  });
+  await assert.rejects(
+    env.skill.craft("white_bed"),
+    (error: unknown) =>
+      error instanceof Error &&
+      /No sheep found/.test(error.message) &&
+      !(error instanceof RangeError),
+  );
+  await assert.rejects(
+    env.skill.craft("white_wool"),
+    /No sheep found/,
+  );
 });

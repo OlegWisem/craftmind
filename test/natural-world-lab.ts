@@ -85,7 +85,6 @@ writeFileSync(
 command(
   "difficulty peaceful",
   "gamerule minecraft:advance_time false",
-  "gamerule minecraft:spawn_mobs false",
   "time set noon",
 );
 await delay(1000);

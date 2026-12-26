@@ -1564,6 +1564,8 @@ export class Skills {
   }
   choosePlanks?: (quantity: number) => string;
   furnaceSite?: Vec3;
+  /** Nested craft targets in the current acquisition chain (cycle guard). */
+  private craftingStack: string[] = [];
   recipeStock(extra: Iterable<string> = []) {
     const stock: Stock = {};
     try {
@@ -1984,9 +1986,22 @@ export class Skills {
     });
   }
   async craft(name: string): Promise<void> {
-    return this.withControl("window", "craft", () =>
-      this.craftInner(name),
-    );
+    const craftStack = (this.craftingStack ??= []);
+    if (craftStack.includes(name)) {
+      const cycle = [...craftStack, name].join(" -> ");
+      throw recipeFailure(name, {
+        code: "recipe_cycle",
+        message: "crafting dependency cycle: " + cycle,
+      });
+    }
+    craftStack.push(name);
+    try {
+      return await this.withControl("window", "craft", () =>
+        this.craftInner(name),
+      );
+    } finally {
+      craftStack.pop();
+    }
   }
   private async craftInner(name: string): Promise<void> {
     if (name === "white_wool") { await this.gatherWool(); return; }
@@ -2237,6 +2252,20 @@ export class Skills {
           message: "smelt plan has no input",
         });
       return this.smelt(name, input);
+    }
+    // The versioned planner already selected a concrete base recipe and
+    // cycle-free ingredient chain. Follow its missing ingredients before the
+    // raw Mineflayer recipe heuristic, which can prefer recolor/dye variants
+    // (for example white_bed -> black_bed -> blue_bed ...) that cycle.
+    if (firstStep && firstStep.item === name && firstStep.kind === "craft") {
+      const plannedMissing = missingRecipeIngredients(
+        firstStep.ingredients,
+        stock,
+      );
+      if (plannedMissing.length) {
+        await this.acquireCraftPrerequisite(plannedMissing[0].item);
+        return;
+      }
     }
     if (chosen && chosenMissing.length) {
       await this.acquireCraftPrerequisite(chosenMissing[0].item);
