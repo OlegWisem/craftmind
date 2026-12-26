@@ -12072,6 +12072,12 @@ export async function workshop(
         if (!watch.ok()) {
           const beforeRetreat = b.entity.position.clone();
           await watch.resolve();
+          if (!watch.ok() && watch.reflex()) {
+            // A local reflex owns movement until it clears. Yield to physics
+            // and network ticks rather than spinning on a resolved promise.
+            await delay(200);
+            continue;
+          }
           if (watch.escaped()) {
             record("retreat", action, "environmental emergency");
             await delay(1500);

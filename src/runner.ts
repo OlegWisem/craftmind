@@ -34,6 +34,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { configureProvider, makeProvider } from "./ai-provider.ts";
 import { Advisor } from "./advisor.ts";
 import { localPlan } from "./brain.ts";
+import { completionEvidence } from "./completion.ts";
 import { HomeReturnError, HomesteadBot } from "./homestead.ts";
 import { ChatMemory } from "./chat-memory.ts";
 import { Courtesy } from "./courtesy.ts";
@@ -182,6 +183,42 @@ export async function runProfile(profile: Profile) {
     last: mission?.lastSkill,
   });
   let stopLifecycleHalted = false;
+  const reviewIntervalMs = (() => {
+    const configured = Number(process.env.CRAFTMIND_REVIEW_MS ?? 300000);
+    return Number.isFinite(configured) && configured >= 1000
+      ? configured
+      : 300000;
+  })();
+  const workSliceSeconds = (() => {
+    const configured = Number(process.env.CRAFTMIND_FIXTURE_WORK_SLICE ?? 60);
+    return Number.isFinite(configured) && configured >= 1
+      ? Math.min(60, Math.floor(configured))
+      : 60;
+  })();
+  let plannerState: {
+    state: string;
+    detail?: string;
+    reason?: string;
+    retryAt?: number;
+    cause?: string;
+    updatedAt: number;
+  } = { state: "ready", updatedAt: Date.now() };
+  const setPlannerState = (
+    state: string,
+    data: Omit<Partial<typeof plannerState>, "state" | "updatedAt"> = {},
+  ) => {
+    plannerState = { state, ...data, updatedAt: Date.now() };
+    console.log(
+      "PLANNER_STATE",
+      JSON.stringify({
+        state,
+        ...(data.detail ? { detail: data.detail } : {}),
+        ...(data.reason ? { reason: data.reason } : {}),
+        ...(data.retryAt ? { retryAt: data.retryAt } : {}),
+        ...(data.cause ? { cause: data.cause } : {}),
+      }),
+    );
+  };
   const requestStop = (source = "control") => {
     cancelSkillWork(source);
     if (!shutdown) {
@@ -229,6 +266,10 @@ export async function runProfile(profile: Profile) {
       mission!.history = mission!.history.slice(-32);
       save();
       db!.log(action, result);
+      if (result.startsWith("Verified completion:"))
+        setPlannerState("verified progress", {
+          detail: result.slice(0, 180),
+        });
     };
     configureProvider(await makeProvider(profile.ai));
     const advisor = new Advisor({
@@ -345,6 +386,7 @@ export async function runProfile(profile: Profile) {
       control: supervisor.snapshot(),
       homesteadWork: currentHome?.workStatus(),
       planning: !!controller,
+      planner: plannerState,
       reason: mission!.reason,
       history: mission!.history.slice(-8),
       position: b.entity ? xyz(b.entity.position) : null,
@@ -735,7 +777,7 @@ export async function runProfile(profile: Profile) {
     let actionInFlight = "mission";
     let nextPlanAt = 0;
     let nextMaintenanceAt = 0;
-    let nextReviewAt = Date.now() + 300000;
+    let nextReviewAt = Date.now() + reviewIntervalMs;
     let nextRecoveryAt = 0;
     let preparedPlan: MissionChoice | undefined;
     let sessionFailures = 0;
@@ -803,7 +845,15 @@ export async function runProfile(profile: Profile) {
         : undefined,
     });
     const startPlanning = () => {
-      if (controller || preparedPlan || Date.now() < nextPlanAt) return;
+      if (controller || preparedPlan) return;
+      if (Date.now() < nextPlanAt) {
+        if (plannerState.state !== "deferred/backoff")
+          setPlannerState("deferred/backoff", {
+            cause: plannerState.state,
+            retryAt: Math.max(nextPlanAt, advisor.retryAfter),
+          });
+        return;
+      }
       const snapshot = planContext();
       const direct = localPlan(snapshot.goal);
       if (direct) {
@@ -811,16 +861,19 @@ export async function runProfile(profile: Profile) {
           action === direct.action && result.startsWith("Verified completion:"));
         if (receipt) {
           preparedPlan = { kind: "complete", reason: receipt.result };
+          setPlannerState("deferred/backoff", { cause: "local-complete" });
           return;
         }
         const choice = { kind: "task", decision: direct, reason: direct.reason } as const;
         if ((cooldown.get(keyOf(choice)) ?? 0) <= Date.now()) {
           preparedPlan = choice;
+          setPlannerState("ready", { detail: "local task" });
           return;
         }
       }
       const planning = new AbortController();
       controller = planning;
+      setPlannerState("planning", { detail: "mission" });
       const token = supervisor.snapshot();
       let leased = false;
       void withScopedLease(
@@ -841,8 +894,19 @@ export async function runProfile(profile: Profile) {
             !supervisor.isCurrent(token) ||
             !active() ||
             mission!.goal !== snapshot.goal
-          )
+          ) {
+            const reason = planning.signal.aborted
+              ? "aborted"
+              : !lease?.isCurrent()
+                ? "lease-stale"
+                : !supervisor.isCurrent(token)
+                  ? "epoch-changed"
+                  : !active()
+                    ? "inactive"
+                    : "goal-changed";
+            setPlannerState("unsafe to resume", { reason });
             return;
+          }
           preparedPlan = choice ?? (
             homestead && snapshot.goal === profile.goal && snapshot.project &&
             (cooldown.get("auto") ?? 0) <= Date.now()
@@ -850,8 +914,22 @@ export async function runProfile(profile: Profile) {
               : undefined
           );
           if (!choice) {
-            error = "Mission planner unavailable; local survival remains active";
-            nextPlanAt = Date.now() + 15000;
+            const invalid = /invalid model response|invalid plan/i.test(
+              advisor.lastError,
+            );
+            const failureState = invalid ? "invalid plan" : "provider unavailable";
+            const retryAt = Date.now() + 15000;
+            nextPlanAt = retryAt;
+            error = invalid
+              ? "Invalid mission plan; local survival remains active"
+              : "Provider unavailable; local survival remains active";
+            setPlannerState(failureState, {
+              detail: advisor.lastError.slice(0, 180),
+              retryAt: Math.max(retryAt, advisor.retryAfter),
+            });
+          } else {
+            error = "";
+            setPlannerState("ready", { detail: `planned ${choice.kind}` });
           }
         },
       ).finally(() => {
@@ -952,7 +1030,7 @@ export async function runProfile(profile: Profile) {
       const carried = usefulStock(false);
       const stock = usefulStock(hadAudit);
       let reported: WorkResult | undefined;
-      await workshop!(home, [action, "60"], floor, { report: (result) => {
+      await workshop!(home, [action, String(workSliceSeconds)], floor, { report: (result) => {
         if (!reported || result.status === "complete" || result.status === "blocked" ||
             (result.status === "progress" && reported.status !== "blocked"))
           reported = result;
@@ -1077,7 +1155,14 @@ export async function runProfile(profile: Profile) {
                 // Keep the pre-attempt snapshot if the inventory changed state.
               }
             }
-            const settled = settleDeath(accounted, death, outcome, Date.now());
+            const settled = settleDeath(attempted, death, outcome, Date.now());
+            if (
+              settled.keep &&
+              death === attempted &&
+              accounted !== attempted &&
+              accounted.recovered
+            )
+              settled.keep = { ...settled.keep, recovered: accounted.recovered };
             death = settled.keep;
             db.set("death", death ?? null);
             if (death && death.at === attempted?.at && death.retryAt)
@@ -1108,7 +1193,7 @@ export async function runProfile(profile: Profile) {
         recovery = undefined;
         nextPlanAt = 0;
         nextHomeAttemptAt = 0;
-        nextReviewAt = Date.now() + 300000;
+        nextReviewAt = Date.now() + reviewIntervalMs;
         workFailures = sessionFailures = 0;
         cooldown.clear();
         home.halted = false;
@@ -1336,10 +1421,19 @@ export async function runProfile(profile: Profile) {
           return !state.farmPass && !state.mineTrip &&
             b.entity.position.distanceTo(pos(state.site.base)) <= 18;
         })();
+        if (preparedPlan && !mission.task && !atCheckpoint) {
+          if (
+            plannerState.state !== "unsafe to resume" ||
+            plannerState.reason !== "waiting for safe checkpoint"
+          )
+            setPlannerState("unsafe to resume", {
+              reason: "waiting for safe checkpoint",
+            });
+        }
         if (preparedPlan && !mission.task && atCheckpoint) {
           const choice = preparedPlan;
           preparedPlan = undefined;
-          nextReviewAt = Date.now() + 300000;
+          nextReviewAt = Date.now() + reviewIntervalMs;
           const missingProject = choice.kind === "workshop" &&
             ["house-build", "house-report"].includes(choice.action) && !existsSync(projectFile);
           if (missingProject || (cooldown.get(keyOf(choice)) ?? 0) > Date.now()) {
@@ -1353,11 +1447,13 @@ export async function runProfile(profile: Profile) {
               record("defer", choice.reason);
             }
           } else if (choice.kind === "complete") {
-            const receipt = mission.history.some(({ result }) => result.startsWith("Verified completion:"));
-            const confirmed = choice.inventory
-              ? (inventory(b)[choice.inventory.item] ?? 0) >= choice.inventory.count
-              : receipt;
-            if (confirmed) {
+            const confirmation = completionEvidence(
+              choice,
+              mission.goal,
+              mission.history,
+              inventory(b),
+            );
+            if (confirmation.confirmed) {
               mission.status = "complete";
               mission.reason = choice.reason;
               mission.work = mission.suspendedTask = undefined;
@@ -1365,7 +1461,15 @@ export async function runProfile(profile: Profile) {
               save();
               continue;
             }
-            record("defer", "Completion claim needs a verified milestone or inventory evidence");
+            setPlannerState("deferred/backoff", {
+              cause: "completion-rejected",
+              detail: confirmation.detail,
+            });
+            record(
+              "defer",
+              "Completion claim needs a verified goal milestone or inventory evidence: " +
+                confirmation.detail,
+            );
             nextPlanAt = Date.now() + 10000;
           } else if (choice.kind === "workshop") {
             if (mission.work?.action !== choice.action) {

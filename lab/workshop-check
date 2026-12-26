@@ -67,6 +67,8 @@ if [[ "${1:-}" == "--team" ]]; then
 fi
 if [[ " ${only[*]} " == *" --night-blockers "* ]]; then
  timeout "${LAB_TIMEOUT:-240}" node test/work-dispatch-lab.ts "$d" --night-blockers
+elif [[ " ${only[*]} " == *" --planner-recovery "* ]]; then
+ timeout "${LAB_TIMEOUT:-260}" node test/work-dispatch-lab.ts "$d" --planner-recovery
 elif [[ " ${only[*]} " == *" --work-dispatch "* ]]; then
  timeout "${LAB_TIMEOUT:-180}" node test/work-dispatch-lab.ts "$d"
 fi
