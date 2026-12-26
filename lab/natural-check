@@ -4,15 +4,25 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 project="$PWD"
 
-timeout_seconds="${NATURAL_TIMEOUT-300}"
+scenario="${NATURAL_SCENARIO-assisted}"
+case "$scenario" in
+  assisted) default_timeout=300; difficulty=peaceful; grace_seconds=60 ;;
+  survival) default_timeout=5400; difficulty=normal; grace_seconds=180 ;;
+  *) echo "NATURAL_SCENARIO must be assisted or survival" >&2; exit 2 ;;
+esac
+timeout_seconds="${NATURAL_TIMEOUT-$default_timeout}"
 if ! [[ "$timeout_seconds" =~ ^[1-9][0-9]*$ ]]; then
   echo "NATURAL_TIMEOUT must be a positive integer" >&2
   exit 2
 fi
-grace_seconds=60
+seed="${NATURAL_SEED-1567}"
+if ! [[ "$seed" =~ ^-?[0-9]+$ ]]; then
+  echo "NATURAL_SEED must be an integer" >&2
+  exit 2
+fi
 total_seconds=$((timeout_seconds + grace_seconds))
 if [[ "${NATURAL_CHECK_DRY_RUN:-0}" == "1" ]]; then
-  echo "NATURAL_TIMEOUT_OK $timeout_seconds $total_seconds"
+  echo "NATURAL_TIMEOUT_OK $timeout_seconds $total_seconds scenario=$scenario seed=$seed difficulty=$difficulty"
   exit 0
 fi
 
@@ -22,9 +32,11 @@ cp state/server/{eula.txt,server.properties} "$d/"
 ln -s "$project"/state/server/{server.jar,versions,libraries} "$d/"
 cd "$d"
 grep -q '^eula=true' eula.txt
-sed -i 's/^server-port=.*/server-port=25682/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=peaceful/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=natural/;s/^level-type=.*/level-type=minecraft\\:normal/;s/^level-seed=.*/level-seed=1567/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/;s/^view-distance=.*/view-distance=6/' server.properties
+sed -i "s/^server-port=.*/server-port=25682/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=$difficulty/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=natural/;s/^level-type=.*/level-type=minecraft\\\\:normal/;s/^level-seed=.*/level-seed=$seed/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/;s/^view-distance=.*/view-distance=6/" server.properties
 grep -qx 'server-ip=127.0.0.1' server.properties
 grep -qx 'level-type=minecraft\\:normal' server.properties
+grep -qx "difficulty=$difficulty" server.properties
+grep -qx "level-seed=$seed" server.properties
 port=$(sed -n "s/^server-port=//p" server.properties)
 exec 4>"$project/state/natural-$port.lock"
 flock -w 300 4

@@ -124,6 +124,21 @@ function startMeal(bot: Bot, food: Item, ready: () => boolean) {
       using = false;
       if (cancelled) return;
       ok = consumed(bot, food, foodBefore, countBefore);
+      if (ok && !cancelled) {
+        const foodAfter = typeof bot.food === "number" ? bot.food : foodBefore;
+        const countAfter = foodCount(bot, food.name);
+        console.log(
+          "FOOD_CONSUMED",
+          JSON.stringify({
+            item: food.name,
+            foodBefore,
+            foodAfter,
+            countBefore,
+            countAfter,
+            confirmedBy: foodAfter > foodBefore ? "food" : "stack",
+          }),
+        );
+      }
     } catch {
       ok = false;
     } finally {

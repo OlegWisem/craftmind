@@ -29,6 +29,11 @@ const dir = process.argv[2];
 const entry = resolve(process.env.CRAFTMIND_ENTRY ?? "src/main.ts");
 assert.match(dir, /^\/tmp\/natural-lab\.[a-zA-Z0-9]+$/);
 process.chdir(dir);
+if (process.env.NATURAL_SCENARIO === "survival") {
+  const { runNaturalSurvival } = await import("./natural-survival.ts");
+  await runNaturalSurvival(dir);
+  process.exit(0);
+}
 const properties = readFileSync("server.properties", "utf8");
 const port = Number(properties.match(/^server-port=(\d+)$/m)![1]);
 const budgetMs = Number(process.env.NATURAL_TIMEOUT ?? 300) * 1000;

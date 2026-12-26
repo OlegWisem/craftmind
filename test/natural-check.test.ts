@@ -129,13 +129,41 @@ test("natural shell timeout expansion default, explicit values and validation", 
   };
   const unset = run({ NATURAL_CHECK_DRY_RUN: "1" });
   assert.equal(unset.status, 0, unset.stderr);
-  assert.equal(unset.stdout.trim(), "NATURAL_TIMEOUT_OK 300 360");
+  assert.equal(
+    unset.stdout.trim(),
+    "NATURAL_TIMEOUT_OK 300 360 scenario=assisted seed=1567 difficulty=peaceful",
+  );
   const explicit = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_TIMEOUT: "1800" });
   assert.equal(explicit.status, 0, explicit.stderr);
-  assert.equal(explicit.stdout.trim(), "NATURAL_TIMEOUT_OK 1800 1860");
+  assert.equal(
+    explicit.stdout.trim(),
+    "NATURAL_TIMEOUT_OK 1800 1860 scenario=assisted seed=1567 difficulty=peaceful",
+  );
+  const survival = run({
+    NATURAL_CHECK_DRY_RUN: "1",
+    NATURAL_SCENARIO: "survival",
+  });
+  assert.equal(survival.status, 0, survival.stderr);
+  assert.equal(
+    survival.stdout.trim(),
+    "NATURAL_TIMEOUT_OK 5400 5580 scenario=survival seed=1567 difficulty=normal",
+  );
+  const seeded = run({
+    NATURAL_CHECK_DRY_RUN: "1",
+    NATURAL_SCENARIO: "survival",
+    NATURAL_SEED: "-42",
+  });
+  assert.equal(seeded.status, 0, seeded.stderr);
+  assert.match(seeded.stdout, /scenario=survival seed=-42 difficulty=normal/);
   for (const value of ["0", "-5", "1.5", "abc", ""]) {
     const invalid = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_TIMEOUT: value });
     assert.notEqual(invalid.status, 0, `expected invalid timeout ${value}`);
     assert.match(invalid.stderr, /positive integer/);
   }
+  const badSeed = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_SEED: "abc" });
+  assert.notEqual(badSeed.status, 0);
+  assert.match(badSeed.stderr, /integer/);
+  const badScenario = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_SCENARIO: "other" });
+  assert.notEqual(badScenario.status, 0);
+  assert.match(badScenario.stderr, /assisted or survival/);
 });
