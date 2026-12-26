@@ -2460,11 +2460,25 @@ export class HomesteadBot {
         );
       }
     }
-    const [dx, dz] = [[1, 0], [0, 1], [-1, 0], [0, -1]][this.sheepSearch++ % 4];
+    const dirs: [number, number][] = [
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      [-1, 1],
+      [-1, 0],
+      [-1, -1],
+      [0, -1],
+      [1, -1],
+    ];
+    const index = this.sheepSearch++;
+    const [dx, dz] = dirs[index % dirs.length];
+    const rings = [48, 80, 112];
+    const radius = rings[Math.floor(index / dirs.length) % rings.length];
     const near = () => {
       const sheep = sk.woolSheep();
       return !!sheep && sheep.position.distanceTo(b.entity.position) < 16;
     };
+    const goal = new goals.GoalNearXZ(x + dx * radius, z + dz * radius, 5);
     try {
       await this.withMove(async (lease) => {
         const check = () => {
@@ -2472,12 +2486,19 @@ export class HomesteadBot {
           lease?.check();
         };
         check();
-        await walkGoal(b, new goals.GoalNearXZ(x + dx * 36, z + dz * 36, 5), check,
+        await walkGoal(b, goal, check,
           { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: near, lease });
       }, "sheep");
     } catch (error) {
       if (!this.ready() || this.halted) throw error;
-      console.log("SHEEP_SEARCH", dx, dz, !!sk.woolSheep(), String(error).slice(0, 100));
+      console.log(
+        "SHEEP_SEARCH",
+        dx,
+        dz,
+        radius,
+        !!sk.woolSheep(),
+        String(error).slice(0, 100),
+      );
     }
   }
 

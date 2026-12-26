@@ -1940,7 +1940,7 @@ export class Skills {
   }
   /** The sheep that gatherWool would use. */
   woolSheep() {
-    const allowed = (p: Vec3) => inside(this.z.mine,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
+    const allowed = (p: Vec3) => inside(this.z.travel,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
     return this.b.nearestEntity(e => e.name === "sheep" && e.isValid && allowed(e.position) && e.position.distanceTo(this.b.entity.position)<40) ?? undefined;
   }
   private woolCounts() {
@@ -1956,7 +1956,7 @@ export class Skills {
     this.check();
     const b = this.b;
     if (b.health < 14 || b.food < 10 || this.threat() || b.time.timeOfDay >= 12000) throw Error("Unsafe wool gathering conditions");
-    const allowed = (p: Vec3) => inside(this.z.mine,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
+    const allowed = (p: Vec3) => inside(this.z.travel,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
     const sheep = this.woolSheep();
     if (!sheep) throw Error("No sheep found in the authorized gathering area");
     await this.go(new goals.GoalNear(...xyz(sheep.position),2));

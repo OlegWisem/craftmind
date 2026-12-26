@@ -227,3 +227,20 @@ Focused fixes:
 - Added `test/collection.test.ts` regression: mixed-species grown canopy accepted, persistent placed leaves rejected.
 
 Verified: `npm run check` passed; `node --test --test-isolation=none test/collection.test.ts` 9/9 passed. Remaining: fresh strict restart rerun to complete all five criteria and strict marker.
+
+### A3 follow-up — wider sheep search and travel-scoped wool gathering
+
+Fourth strict restart run:
+`NATURAL_RESTART_AT=scaffold NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check`
+
+Observed:
+
+- Controlled scaffold restart again resumed the same site/plan (`progressBefore 35 -> progressAfter 36`, `sameSite:true`, `samePlan:true`, `resumed:true`), completed **143/143** permanent blocks, door (`oak_door` south halves), and scaffold cleanup (`clear 10`, empty ledger) against `[52,72,111]`, no deaths.
+- Bed remained unfinished: inventory ended with `gray_wool:1` and `white_wool:1` (from two different sheep), so no 3-wool colour match. After house completion the bot repeatedly logged `BED_WOOL_NEEDED {"gray_wool":1,"white_wool":1}`, `BED_SOURCE_RETRY Error: Bed wool source: No sheep found in the authorized gathering area`, and `SHEEP_SEARCH` scouting only 36 blocks in four directions while `Skills.woolSheep()` restricted targets to the 42-block `mine` box. Strict timed out at `stopReason: deadline` with only bed/respawn/probe blockers.
+
+Focused fixes:
+
+- `src/skills.ts` `woolSheep()` and `gatherWool()` now allow passive sheep and wool drops inside the authorized `travel` area when the home hunt predicate permits them (still excluding protected/unauthorized or built-up spots), so distant naturally spawned sheep are collectable once reached.
+- `src/homestead.ts` `seekSheep()` scopes eight directions and expanding rings (48, 80, 112 blocks within travel), continues to approach visible sheep within permitted ground steps, and uses a 16-block near stop for scouting.
+
+Verified: `npm run check` passed; focused tests `bed-recovery`, `skills-craft`, `collection`: 22/22 passed. Remaining: fresh strict restart rerun for full `NATURAL_STRICT_OK`.
