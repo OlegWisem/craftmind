@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { validateProfile, profilePath, type Profile } from "../src/profile.ts";
 import { configureProvider, makeProvider } from "../src/ai-provider.ts";
-import { parseMissionChoice, planMission } from "../src/mission.ts";
+import {
+  MISSION_SKILL_INDEX_MAX_CHARS,
+  parseMissionChoice,
+  planMission,
+} from "../src/mission.ts";
+import { SkillRegistry } from "../src/skill-library.ts";
 import { runtimePath } from "../src/runtime-state.ts";
 import { permitted } from "../src/land.ts";
 import { inside, pos, zoneAround } from "../src/world.ts";
@@ -186,6 +191,195 @@ test("mission planning retries a malformed model reply without leaking special t
     configureProvider(undefined);
   }
 });
+test("mission skill choices require strict ids and plain bounded parameters", () => {
+  const valid = {
+    kind: "skill",
+    skillId: "smelt_batch",
+    params: { output: "iron_ingot", count: 4, dry: true, tags: ["a", "b"] },
+    reason: "Smelt the iron supply",
+  };
+  assert.deepEqual(parseMissionChoice(JSON.stringify(valid), true), valid);
+  assert.deepEqual(
+    parseMissionChoice(
+      JSON.stringify({ kind: "skill", skillId: "make_bread", reason: "Bake" }),
+      true,
+    ),
+    { kind: "skill", skillId: "make_bread", reason: "Bake" },
+  );
+  const registry = new SkillRegistry();
+  assert.deepEqual(
+    parseMissionChoice(JSON.stringify(valid), true, registry),
+    valid,
+  );
+  assert.throws(
+    () => parseMissionChoice(JSON.stringify(valid), false),
+    /homestead/,
+  );
+  const invalidChoices: unknown[] = [
+    { kind: "skill", skillId: "Craft_Planks", reason: "bad case" },
+    { kind: "skill", skillId: "../escape", reason: "path" },
+    { kind: "skill", skillId: "craft-planks", reason: "dash" },
+    { kind: "skill", skillId: "a", reason: "too short" },
+    { kind: "skill", skillId: "x".repeat(65), reason: "too long" },
+    { kind: "skill", skillId: 7, reason: "number id" },
+    { kind: "skill", skillId: "craft_planks", params: [], reason: "array" },
+    { kind: "skill", skillId: "craft_planks", params: null, reason: "null" },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { nested: { value: 1 } },
+      reason: "nested",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { list: [{ value: 1 }] },
+      reason: "nested array",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { constructor: "x" },
+      reason: "constructor",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { script: "run()" },
+      reason: "script",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { "bad-key": 1 },
+      reason: "bad key",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { text: "x".repeat(201) },
+      reason: "oversized string",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: { list: Array.from({ length: 17 }, (_, i) => i) },
+      reason: "oversized array",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: Object.fromEntries(
+        Array.from({ length: 25 }, (_, i) => [`k${i}`, i]),
+      ),
+      reason: "too many keys",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      params: Object.fromEntries(
+        Array.from({ length: 20 }, (_, i) => [`k${i}`, "x".repeat(200)]),
+      ),
+      reason: "oversized json",
+    },
+    {
+      kind: "skill",
+      skillId: "craft_planks",
+      command: "say hi",
+      reason: "extra field",
+    },
+  ];
+  for (const choice of invalidChoices) {
+    assert.throws(
+      () => parseMissionChoice(JSON.stringify(choice), true, registry),
+      `expected invalid skill choice: ${JSON.stringify(choice)}`,
+    );
+  }
+  // JSON.parse preserves __proto__ as an own key; also test a live object.
+  assert.throws(
+    () =>
+      parseMissionChoice(
+        '{"kind":"skill","skillId":"craft_planks","params":{"__proto__":{"x":1}},"reason":"proto"}',
+        true,
+      ),
+    /forbidden key/,
+  );
+  assert.throws(
+    () =>
+      parseMissionChoice(
+        JSON.stringify({
+          kind: "skill",
+          skillId: "not_a_real_skill",
+          reason: "unknown",
+        }),
+        true,
+        registry,
+      ),
+    /Unknown mission skill/,
+  );
+});
+
+test("mission planning prompt documents verified skills and bounded index", async () => {
+  const valid = {
+    kind: "skill",
+    skillId: "craft_planks",
+    params: { input: "oak_log" },
+    reason: "Convert carried logs",
+  };
+  let prompt = "";
+  configureProvider(async ({ prompt: captured }) => {
+    prompt = captured;
+    return { message: JSON.stringify(valid) };
+  });
+  try {
+    const choice = await planMission(
+      { goal: "make planks", inventory: { oak_log: 1 } },
+      "provider/any-model",
+      true,
+    );
+    assert.deepEqual(choice, valid);
+    assert.match(prompt, /"kind":"skill"/);
+    assert.match(prompt, /deterministic/i);
+    assert.match(prompt, /verified receipt/i);
+    assert.match(prompt, /only chooses one registered skill id/i);
+    assert.match(prompt, /Verified skill index \(bounded\):/);
+    assert.match(prompt, /craft_planks@1/);
+    assert.match(prompt, /smelt_batch@1/);
+    assert.ok(
+      prompt.length < 6000,
+      `mission prompt unexpectedly large (${prompt.length})`,
+    );
+    assert.ok(MISSION_SKILL_INDEX_MAX_CHARS <= 1600);
+  } finally {
+    configureProvider(undefined);
+  }
+  const registry = new SkillRegistry({
+    capabilities: { craft: "Craft an item" },
+    skills: [],
+    builtins: false,
+  });
+  let customPrompt = "";
+  configureProvider(async ({ prompt: captured }) => {
+    customPrompt = captured;
+    return {
+      message: JSON.stringify({
+        kind: "skill",
+        skillId: "not_registered",
+        reason: "invalid",
+      }),
+    };
+  });
+  try {
+    await assert.rejects(
+      planMission({ goal: "test" }, "provider/model", true, undefined, registry),
+      /^Error: invalid model response$/,
+    );
+    assert.match(customPrompt, /Verified skill index \(bounded\):/);
+  } finally {
+    configureProvider(undefined);
+  }
+});
+
 test("command AI provider receives the prompt and requested model", async () => {
   const provider = await makeProvider({
     kind: "command",

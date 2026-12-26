@@ -6,7 +6,7 @@ import pf from "mineflayer-pathfinder";
 import { selectFood } from "./expedition.ts";
 import { durable } from "./survival-policy.ts";
 import { eating, eatOnce, interruptMeal } from "./meal.ts";
-import { stop } from "./skills.ts";
+import { stop, withHeldControlLease } from "./skills.ts";
 import { isHazardousBlock, walkGoal } from "./walk.ts";
 import type { ControlSupervisor } from "./supervisor.ts";
 import { hostile } from "./survival-policy.ts";
@@ -637,7 +637,7 @@ export function guard(
       label: "defense resolve",
     });
     try {
-      await resolveBody();
+      await withHeldControlLease(b, lease, resolveBody);
     } finally {
       lease?.release();
     }

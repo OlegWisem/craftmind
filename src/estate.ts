@@ -2,7 +2,11 @@ import { runtimePath } from "./runtime-state.ts";
 import { Vec3 } from "vec3";
 import { air, inside, xyz, pos, type Box, type Point } from "./world.ts";
 import { permitted, soil, type Land } from "./land.ts";
-import type { Skills } from "./skills.ts";
+import {
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 type Cell = { at: Point; name: string; phase: string };
 type Read = (p: Vec3) => string | undefined;
@@ -319,22 +323,31 @@ export function estate(sk: Skills, zones: Land, wood: string, entry?: Vec3) {
       materials: bill(plan.slice(state.placed)),
     }),
     async step() {
-      verify();
-      const cell = plan[state.placed];
-      if (!cell) return true;
-      const p = pos(cell.at);
-      if (!sk.count(cell.name)) throw Error("estate needs " + cell.name);
-      const original = sk.z.build;
-      try {
-        sk.z.build = estateBox(origin);
-        await sk.place(p, cell.name);
-        if (sk.read(p) !== cell.name) throw Error("unconfirmed placement");
-        state.placed++;
-        save();
-      } finally {
-        sk.z.build = original;
-      }
-      return state.placed === plan.length;
+      return await withControlLease(
+        sk.b,
+        sk.supervisor ?? supervisorForBot(sk.b),
+        async (lease) => {
+          verify();
+          lease?.check();
+          const cell = plan[state.placed];
+          if (!cell) return true;
+          const p = pos(cell.at);
+          if (!sk.count(cell.name)) throw Error("estate needs " + cell.name);
+          const original = sk.z.build;
+          try {
+            sk.z.build = estateBox(origin);
+            await sk.place(p, cell.name);
+            lease?.check();
+            if (sk.read(p) !== cell.name) throw Error("unconfirmed placement");
+            state.placed++;
+            save();
+          } finally {
+            sk.z.build = original;
+          }
+          return state.placed === plan.length;
+        },
+        { category: "use", label: "estate-step" },
+      );
     },
   };
 }

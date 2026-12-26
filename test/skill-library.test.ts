@@ -63,12 +63,14 @@ function expectError(
 test("builtin registry exposes validated, serializable deterministic skills", () => {
   const registry = new SkillRegistry();
   assert.equal(registry.size, BUILTIN_SKILLS.length);
-  assert.ok(registry.size >= 13);
+  assert.ok(registry.size >= 22);
   assert.deepEqual(registry.validate(), []);
   registry.assertValid();
   assert.deepEqual(
     registry.ids(),
     [
+      "assess_farms",
+      "breed_livestock",
       "brew_potion",
       "build_starter_step",
       "collect_wood",
@@ -76,12 +78,19 @@ test("builtin registry exposes validated, serializable deterministic skills", ()
       "craft_planks",
       "craft_sticks",
       "cut_stone",
+      "fish_food",
+      "harvest_berries",
+      "harvest_stalks",
       "make_bread",
       "place_bed",
       "place_crafting_table",
+      "plant_stalks",
       "recover_drops",
+      "replant_saplings",
+      "shear_sheep",
       "smelt_batch",
       "upgrade_netherite",
+      "water_recovery",
     ],
   );
   for (const id of registry.ids()) {
@@ -530,7 +539,7 @@ test("compact prompt index is deterministic and strictly bounded", () => {
   assert.equal(defaultIndex, registry.index());
   assert.ok(defaultIndex.length > 0);
   assert.ok(defaultIndex.length <= DEFAULT_SKILL_INDEX_MAX_CHARS);
-  assert.match(defaultIndex, /^SKILLS v1 \(13\)/);
+  assert.match(defaultIndex, /^SKILLS v1 \(22\)/);
   assert.ok(defaultIndex.includes("collect_wood@1"));
   assert.ok(defaultIndex.includes("smelt_batch@1"));
   assert.ok(
@@ -554,7 +563,7 @@ test("compact prompt index is deterministic and strictly bounded", () => {
     .split("\n")
     .filter((line) => line.startsWith("- ") && !line.includes("more skill"));
   assert.equal(skillLines.length, 2);
-  assert.match(limited, /11 more skills/);
+  assert.match(limited, /20 more skills/);
 
   const filtered = registry.index({ tags: ["smelt"] });
   assert.ok(filtered.includes("smelt_batch@1"));

@@ -30,6 +30,30 @@ import {
   type SkillStepContext,
 } from "./skill-executor.ts";
 import {
+  collectWaterDrops,
+  type WaterPickupOptions,
+} from "./water-pickup.ts";
+import {
+  runControlAction,
+  runWithControlLease,
+  supervisorForBot,
+  withControlLease,
+} from "./skills.ts";
+import {
+  FarmingError,
+  breedAnimals,
+  fishBatch,
+  harvestStalkCrop,
+  harvestSweetBerryBush,
+  planRenewableFarms,
+  plantStalkCrop,
+  plantSweetBerries,
+  replantSaplings,
+  shearSheep,
+} from "./farming.ts";
+import { CURRENT_VERSION } from "./recipes.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
+import {
   StationError,
   useBrewingStand,
   useSmithingTable,
@@ -79,6 +103,14 @@ export const HOMESTEAD_SKILL_CAPABILITIES: readonly string[] = Object.freeze([
   "inspect",
   "survey",
   "recover_drops",
+  "water_pickup",
+  "fish",
+  "breed_animals",
+  "shear_animals",
+  "replant_saplings",
+  "sweet_berries",
+  "stalk_crop",
+  "farm_plan",
   "build_starter_step",
 ]);
 
@@ -112,6 +144,7 @@ export interface HomesteadSkillsLike {
   workbench?: Vec3;
   furnaceSite?: Vec3;
   skipped?: Map<string, number>;
+  supervisor?: ControlSupervisor;
   stationSites?: Partial<Record<StationName, unknown>>;
   stations?: Partial<Record<StationName, unknown>>;
   stonecutterSite?: unknown;
@@ -145,6 +178,8 @@ export interface HomesteadSkillsLike {
     ownedBatch?: boolean,
   ) => Promise<void>;
   place?: (point: Vec3, name: string, expected?: string) => Promise<void>;
+  canChange?: (point: Vec3) => boolean;
+  threat?: () => boolean;
 }
 
 export interface HomesteadHomeStateLike {
@@ -213,6 +248,11 @@ export interface HomesteadSkillAdapterOptions {
   stonecutterOptions?: Omit<StonecutterOptions, "check" | "signal" | "lease">;
   smithingOptions?: Omit<SmithingOptions, "check" | "signal" | "lease">;
   brewingOptions?: Omit<BrewingOptions, "check" | "signal" | "lease">;
+  /** Defaults for bounded water drop recovery; request params may override
+   * limits but cancellation, signals and leases always come from the executor. */
+  waterOptions?: Partial<
+    Omit<WaterPickupOptions, "check" | "signal" | "lease">
+  >;
   /** Optional adapter-owned cleanup invoked once by `close()`. */
   onClose?: () => void | Promise<void>;
 }
@@ -474,13 +514,15 @@ interface ParsedStationOptionParams {
   brewTimeoutMs?: number;
   pollMs?: number;
   settleMs?: number;
+  scanTimeoutMs?: number;
+  scanMaxIndex?: number;
   recipeIndex?: number;
   fuelItem?: string;
 }
 
 function parseStationOptionParams(
   params: SkillParams,
-  allowed: { recipeIndex?: boolean; fuelItem?: boolean } = {},
+  allowed: { recipeIndex?: boolean; fuelItem?: boolean; scan?: boolean } = {},
 ): ParsedStationOptionParams {
   const result: ParsedStationOptionParams = {};
   const numericOptions = [
@@ -490,6 +532,7 @@ function parseStationOptionParams(
     ["brewTimeoutMs", "brewTimeoutMs", false],
     ["pollMs", "pollMs", true],
     ["settleMs", "settleMs", false],
+    ["scanTimeoutMs", "scanTimeoutMs", false],
   ] as const;
   for (const [paramKey, optionKey, positive] of numericOptions) {
     const raw = params[paramKey];
@@ -518,6 +561,23 @@ function parseStationOptionParams(
           { option: "recipeIndex" },
         );
       result.recipeIndex = raw;
+    }
+  }
+  if (allowed.scan) {
+    const raw = params.scanMaxIndex;
+    if (raw !== undefined) {
+      if (
+        !finiteNumber(raw) ||
+        !Number.isInteger(raw) ||
+        raw < 0 ||
+        raw > 4095
+      )
+        throw new StationError(
+          "invalid_request",
+          'station option "scanMaxIndex" must be an integer from 0 to 4095',
+          { option: "scanMaxIndex" },
+        );
+      result.scanMaxIndex = raw;
     }
   }
   if (allowed.fuelItem) {
@@ -1396,6 +1456,104 @@ export function createHomesteadSkillAdapter(
       fail("player dimension does not match the authorized skill zone");
   };
 
+  const farmingRun = async <T>(
+    ctx: SkillStepContext,
+    bot: unknown,
+    category: "use" | "dig",
+    label: string,
+    run: (control: {
+      check: () => void;
+      signal: AbortSignal;
+      lease: unknown;
+    }) => Promise<T>,
+  ): Promise<T> => {
+    assertActive(ctx);
+    const supervisor =
+      skills.supervisor ??
+      supervisorForBot(bot as Parameters<typeof supervisorForBot>[0]);
+    return withControlLease(
+      bot as Parameters<typeof withControlLease>[0],
+      supervisor,
+      async (lease) => {
+        assertActive(ctx);
+        const effective = lease ?? ctx.lease;
+        const signal = lease
+          ? AbortSignal.any([ctx.signal, lease.signal])
+          : ctx.signal;
+        const check = () => {
+          assertActive(ctx);
+          effective?.check?.();
+        };
+        return runWithControlLease(
+          bot as Parameters<typeof runWithControlLease>[0],
+          effective as Parameters<typeof runWithControlLease>[1],
+          () => run({ check, signal, lease: effective }),
+          { cleanup: category === "dig" ? "dig" : "use" },
+        );
+      },
+      { category, label, owner: "skills" },
+    );
+  };
+
+  const farmingCommon = (
+    ctx: SkillStepContext,
+    edit: boolean,
+    control: { check: () => void; signal: AbortSignal; lease: unknown },
+  ) => {
+    const travel = homeZoneBox(skills, "travel");
+    const allowed = (point: Vec3) => {
+      if (travel && !inside(travel, point)) return false;
+      if (edit && typeof skills.canChange === "function") {
+        try {
+          if (skills.canChange(point) === false) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+    const isSafe = (_point: Vec3, role: string) => {
+      if (closed || ctx.signal.aborted || home.halted === true) return false;
+      if (typeof home.ready === "function") {
+        try {
+          if (!home.ready()) return false;
+        } catch {
+          return false;
+        }
+      }
+      if (
+        (role === "stand" || role === "water" || role === "animal") &&
+        typeof skills.threat === "function"
+      ) {
+        try {
+          if (skills.threat()) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+    return {
+      control: {
+        check: control.check,
+        signal: control.signal,
+        lease: control.lease as any,
+      },
+      safety: { allowed, isSafe },
+    };
+  };
+
+  const farmingActor = (
+    bot: unknown,
+    control: { check: () => void; signal: AbortSignal; lease: unknown },
+  ) => ({
+    bot: bot as any,
+    skills: skills as any,
+    check: control.check,
+    signal: control.signal,
+    lease: control.lease as any,
+  });
+
   const rememberObservation = (
     execState: ExecutionState,
     observation: InventoryObservation,
@@ -1430,6 +1588,22 @@ export function createHomesteadSkillAdapter(
           };
           if (typeof error.details?.reason === "string")
             details.stationReason = error.details.reason;
+          throw new SkillExecutionError(
+            "step_failed",
+            `${error.code}: ${error.message}`,
+            {
+              stepIndex: ctx.stepIndex,
+              capability: ctx.step.capability,
+              details,
+            },
+          );
+        }
+        if (error instanceof FarmingError) {
+          const details: Record<string, string> = {
+            farmingError: error.code,
+          };
+          if (typeof error.details?.reason === "string")
+            details.farmingReason = error.details.reason;
           throw new SkillExecutionError(
             "step_failed",
             `${error.code}: ${error.message}`,
@@ -2386,6 +2560,7 @@ export function createHomesteadSkillAdapter(
     )!;
     const paramOptions = parseStationOptionParams(params, {
       recipeIndex: true,
+      scan: true,
     });
     const configured = options.stonecutterOptions ?? {};
     const recipeIndex = paramOptions.recipeIndex ?? configured.recipeIndex;
@@ -2393,12 +2568,6 @@ export function createHomesteadSkillAdapter(
       paramOptions.recipeIndex === undefined
         ? configured.selectRecipe
         : undefined;
-    if (recipeIndex === undefined && typeof selectRecipe !== "function")
-      throw new StationError(
-        "unsupported_window",
-        "stonecutter recipe selection is unavailable: supply recipeIndex or configure stonecutterOptions.selectRecipe",
-        { station: "stonecutter", reason: "recipe_selection_unavailable" },
-      );
     const station = resolveStationPosition("stonecutter", params);
     const callOptions = stationCallOptions(ctx, {
       ...(options.stationOptions ?? {}),
@@ -3205,6 +3374,844 @@ export function createHomesteadSkillAdapter(
     };
   });
 
+  const waterPickupHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for water pickup");
+    const item = itemParam(params, "item");
+    const radius = clamp(
+      Math.floor(numberParam(params, "radius", Math.min(8, maxRecoveryRadius)) ?? 8),
+      1,
+      Math.max(maxRecoveryRadius, 32),
+    );
+    const before = inventory.requireObserve(
+      ctx,
+      [item ? [item] : [], Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before water pickup",
+    );
+    rememberObservation(execState, before);
+    let center: Vec3 | undefined;
+    if (
+      finiteNumber(params.x) &&
+      finiteNumber(params.y) &&
+      finiteNumber(params.z)
+    )
+      center = new Vec3(params.x, params.y, params.z);
+    else if (Array.isArray(params.position) && params.position.length === 3) {
+      const p = asVec3(params.position);
+      if (p) center = p;
+    } else if (Array.isArray(params.center) && params.center.length === 3) {
+      const p = asVec3(params.center);
+      if (p) center = p;
+    } else {
+      const drop = findNearestDrop(home, skills, item, radius * 2);
+      center = drop?.position.clone() ?? botPosition(home, skills);
+    }
+    if (!center) fail("no water drop recovery center available");
+    checkZoneAndDimension(home, skills, center, "travel");
+    const travel = homeZoneBox(skills, "travel");
+    const allowed = (point: Vec3) => !travel || inside(travel, point);
+    const canPlace = (point: Vec3) =>
+      allowed(point) && (typeof skills.canChange !== "function" || skills.canChange(point) !== false);
+    const base = options.waterOptions ?? {};
+    const supervisor =
+      skills.supervisor ?? supervisorForBot(bot as Parameters<typeof supervisorForBot>[0]);
+    const maxDepth = clamp(
+      Math.floor(numberParam(params, "maxDepth", base.maxDepth ?? 4) ?? 4),
+      1,
+      8,
+    );
+    const maxDrops = clamp(
+      Math.floor(numberParam(params, "maxDrops", base.maxDrops ?? 8) ?? 8),
+      1,
+      16,
+    );
+    const allowBridge = booleanParam(
+      params,
+      "allowBridge",
+      base.allowBridge ?? true,
+    );
+    const allowSwim = booleanParam(
+      params,
+      "allowSwim",
+      base.allowSwim ?? true,
+    );
+    const allowBoat = booleanParam(
+      params,
+      "allowBoat",
+      base.allowBoat ?? !!base.useBoat,
+    );
+    const observationFor = () => {
+      const extra = [
+        ...(item ? [item] : []),
+        ...Object.keys(ctx.initialState.inventory ?? {}),
+      ];
+      const observed = observeInventory(home, skills, ctx, extra);
+      return observed?.counts ?? {};
+    };
+    const removeBlock =
+      base.removeBlock ??
+      (async (point: Vec3) => {
+        const block = (bot as unknown as {
+          blockAt?: (p: Vec3, extra?: boolean) => { name?: string } | null;
+          dig?: (b: unknown, forceLook?: boolean) => Promise<void>;
+        }).blockAt?.(point, false);
+        if (!block || !block.name || /^(air|cave_air|water|flowing_water)$/.test(block.name))
+          return false;
+        const beforeName = block.name;
+        await runControlAction(
+          bot as Parameters<typeof runControlAction>[0],
+          () => (bot as unknown as { dig: (b: unknown, forceLook?: boolean) => Promise<void> }).dig(block, true),
+          { cleanup: "dig" },
+        );
+        return readBlock(home, skills, point) !== beforeName;
+      });
+    assertActive(ctx);
+    const receipt = await withControlLease(
+      bot as Parameters<typeof withControlLease>[0],
+      supervisor,
+      async (lease) =>
+        collectWaterDrops(
+          {
+            b: bot as any,
+            ...(skills.z ? { z: skills.z } : {}),
+            ...(skills.supervisor ? { supervisor: skills.supervisor } : {}),
+            ...(typeof skills.check === "function" ? { check: skills.check } : {}),
+            ...(typeof skills.read === "function" ? { read: skills.read } : {}),
+            ...(typeof skills.count === "function" ? { count: skills.count } : {}),
+            ...(typeof skills.go === "function" ? { go: skills.go } : {}),
+            ...(typeof skills.walkGoalWithLease === "function"
+              ? { walkGoalWithLease: skills.walkGoalWithLease }
+              : {}),
+            ...(typeof skills.place === "function" ? { place: skills.place } : {}),
+            ...(typeof skills.canChange === "function"
+              ? { canChange: skills.canChange }
+              : {}),
+          },
+          center,
+          {
+            ...base,
+            radius,
+            maxDrops,
+            maxDepth,
+            allowBridge,
+            allowSwim,
+            allowBoat,
+            ...(item ? { item } : {}),
+            allowed,
+            canPlace,
+            inventory: base.inventory ?? observationFor,
+            removeBlock,
+            ...(base.placeBlock
+              ? { placeBlock: base.placeBlock }
+              : typeof skills.place === "function"
+                ? {
+                    placeBlock: async (point: Vec3, name: string) => {
+                      await skills.place!(point, name);
+                      return readBlock(home, skills, point) === name;
+                    },
+                  }
+                : {}),
+            check: () => ctx.check(),
+            lease: lease ?? ctx.lease,
+            signal: ctx.signal,
+          },
+        ),
+      { category: "use", label: "water-pickup", owner: "skills" },
+    );
+    assertActive(ctx);
+    if (receipt.bridgeLeftover.length > 0)
+      fail(
+        `temporary bridge cleanup unverified (${receipt.bridgeLeftover.length} block(s) left)`,
+      );
+    const after = inventory.requireObserve(
+      ctx,
+      [
+        ...(item ? [item] : []),
+        ...Object.keys(receipt.gained),
+        ...Object.keys(ctx.initialState.inventory ?? {}),
+      ],
+      "inventory observation unavailable after water pickup",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const gained = item ? countOf(delta, item) : positiveDeltaTotal(delta);
+    if (!receipt.collected || gained <= 0) {
+      const detail =
+        receipt.reason ??
+        receipt.outcomes.find((entry) => !entry.collected)?.reason ??
+        "no verified inventory gain";
+      fail(`water pickup did not collect an item: ${detail}`);
+    }
+    return {
+      receipt: "inventory_delta",
+      evidence: {
+        operation: "water_pickup",
+        strategy: receipt.strategy ?? "unknown",
+        gained,
+        changed: changedSummary(delta),
+        collected: receipt.collectedCount,
+        drops_seen: receipt.outcomes.length,
+        bridge_placed: receipt.bridgePlaced.length,
+        bridge_removed: receipt.bridgeRemoved.length,
+        bridge_leftover: receipt.bridgeLeftover.length,
+        water_entries: receipt.waterEntries,
+        max_depth: receipt.maxDepth,
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const fishingHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for fishing");
+    const countRaw = numberParam(params, "count", 1) ?? 1;
+    const count = clamp(Math.floor(countRaw), 1, 8);
+    const before = inventory.requireObserve(
+      ctx,
+      [["fishing_rod"], Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before fishing",
+    );
+    rememberObservation(execState, before);
+    const searchRadius = clamp(
+      Math.floor(numberParam(params, "searchRadius", 24) ?? 24),
+      4,
+      48,
+    );
+    const castTimeoutMs = clamp(
+      Math.floor(numberParam(params, "castTimeoutMs", 30000) ?? 30000),
+      250,
+      120000,
+    );
+    const timeoutMs = clamp(
+      Math.floor(numberParam(params, "timeoutMs", 120000) ?? 120000),
+      500,
+      300000,
+    );
+    const receipt = await farmingRun(ctx, bot, "use", "fishing", async (control) => {
+      const { control: ctl, safety } = farmingCommon(ctx, false, control);
+      return fishBatch(farmingActor(bot, ctl), count, {
+        ...ctl,
+        ...safety,
+        searchRadius,
+        castTimeoutMs,
+        timeoutMs,
+        ...(typeof options.waterOptions?.pollMs === "number"
+          ? { pollMs: options.waterOptions.pollMs }
+          : {}),
+      });
+    });
+    assertActive(ctx);
+    const caughtTotal = Object.values(receipt.caught).reduce((a, b) => a + b, 0);
+    if (receipt.casts <= 0 || caughtTotal <= 0)
+      fail("fishing produced no verified catch");
+    const after = inventory.requireObserve(
+      ctx,
+      [
+        Object.keys(receipt.caught),
+        Object.keys(before.counts),
+        Object.keys(ctx.initialState.inventory ?? {}),
+      ],
+      "inventory observation unavailable after fishing",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const gained = Object.entries(receipt.caught).reduce(
+      (sum, [name, qty]) => sum + Math.max(0, Math.min(qty, countOf(delta, name))),
+      0,
+    );
+    if (gained <= 0) fail("fishing catch had no matching inventory delta");
+    return {
+      receipt: "inventory_delta",
+      evidence: {
+        operation: "fishing",
+        casts: receipt.casts,
+        caught_total: caughtTotal,
+        caught_items: Object.keys(receipt.caught).filter((n) => (receipt.caught[n] ?? 0) > 0).sort(),
+        gained,
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const breedAnimalsHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for animal breeding");
+    const species = paramString(params, "species");
+    const before = inventory.requireObserve(
+      ctx,
+      [Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before breeding",
+    );
+    rememberObservation(execState, before);
+    const radius = clamp(Math.floor(numberParam(params, "radius", 16) ?? 16), 2, 48);
+    const minHealth = clamp(Math.floor(numberParam(params, "minHealth", 8) ?? 8), 1, 20);
+    const minFood = clamp(Math.floor(numberParam(params, "minFood", 6) ?? 6), 1, 20);
+    const feedTimeoutMs = clamp(
+      Math.floor(numberParam(params, "feedTimeoutMs", 8000) ?? 8000),
+      250,
+      120000,
+    );
+    const birthTimeoutMs = clamp(
+      Math.floor(numberParam(params, "birthTimeoutMs", 12000) ?? 12000),
+      250,
+      120000,
+    );
+    const timeoutMs = clamp(
+      Math.floor(numberParam(params, "timeoutMs", 60000) ?? 60000),
+      500,
+      300000,
+    );
+    const receipt = await farmingRun(ctx, bot, "use", "breed-animals", async (control) => {
+      const { control: ctl, safety } = farmingCommon(ctx, false, control);
+      return breedAnimals(farmingActor(bot, ctl), {
+        ...ctl,
+        ...safety,
+        ...(species ? { species } : {}),
+        radius,
+        minHealth,
+        minFood,
+        feedTimeoutMs,
+        birthTimeoutMs,
+        timeoutMs,
+      });
+    });
+    assertActive(ctx);
+    if (!receipt.verified) fail("animal breeding was not verified");
+    const after = inventory.requireObserve(
+      ctx,
+      [Object.keys(before.counts), Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable after breeding",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const consumedTotal = Object.values(receipt.consumed).reduce((a, b) => a + b, 0);
+    if (consumedTotal <= 0) fail("animal breeding consumed no observed food");
+    return {
+      receipt: "breeding_verified",
+      evidence: {
+        operation: "breed_animals",
+        species: receipt.species,
+        food: receipt.food,
+        consumed: Object.keys(receipt.consumed)
+          .filter((n) => (receipt.consumed[n] ?? 0) > 0)
+          .sort(),
+        parent_count: receipt.parentIds.length,
+        ...(receipt.offspringId !== undefined
+          ? { offspring_id: receipt.offspringId }
+          : {}),
+        evidence: receipt.evidence.slice(0, 8),
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const shearSheepHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for shearing");
+    const before = inventory.requireObserve(
+      ctx,
+      [["shears"], Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before shearing",
+    );
+    rememberObservation(execState, before);
+    const radius = clamp(Math.floor(numberParam(params, "radius", 16) ?? 16), 2, 48);
+    const minHealth = clamp(Math.floor(numberParam(params, "minHealth", 8) ?? 8), 1, 20);
+    const minFood = clamp(Math.floor(numberParam(params, "minFood", 6) ?? 6), 1, 20);
+    const timeoutMs = clamp(
+      Math.floor(numberParam(params, "timeoutMs", 45000) ?? 45000),
+      500,
+      300000,
+    );
+    const receipt = await farmingRun(ctx, bot, "use", "shear-sheep", async (control) => {
+      const { control: ctl, safety } = farmingCommon(ctx, false, control);
+      return shearSheep(farmingActor(bot, ctl), {
+        ...ctl,
+        ...safety,
+        radius,
+        minHealth,
+        minFood,
+        timeoutMs,
+      });
+    });
+    assertActive(ctx);
+    if (!receipt.verified || receipt.sheared <= 0)
+      fail("shearing was not verified");
+    const after = inventory.requireObserve(
+      ctx,
+      [
+        Object.keys(receipt.wool),
+        Object.keys(before.counts),
+        Object.keys(ctx.initialState.inventory ?? {}),
+      ],
+      "inventory observation unavailable after shearing",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const gained = Object.entries(receipt.wool).reduce(
+      (sum, [name, qty]) => sum + Math.max(0, Math.min(qty, countOf(delta, name))),
+      0,
+    );
+    if (gained <= 0) fail("shearing produced no matching wool inventory delta");
+    return {
+      receipt: "inventory_delta",
+      evidence: {
+        operation: "shear_sheep",
+        ...(receipt.sheepId !== undefined ? { sheep_id: receipt.sheepId } : {}),
+        gained,
+        wool_items: Object.keys(receipt.wool).filter((n) => (receipt.wool[n] ?? 0) > 0).sort(),
+        evidence: receipt.evidence.slice(0, 8),
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const replantSaplingsHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for sapling replanting");
+    const before = inventory.requireObserve(
+      ctx,
+      [Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before sapling replanting",
+    );
+    rememberObservation(execState, before);
+    const rawSpecies = params.species;
+    const species = Array.isArray(rawSpecies)
+      ? rawSpecies.filter((v): v is string => typeof v === "string")
+      : typeof rawSpecies === "string"
+        ? [rawSpecies]
+        : undefined;
+    const count = clamp(Math.floor(numberParam(params, "count", 1) ?? 1), 1, 16);
+    const reserve = clamp(Math.floor(numberParam(params, "reserve", 1) ?? 1), 0, 16);
+    const searchRadius = clamp(
+      Math.floor(numberParam(params, "searchRadius", 12) ?? 12),
+      2,
+      32,
+    );
+    const timeoutMs = clamp(
+      Math.floor(numberParam(params, "timeoutMs", 45000) ?? 45000),
+      500,
+      300000,
+    );
+    const receipt = await farmingRun(ctx, bot, "use", "replant-saplings", async (control) => {
+      const { control: ctl, safety } = farmingCommon(ctx, true, control);
+      return replantSaplings(farmingActor(bot, ctl), {
+        ...ctl,
+        ...safety,
+        ...(species && species.length ? { species } : {}),
+        count,
+        reserve,
+        searchRadius,
+        timeoutMs,
+      });
+    });
+    assertActive(ctx);
+    if (!receipt.verified || receipt.planted <= 0)
+      fail("sapling replanting was not verified");
+    for (const planted of receipt.receipts) {
+      const at = pos(planted.spot);
+      if (readBlock(home, skills, at) !== planted.sapling)
+        fail(`sapling block verification failed at ${at.toString()}`);
+    }
+    const after = inventory.requireObserve(
+      ctx,
+      [Object.keys(before.counts), Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable after sapling replanting",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const consumedTotal = Object.values(receipt.consumed).reduce((a, b) => a + b, 0);
+    const consumedObserved = Object.entries(receipt.consumed).some(
+      ([name, qty]) => countOf(delta, name) <= -qty,
+    );
+    if (consumedTotal <= 0 || !consumedObserved)
+      fail("sapling planting had no matching inventory consumption");
+    return {
+      receipt: "block_placed",
+      evidence: {
+        operation: "replant_saplings",
+        planted: receipt.planted,
+        species: Object.keys(receipt.bySpecies).sort(),
+        spots: receipt.spots.length,
+        consumed_total: consumedTotal,
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const sweetBerriesHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for sweet berry work");
+    const action = tokenParam(params, "action") ?? "harvest";
+    if (action !== "harvest" && action !== "plant")
+      fail(`unsupported sweet berry action "${action}"`);
+    const before = inventory.requireObserve(
+      ctx,
+      [["sweet_berries"], Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before sweet berry work",
+    );
+    rememberObservation(execState, before);
+    const radius = clamp(Math.floor(numberParam(params, "radius", 16) ?? 16), 2, 48);
+    const timeoutMs = clamp(
+      Math.floor(numberParam(params, "timeoutMs", 60000) ?? 60000),
+      500,
+      300000,
+    );
+    let spot: Vec3 | undefined;
+    if (
+      finiteNumber(params.x) &&
+      finiteNumber(params.y) &&
+      finiteNumber(params.z)
+    )
+      spot = new Vec3(params.x, params.y, params.z);
+    if (action === "plant") {
+      const reserve = clamp(Math.floor(numberParam(params, "reserve", 1) ?? 1), 0, 16);
+      const searchRadius = clamp(
+        Math.floor(numberParam(params, "searchRadius", 12) ?? 12),
+        2,
+        32,
+      );
+      const receipt = await farmingRun(ctx, bot, "use", "plant-sweet-berries", async (control) => {
+        const { control: ctl, safety } = farmingCommon(ctx, true, control);
+        return plantSweetBerries(farmingActor(bot, ctl), {
+          ...ctl,
+          ...safety,
+          ...(spot ? { spot } : {}),
+          reserve,
+          searchRadius,
+          timeoutMs,
+        });
+      });
+      assertActive(ctx);
+      if (!receipt.verified || receipt.planted <= 0)
+        fail("sweet berry planting was not verified");
+      const at = pos(receipt.spot);
+      if (readBlock(home, skills, at) !== "sweet_berry_bush")
+        fail("sweet berry bush block verification failed");
+      const after = inventory.requireObserve(
+        ctx,
+        [["sweet_berries"], Object.keys(before.counts), Object.keys(ctx.initialState.inventory ?? {})],
+        "inventory observation unavailable after sweet berry planting",
+      );
+      const delta = inventoryDiff(before.counts, after.counts);
+      if (countOf(delta, "sweet_berries") >= 0)
+        fail("sweet berry planting had no matching inventory consumption");
+      return {
+        receipt: "block_placed",
+        evidence: {
+          operation: "plant_sweet_berries",
+          planted: receipt.planted,
+          spot: [at.x, at.y, at.z],
+          elapsed_ms: Math.round(receipt.elapsedMs),
+        },
+        deltas: { inventory: delta },
+      };
+    }
+    const limit = clamp(Math.floor(numberParam(params, "limit", 4) ?? 4), 1, 16);
+    const receipt = await farmingRun(ctx, bot, "dig", "harvest-sweet-berries", async (control) => {
+      const { control: ctl, safety } = farmingCommon(ctx, true, control);
+      return harvestSweetBerryBush(farmingActor(bot, ctl), {
+        ...ctl,
+        ...safety,
+        radius,
+        limit,
+        timeoutMs,
+      });
+    });
+    assertActive(ctx);
+    if (!receipt.verified || receipt.berries <= 0 || receipt.harvested <= 0)
+      fail("sweet berry harvest was not verified");
+    const after = inventory.requireObserve(
+      ctx,
+      [["sweet_berries"], ...Object.keys(before.counts), ...Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable after sweet berry harvest",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const gained = countOf(delta, "sweet_berries");
+    if (gained <= 0) fail("sweet berry harvest had no matching inventory delta");
+    return {
+      receipt: "inventory_delta",
+      evidence: {
+        operation: "harvest_sweet_berries",
+        harvested: receipt.harvested,
+        berries: receipt.berries,
+        gained,
+        bushes: receipt.bushes.length,
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const stalkCropHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const execState = stateFor(ctx);
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for stalk crop work");
+    const crop = paramString(params, "crop") ?? "sugar_cane";
+    if (crop !== "sugar_cane" && crop !== "bamboo")
+      fail(`unsupported stalk crop "${crop}"`);
+    const action = tokenParam(params, "action") ?? "harvest";
+    if (action !== "plant" && action !== "harvest")
+      fail(`unsupported stalk action "${action}"`);
+    const item = crop;
+    const before = inventory.requireObserve(
+      ctx,
+      [[item], Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable before stalk crop work",
+    );
+    rememberObservation(execState, before);
+    const timeoutMs = clamp(
+      Math.floor(numberParam(params, "timeoutMs", 90000) ?? 90000),
+      500,
+      300000,
+    );
+    if (action === "plant") {
+      const count = clamp(Math.floor(numberParam(params, "count", 1) ?? 1), 1, 8);
+      const reserve = clamp(Math.floor(numberParam(params, "reserve", 1) ?? 1), 0, 16);
+      const searchRadius = clamp(
+        Math.floor(numberParam(params, "searchRadius", 12) ?? 12),
+        2,
+        32,
+      );
+      let explicitSpot: Vec3 | undefined;
+      if (
+        finiteNumber(params.x) &&
+        finiteNumber(params.y) &&
+        finiteNumber(params.z)
+      )
+        explicitSpot = new Vec3(params.x, params.y, params.z);
+      const receipts = await farmingRun(ctx, bot, "use", "plant-stalks", async (control) => {
+        const { control: ctl, safety } = farmingCommon(ctx, true, control);
+        const actor = farmingActor(bot, ctl);
+        const out = [];
+        for (let i = 0; i < count; i++) {
+          const planted = await plantStalkCrop(actor, crop as "sugar_cane" | "bamboo", {
+            ...ctl,
+            ...safety,
+            ...(explicitSpot && i === 0 ? { spot: explicitSpot } : {}),
+            reserve,
+            searchRadius,
+            timeoutMs,
+          });
+          out.push(planted);
+        }
+        return out;
+      });
+      assertActive(ctx);
+      let plantedCount = 0;
+      const plantedSpots: number[][] = [];
+      for (const receipt of receipts) {
+        if (!receipt.verified || receipt.planted <= 0)
+          fail("stalk crop planting was not verified");
+        const at = pos(receipt.spot);
+        if (readBlock(home, skills, at) !== receipt.block)
+          fail(`stalk crop block verification failed at ${at.toString()}`);
+        const below = readBlock(home, skills, at.offset(0, -1, 0));
+        if (!below || !/^(sand|dirt|grass_block|coarse_dirt|mud|red_sand|farmland|podzol|rooted_dirt|moss_block)$/.test(below))
+          fail(`stalk crop support verification failed at ${at.toString()}`);
+        plantedCount += receipt.planted;
+        plantedSpots.push([at.x, at.y, at.z]);
+      }
+      const after = inventory.requireObserve(
+        ctx,
+        [[item], ...Object.keys(before.counts), ...Object.keys(ctx.initialState.inventory ?? {})],
+        "inventory observation unavailable after stalk crop planting",
+      );
+      const delta = inventoryDiff(before.counts, after.counts);
+      const consumedObserved = receipts.some((r) =>
+        Object.entries(r.consumed).some(([name, qty]) => countOf(delta, name) <= -qty),
+      );
+      if (!consumedObserved) fail("stalk crop planting had no matching inventory consumption");
+      return {
+        receipt: "block_placed",
+        evidence: {
+          operation: "plant_stalks",
+          crop,
+          planted: plantedCount,
+          spots: plantedSpots.map((p) => p.join(",")),
+          elapsed_ms: receipts.reduce((sum, r) => sum + Math.round(r.elapsedMs), 0),
+        },
+        deltas: { inventory: delta },
+      };
+    }
+    const radius = clamp(Math.floor(numberParam(params, "radius", 16) ?? 16), 2, 48);
+    const limit = clamp(Math.floor(numberParam(params, "limit", 8) ?? 8), 1, 16);
+    const replant = booleanParam(params, "replant", true);
+    const receipt = await farmingRun(ctx, bot, "dig", "harvest-stalks", async (control) => {
+      const { control: ctl, safety } = farmingCommon(ctx, true, control);
+      return harvestStalkCrop(farmingActor(bot, ctl), crop as "sugar_cane" | "bamboo", {
+        ...ctl,
+        ...safety,
+        radius,
+        limit,
+        replant,
+        timeoutMs,
+      });
+    });
+    assertActive(ctx);
+    if (!receipt.verified || receipt.harvested <= 0 || receipt.gained <= 0)
+      fail("stalk crop harvest was not verified");
+    const after = inventory.requireObserve(
+      ctx,
+      [[item], ...Object.keys(before.counts), ...Object.keys(ctx.initialState.inventory ?? {})],
+      "inventory observation unavailable after stalk crop harvest",
+    );
+    const delta = inventoryDiff(before.counts, after.counts);
+    const gained = countOf(delta, item);
+    if (gained <= 0) fail("stalk crop harvest had no matching inventory delta");
+    return {
+      receipt: "inventory_delta",
+      evidence: {
+        operation: "harvest_stalks",
+        crop,
+        harvested: receipt.harvested,
+        gained,
+        replanted: receipt.replanted,
+        stalks: receipt.stalks.length,
+        elapsed_ms: Math.round(receipt.elapsedMs),
+      },
+      deltas: { inventory: delta },
+    };
+  });
+
+  const farmPlanHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
+    const bot = getBot(home, skills);
+    if (!bot) fail("bot unavailable for farm planning");
+    const observation = inventory.observe(ctx, [
+      ...Object.keys(ctx.initialState.inventory ?? {}),
+    ]);
+    if (!observation) fail("inventory observation unavailable for farm planning");
+    const stock = observation.counts;
+    const tools: Record<string, boolean> = {};
+    for (const tool of [
+      "wooden_hoe",
+      "stone_hoe",
+      "iron_hoe",
+      "diamond_hoe",
+      "netherite_hoe",
+      "hoe",
+      "bucket",
+      "water_bucket",
+      "shears",
+      "fishing_rod",
+      "wooden_axe",
+      "stone_axe",
+      "iron_axe",
+      "diamond_axe",
+      "netherite_axe",
+      "bow",
+    ])
+      if ((stock[tool] ?? 0) > 0) tools[tool] = true;
+    const version =
+      paramString(params, "version") ??
+      (typeof (bot as any).version === "string"
+        ? (bot as any).version
+        : CURRENT_VERSION);
+    const buildZone = homeZoneBox(skills, "build");
+    const travelZone = homeZoneBox(skills, "travel");
+    const registry = (bot as any).registry;
+    let waterPositions: Vec3[] = [];
+    const waterIds = [
+      registry?.blocksByName?.water?.id,
+      registry?.blocksByName?.flowing_water?.id,
+    ].filter((id): id is number => typeof id === "number");
+    if (waterIds.length && typeof (bot as any).findBlocks === "function") {
+      try {
+        const origin = botPosition(home, skills);
+        if (origin) {
+          const found = (bot as any).findBlocks({
+            matching: waterIds,
+            point: origin,
+            maxDistance: 24,
+            count: 64,
+          });
+          if (Array.isArray(found)) waterPositions = found as Vec3[];
+        }
+      } catch {}
+    }
+    const animals: Record<string, number> = {};
+    const entities = entityValues(bot);
+    if (entities) {
+      for (const raw of entities) {
+        const e = raw as { name?: string; isValid?: boolean };
+        if (!e || e.isValid === false) continue;
+        if (
+          e.name &&
+          ["cow", "sheep", "pig", "chicken", "rabbit", "goat", "mooshroom", "horse", "donkey", "llama"].includes(
+            e.name,
+          )
+        )
+          animals[e.name] = (animals[e.name] ?? 0) + 1;
+      }
+    }
+    let light: number | undefined;
+    const posNow = botPosition(home, skills);
+    if (posNow) {
+      const block = (bot as any).blockAt?.(posNow.offset(0, 1, 0), false);
+      if (typeof block?.light === "number") light = block.light;
+    }
+    const plan = planRenewableFarms({
+      version,
+      stock,
+      tools,
+      ...(light !== undefined ? { light } : {}),
+      ...(buildZone ? { zone: buildZone } : {}),
+      authorized: !!buildZone || !!travelZone,
+      safe: (() => {
+        if (home.halted === true) return false;
+        try {
+          return typeof skills.threat === "function" ? !skills.threat() : true;
+        } catch {
+          return false;
+        }
+      })(),
+      ...(waterPositions.length
+        ? {
+            water: {
+              count: waterPositions.length,
+              present: true,
+              adjacent: false,
+              source: true,
+            },
+            shore: {
+              present: true,
+              safe: true,
+              authorized: true,
+            },
+          }
+        : {}),
+      ...(Object.keys(animals).length ? { animals } : {}),
+      ...(registry
+        ? {
+            registry: {
+              ...(registry.itemsByName ? { itemsByName: registry.itemsByName } : {}),
+              ...(registry.blocksByName ? { blocksByName: registry.blocksByName } : {}),
+            },
+          }
+        : {}),
+    });
+    return {
+      receipt: "farm_plan_ready",
+      evidence: {
+        operation: "plan_renewable_farms",
+        version: plan.version,
+        version_known: plan.versionKnown,
+        registry_checked: plan.registryChecked,
+        authorized: plan.authorized,
+        feasible_count: plan.feasible.length,
+        unavailable_count: plan.unavailable.length,
+        feasible: plan.feasible.slice(0, 16),
+        unavailable: plan.unavailable.slice(0, 16),
+        best: plan.best ?? "none",
+      },
+    };
+  });
+
   const buildStarterStepHandler = wrap(async (params, ctx): Promise<SkillCapabilityResult> => {
     const execState = stateFor(ctx);
     if (typeof home.run !== "function")
@@ -3295,6 +4302,14 @@ export function createHomesteadSkillAdapter(
     ["inspect", inspectHandler],
     ["survey", surveyHandler],
     ["recover_drops", recoverDropsHandler],
+    ["water_pickup", waterPickupHandler],
+    ["fish", fishingHandler],
+    ["breed_animals", breedAnimalsHandler],
+    ["shear_animals", shearSheepHandler],
+    ["replant_saplings", replantSaplingsHandler],
+    ["sweet_berries", sweetBerriesHandler],
+    ["stalk_crop", stalkCropHandler],
+    ["farm_plan", farmPlanHandler],
     ["build_starter_step", buildStarterStepHandler],
   ]);
 

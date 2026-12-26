@@ -24,7 +24,11 @@ flowchart TD
 - `mining.ts`, `route-ore.ts`, `mine-risk.ts`, `ore-pickup.ts`, `cave-survey.ts`, `expedition.ts`, `scouting.ts` implement route geometry, terrain checks, actual yield observation and resource trips.
 - `house*.ts`, `rebuild.ts`, `estate.ts`, `smithy.ts` handle imported blueprints, material accounting, safe block placement, construction journals, scaffolding, and procedural builds.
 - `courtesy.ts`, `chat-memory.ts`, `night-policy.ts` combine address detection, short-message aggregation, memory, model replies, and requests to preserve night.
-- `servers/` contains server-specific mechanics. `village*.ts` provides experimental multi-bot coordination tools. `service.ts`, `cli.ts`, and the local panel are retained laboratory entry points for the earlier bounded-job service.
+- `recipes.ts`, `stations.ts`, `farming.ts`, `water-pickup.ts` provide versioned recipe/acquisition planning, bounded station windows (stonecutter/smithing/brewing), renewable food/farm executors and water-capable drop recovery.
+- `skill-library.ts`, `skill-executor.ts`, `skill-adapter.ts`, `skill-runner.ts` provide data-only verified skills, deterministic capability execution, Homestead/station/farming/water adapters, receipt verification and the runner/live `skill` entry point (model-planned or live control).
+- `supervisor.ts` provides single-owner control leases/epochs; `reflex.ts` adds projectile/shield/fall/water/lava/drowning reflexes integrated with guard.
+- `team.ts`, `team-knowledge.ts`, `team-chat.ts`, `team-runtime.ts`, `team-agent.ts` provide durable multi-bot plans/leases/reservations/transfers, provenance-aware shared knowledge, multi-party chat arbitration and an independent Mineflayer team-agent adapter. `village*.ts` remains the experimental legacy multi-bot starting point.
+- `servers/` contains server-specific mechanics. `service.ts`, `cli.ts`, and the local panel are retained laboratory entry points for the earlier bounded-job service.
 
 ## State and recovery
 
@@ -36,4 +40,4 @@ After an interrupted action, compare actual blocks or inventory against the save
 
 ## Verification boundaries
 
-Unit tests exercise path rules, mission and chat validation, recipe accounting, building states, interrupted transactions, mining yield, safety decisions, and experimental coordination. Local simulation fixtures exercise real Minecraft mechanics separately. A multiplayer server can have different permissions, plugin menus, and world generation; use a compatible adapter and verify behavior in that environment.
+Unit tests exercise path rules, mission and chat validation, recipe accounting, building states, interrupted transactions, mining yield, safety decisions, verified skills/stations/water/farming, and multi-bot coordination. Local simulation and live-client labs exercise real Minecraft mechanics separately, including paired plugin comparisons (`lab/reuse-check`), located station windows (`lab/station-check`), natural-generation homestead smoke/long runs (`lab/natural-check`) and three-client team collaboration (`lab/multi-bot-check`). A multiplayer server can have different permissions, plugin menus, and world generation; use a compatible adapter and verify behavior in that environment.

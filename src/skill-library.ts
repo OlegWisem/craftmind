@@ -10,7 +10,7 @@
 
 export const SKILL_SCHEMA_VERSION = 1 as const;
 export const SUPPORTED_SKILL_VERSIONS = [1] as const;
-export const DEFAULT_SKILL_INDEX_MAX_CHARS = 1600;
+export const DEFAULT_SKILL_INDEX_MAX_CHARS = 3200;
 
 export type SkillParamScalar = string | number | boolean | null;
 export type SkillParams = Record<string, SkillParamScalar | SkillParamScalar[]>;
@@ -186,6 +186,8 @@ export interface SkillIndexOptions {
   maxChars?: number;
   maxSkills?: number;
   tags?: string[];
+  /** Compact model-facing lines (id, version, capability chain and first tag). */
+  compact?: boolean;
 }
 
 export interface SkillListOptions {
@@ -273,6 +275,20 @@ export const CRAFTMIND_CAPABILITIES: Readonly<Record<string, string>> =
     plant: "Plant a seed or sapling on verified farmland or soil",
     harvest: "Harvest a mature crop or farm product",
     recover_grave: "Recover verified own drops or an authorized grave",
+    water_pickup:
+      "Recover dropped items in or near water using a safe dry, wade, swim, boat or owned temporary bridge route",
+    fish: "Catch fish from a safe authorized shore with a fishing rod and verified inventory delta",
+    breed_animals:
+      "Feed two adult animals and verify food consumption plus offspring or observed breeding",
+    shear_animals: "Shear an adult sheep with shears and verify wool gain",
+    replant_saplings:
+      "Plant carried sapling species on safe authorized soil while preserving a reserve",
+    sweet_berries:
+      "Plant or harvest sweet berry bushes with verified block and inventory evidence",
+    stalk_crop:
+      "Plant or harvest sugar cane or bamboo stalks with verified blocks and inventory deltas",
+    farm_plan:
+      "Evaluate renewable farm families from observed stock, tools, blocks, water and authorization",
   });
 
 const ID_PATTERN = /^[a-z][a-z0-9_]{1,63}$/;
@@ -1672,10 +1688,16 @@ export class SkillRegistry {
     const sliced = definitions.slice(0, maxSkills);
     const hidden = definitions.length - sliced.length;
     const header = `SKILLS v${SKILL_SCHEMA_VERSION} (${definitions.length})`;
-    const lines = sliced.map(
-      (definition) =>
-        `- ${definition.id}@${definition.version} ${definition.title} [${definition.tags.slice(0, 5).join(",")}] :: ${definition.goal} | ${definition.steps.map((step) => step.capability).join(">")}`,
-    );
+    const lines = sliced.map((definition) => {
+      const capabilities = definition.steps
+        .map((step) => step.capability)
+        .join(">");
+      if (options.compact) {
+        const tag = definition.tags[0] ? ` #${definition.tags[0]}` : "";
+        return `- ${definition.id}@${definition.version} ${capabilities}${tag}`;
+      }
+      return `- ${definition.id}@${definition.version} ${definition.title} [${definition.tags.slice(0, 5).join(",")}] :: ${definition.goal} | ${capabilities}`;
+    });
     return packBoundedLines(header, lines, hidden, maxChars);
   }
 
@@ -2156,7 +2178,6 @@ const builtinSkillList: SkillDefinition[] = [
           input: "stone",
           output: "stone_slab",
           count: 2,
-          recipeIndex: 0,
         },
         verify:
           "stonecutter window receipt confirms input consumption and at least two stone_slab outputs",
@@ -2460,6 +2481,309 @@ const builtinSkillList: SkillDefinition[] = [
     dependsOn: ["craft_basic_tools", "place_crafting_table"],
     safety:
       "Never place blocks inside protected land or where they block the only exit.",
+  },
+  {
+    id: "water_recovery",
+    version: 1,
+    title: "Recover dropped items in or near water",
+    description:
+      "Plan a safe dry, wade, swim, boat or permitted temporary bridge route to dropped items in water, verify inventory gain and remove owned bridge blocks.",
+    goal: "recover dropped items water shore swim bridge pickup",
+    tags: ["recover", "drops", "pickup", "water", "swim", "bridge", "death"],
+    preconditions: [
+      { kind: "health", min: 6 },
+      { kind: "food", min: 6 },
+    ],
+    steps: [
+      {
+        capability: "water_pickup",
+        params: { radius: 8, maxDepth: 4, allowBridge: true, allowSwim: true },
+        verify:
+          "current, depth, breath and dry exit were checked; inventory increased and owned bridge blocks were removed",
+        receipt: "inventory_delta",
+      },
+    ],
+    effects: [
+      {
+        kind: "state",
+        description:
+          "Eligible water drops are collected with verified inventory deltas; unsafe or unreachable drops are reported",
+      },
+    ],
+    verification:
+      "Positive inventory delta confirms pickup; temporary bridge placements are verified and removed or cleanup is reported as failed.",
+    dependsOn: [],
+    safety:
+      "Never enter lava, blind currents or water without a dry exit and breath budget; temporary bridges require authorization and are removed after use.",
+  },
+  {
+    id: "assess_farms",
+    version: 1,
+    title: "Assess renewable farm options",
+    description:
+      "Evaluate observed stock, tools, blocks, water, animals and authorization to rank feasible renewable food and material farms.",
+    goal: "assess renewable farms food timber animals fishing",
+    tags: ["farm", "food", "renewable", "planning", "animals", "fishing"],
+    preconditions: [{ kind: "zone", zone: "build" }],
+    steps: [
+      {
+        capability: "farm_plan",
+        verify:
+          "farm options are ranked from observed facts with unavailable families and reasons reported honestly",
+        receipt: "farm_plan_ready",
+      },
+    ],
+    effects: [
+      {
+        kind: "state",
+        description: "Renewable farm feasibility and prerequisites are reported without world edits",
+      },
+    ],
+    verification:
+      "The planner output includes version, registry/authorization flags and feasible/unavailable family lists.",
+    dependsOn: [],
+    safety:
+      "Missing observations remain unavailable; never assume water, light, soil, animals or tools that were not observed.",
+  },
+  {
+    id: "breed_livestock",
+    version: 1,
+    title: "Breed two adult animals",
+    description:
+      "Select two adult breedable animals, feed the species food and verify consumption plus offspring or breeding evidence.",
+    goal: "breed animals livestock food renewable",
+    tags: ["farm", "animals", "breed", "food", "renewable"],
+    preconditions: [
+      { kind: "health", min: 6 },
+      { kind: "food", min: 6 },
+    ],
+    steps: [
+      {
+        capability: "breed_animals",
+        params: { radius: 16 },
+        verify:
+          "two adult animals consumed the species food and birth/love/XP evidence was observed",
+        receipt: "breeding_verified",
+      },
+    ],
+    effects: [
+      {
+        kind: "state",
+        description: "A breeding pair is fed and an offspring or breeding observation is verified",
+      },
+    ],
+    verification:
+      "Food consumption plus offspring entity, love metadata, XP event or configured observation confirms success.",
+    dependsOn: [],
+    safety:
+      "Avoid breeding near threats or while hungry; keep breeding stock and never chase animals into hazards.",
+  },
+  {
+    id: "fish_food",
+    version: 1,
+    title: "Catch fish from a safe shore",
+    description:
+      "Cast a fishing rod from a safe authorized shore, wait boundedly for a bite and verify the caught item in inventory.",
+    goal: "fish food fishing rod shore catch",
+    tags: ["food", "fish", "fishing", "shore", "water", "renewable"],
+    preconditions: [
+      { kind: "inventory", item: "fishing_rod", count: 1 },
+      { kind: "health", min: 6 },
+      { kind: "food", min: 4 },
+    ],
+    steps: [
+      {
+        capability: "fish",
+        params: { count: 1, searchRadius: 24, castTimeoutMs: 30000 },
+        verify:
+          "a safe shore and water were verified, rod was cleaned up and the caught item increased in inventory",
+        receipt: "inventory_delta",
+      },
+    ],
+    effects: [
+      {
+        kind: "state",
+        description: "One or more fish/treasure items are caught with a verified inventory delta",
+      },
+    ],
+    verification:
+      "Caught item count is confirmed by the post-cast inventory delta and rod/controls are released.",
+    dependsOn: [],
+    safety:
+      "Only fish from safe authorized shores; stop on threats, low health, timeout or missing water.",
+  },
+  {
+    id: "harvest_berries",
+    version: 1,
+    title: "Harvest sweet berry bushes",
+    description:
+      "Harvest mature sweet berry bushes safely and confirm sweet berries increased in inventory.",
+    goal: "harvest sweet berries farm food",
+    tags: ["farm", "berries", "sweet_berries", "food", "harvest", "renewable"],
+    preconditions: [
+      { kind: "health", min: 4 },
+      { kind: "food", min: 4 },
+    ],
+    steps: [
+      {
+        capability: "sweet_berries",
+        params: { action: "harvest", radius: 16, limit: 4 },
+        verify:
+          "mature authorized bushes were harvested, bush state was observed and sweet_berries increased",
+        receipt: "inventory_delta",
+      },
+    ],
+    effects: [
+      {
+        kind: "state",
+        description: "Sweet berries are collected from mature bushes with verified inventory gain",
+      },
+    ],
+    verification:
+      "Sweet berry inventory delta is positive and harvested bush evidence is returned.",
+    dependsOn: [],
+    safety:
+      "Avoid touching berry bushes through hazards; stop on threats or when no mature authorized bush exists.",
+  },
+  {
+    id: "harvest_stalks",
+    version: 1,
+    title: "Harvest sugar cane or bamboo",
+    description:
+      "Harvest mature sugar cane or bamboo stalks and optionally replant the base with verified inventory accounting.",
+    goal: "harvest sugar cane bamboo stalks farm food material",
+    tags: ["farm", "sugar_cane", "bamboo", "harvest", "renewable"],
+    preconditions: [{ kind: "zone", zone: "build" }],
+    steps: [
+      {
+        capability: "stalk_crop",
+        params: {
+          crop: "sugar_cane",
+          action: "harvest",
+          radius: 16,
+          limit: 8,
+          replant: true,
+        },
+        verify:
+          "mature authorized stalks were harvested, optional replanting was verified and inventory increased",
+        receipt: "inventory_delta",
+      },
+    ],
+    effects: [
+      {
+        kind: "state",
+        description: "Stalk crop yield is verified and bases are replanted when requested",
+      },
+    ],
+    verification:
+      "Stalk harvest receipt plus positive crop inventory delta confirms yield; replanting checks block state.",
+    dependsOn: [],
+    safety:
+      "Keep authorized support blocks and water adjacency; do not break protected crops or strand drops.",
+  },
+  {
+    id: "plant_stalks",
+    version: 1,
+    title: "Plant sugar cane or bamboo",
+    description:
+      "Plant one carried sugar cane or bamboo item on a verified safe support with required water adjacency.",
+    goal: "plant sugar cane bamboo farm renewable",
+    tags: ["farm", "sugar_cane", "bamboo", "plant", "renewable"],
+    preconditions: [{ kind: "zone", zone: "build" }],
+    steps: [
+      {
+        capability: "stalk_crop",
+        params: {
+          crop: "sugar_cane",
+          action: "plant",
+          count: 1,
+          reserve: 1,
+          searchRadius: 12,
+        },
+        verify:
+          "an authorized support/water-adjacent spot received the stalk block and one carried item was consumed",
+        receipt: "block_placed",
+      },
+    ],
+    effects: [
+      {
+        kind: "world",
+        block: "sugar_cane",
+        description: "A sugar cane stalk is planted on verified soil beside water",
+      },
+    ],
+    verification:
+      "Placed block and support/water conditions are re-read and inventory consumption matches.",
+    dependsOn: [],
+    safety:
+      "Keep a planting reserve and never place on unauthorized, unstable or unwatered blocks.",
+  },
+  {
+    id: "replant_saplings",
+    version: 1,
+    title: "Replant carried tree saplings",
+    description:
+      "Plant carried tree saplings on verified soil with headroom and light while keeping a sapling reserve.",
+    goal: "plant replant saplings timber tree farm wood renewable",
+    tags: ["farm", "timber", "sapling", "tree", "plant", "renewable"],
+    preconditions: [{ kind: "zone", zone: "build" }],
+    steps: [
+      {
+        capability: "replant_saplings",
+        params: { count: 1, reserve: 1, searchRadius: 12 },
+        verify:
+          "a carried sapling was placed on authorized soil with headroom/light and inventory decreased",
+        receipt: "block_placed",
+      },
+    ],
+    effects: [
+      {
+        kind: "world",
+        block: "sapling",
+        description: "A tree sapling is planted for a renewable timber cycle",
+      },
+    ],
+    verification:
+      "Placed sapling block matches the species and consumed inventory item was observed.",
+    dependsOn: [],
+    safety:
+      "Keep at least one sapling per species and avoid planting where trees block exits or protected structures.",
+  },
+  {
+    id: "shear_sheep",
+    version: 1,
+    title: "Shear an adult sheep",
+    description:
+      "Approach an adult unsheared sheep with shears and verify wool inventory gain plus sheared state.",
+    goal: "shear sheep wool farm animal renewable",
+    tags: ["farm", "sheep", "wool", "shear", "animal", "renewable"],
+    preconditions: [
+      { kind: "inventory", item: "shears", count: 1 },
+      { kind: "health", min: 4 },
+      { kind: "food", min: 4 },
+    ],
+    steps: [
+      {
+        capability: "shear_animals",
+        params: { radius: 16 },
+        verify:
+          "an adult unsheared sheep was sheared and wool inventory increased with sheared evidence",
+        receipt: "inventory_delta",
+      },
+    ],
+    effects: [
+      {
+        kind: "inventory",
+        item: "white_wool",
+        delta: 1,
+        description: "Wool is collected from a sheared sheep",
+      },
+    ],
+    verification:
+      "Positive wool inventory delta and sheep sheared evidence confirm the shearing.",
+    dependsOn: [],
+    safety:
+      "Approach only safe authorized sheep; preserve shears and stop on threats or missing animals.",
   },
 ];
 

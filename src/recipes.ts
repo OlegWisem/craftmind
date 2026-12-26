@@ -236,7 +236,7 @@ const LIMITATIONS = [
   "Brewing planning uses an explicit common potion chain over generic potion items plus virtual water_bottle/awkward_potion plan keys, because minecraft-data does not expose potion contents/components. Blaze powder is modeled as brewing fuel (20 brewing operations per powder; combining up to three bottles per operation is not modeled).",
   "Raw-source metadata (mob drops, loot, trades) is provenance only; it does not plan combat, shearing, looting chests, villager trading, or guarantee drop rates. Items with recipes are only treated as raw when their option permits it or they are explicitly in the raw-source raw set.",
   "Fuel comes from explicit common-fuel tables. Furnace fuel is aggregated across smelt steps and brewing fuel across brew steps; fuel is taken from stock first, then left as a raw need or planned from allowed ingredients when possible. Furnace fuel itself is not recursively crafted.",
-  "Execution limitation: the Skills executor currently performs craft and smelt steps only. Stonecutter, smithing and brewing steps are planning metadata and require station interaction not implemented by this module.",
+  "Execution is separated from planning: this module returns recipe/acquisition steps; Skills executes craft/smelt, while stonecutter, smithing and brewing execute through src/stations.ts and the verified skill adapter. Station execution still requires a real reachable station window, carried inputs/fuel and explicit or auto-discoverable stonecutter recipe selection.",
 ];
 
 const WOOL_COLORS = [

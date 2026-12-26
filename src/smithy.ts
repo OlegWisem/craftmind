@@ -2,7 +2,12 @@ import pf from "mineflayer-pathfinder";
 import { setTimeout as delay } from "node:timers/promises";
 import { Vec3 } from "vec3";
 import { xyz, type Point, type Box, pos, inside, air } from "./world.ts";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
 import { permitted, soil, type Land } from "./land.ts";
 import { bill } from "./estate.ts";
 import { createHash } from "node:crypto";
@@ -362,36 +367,51 @@ export function works(
   verify();
   if (!saved) save();
   const remove = async () => {
-    const q = temporary.at(-1)!;
-    const v = pos(q),
-      b = sk.b;
-    const valid = () =>
-      ["dirt", "grass_block"].includes(sk.read(v) ?? "") &&
-      permitted(zones, v, "estate");
-    if (!valid()) throw Error("temporary block changed " + v);
-    const goal = new pf.goals.GoalLookAtBlock(v, b.world, { reach: 4 });
-    const end = goal.isEnd.bind(goal);
-    goal.isEnd = (n) => (n.x !== v.x || n.z !== v.z || n.y <= v.y) && end(n);
-    await sk.go(goal);
-    const feet = b.entity.position.floored();
-    const block = b.blockAt(v);
-    if (
-      !block ||
-      !valid() ||
-      (feet.x === v.x && feet.z === v.z && feet.y > v.y) ||
-      !b.canDigBlock(block)
-    )
-      throw Error("unsafe scaffold removal " + v);
-    const tool = b.pathfinder.bestHarvestTool(block);
-    if (tool) await b.equip(tool, "hand");
-    sk.check();
-    if (!valid()) throw Error("scaffold changed");
-    await b.dig(block, true, "raycast");
-    await delay(150);
-    if (!air(sk.read(v))) throw Error("temporary block remains");
-    temporary.pop();
-    expected.delete(String(q));
-    save();
+    return await withControlLease(
+      sk.b,
+      sk.supervisor ?? supervisorForBot(sk.b),
+      async (lease) => {
+        const q = temporary.at(-1)!;
+        const v = pos(q),
+          b = sk.b;
+        const valid = () =>
+          ["dirt", "grass_block"].includes(sk.read(v) ?? "") &&
+          permitted(zones, v, "estate");
+        if (!valid()) throw Error("temporary block changed " + v);
+        const goal = new pf.goals.GoalLookAtBlock(v, b.world, { reach: 4 });
+        const end = goal.isEnd.bind(goal);
+        goal.isEnd = (n) => (n.x !== v.x || n.z !== v.z || n.y <= v.y) && end(n);
+        await runControlAction(b, () => sk.go(goal), { cleanup: "control" });
+        const feet = b.entity.position.floored();
+        const block = b.blockAt(v);
+        if (
+          !block ||
+          !valid() ||
+          (feet.x === v.x && feet.z === v.z && feet.y > v.y) ||
+          !b.canDigBlock(block)
+        )
+          throw Error("unsafe scaffold removal " + v);
+        const tool = b.pathfinder.bestHarvestTool(block);
+        if (tool)
+          await runControlAction(b, () => b.equip(tool, "hand"), {
+            cleanup: "use",
+          });
+        sk.check();
+        lease?.check();
+        if (!valid()) throw Error("scaffold changed");
+        await runControlAction(
+          b,
+          () => b.dig(block, true, "raycast"),
+          { cleanup: "dig" },
+        );
+        await runControlAction(b, () => delay(150), { cleanup: "dig" });
+        if (!air(sk.read(v))) throw Error("temporary block remains");
+        temporary.pop();
+        expected.delete(String(q));
+        save();
+      },
+      { category: "dig", label: "smithy-remove" },
+    );
   };
   const failures = new Map<number, number>();
   const todo = () =>
@@ -446,7 +466,12 @@ export function works(
       next: candidates()[0],
     }),
     async step() {
+      return await withControlLease(
+        sk.b,
+        sk.supervisor ?? supervisorForBot(sk.b),
+        async (lease) => {
       sk.check();
+      lease?.check();
       if (built.size === plan.length) {
         if (temporary.length) {
           await remove();
@@ -536,21 +561,34 @@ export function works(
           ) {
             const b = sk.b,
               below = b.blockAt(v.offset(0, -1, 0))!;
-            await b.equip(b.registry.itemsByName.dirt.id, "hand");
-            await b.lookAt(v.offset(0.5, 0, 0.5), true);
+            await runControlAction(
+              b,
+              () => b.equip(b.registry.itemsByName.dirt.id, "hand"),
+              { cleanup: "use" },
+            );
+            await runControlAction(
+              b,
+              () => b.lookAt(v.offset(0.5, 0, 0.5), true),
+              { cleanup: "control" },
+            );
             sk.check();
+            lease?.check();
             b.setControlState("jump", true);
             try {
               for (let i = 0; i < 20 && b.entity.position.y < v.y + 1.01; i++)
-                await delay(25);
+                await runControlAction(b, () => delay(25), { cleanup: "control" });
               sk.check();
               if (b.entity.position.y < v.y + 1.01 || !air(sk.read(v)))
                 throw Error("jump interrupted");
-              await b.placeBlock(below, new Vec3(0, 1, 0));
+              await runControlAction(
+                b,
+                () => b.placeBlock(below, new Vec3(0, 1, 0)),
+                { cleanup: "use" },
+              );
             } finally {
               b.setControlState("jump", false);
             }
-            await delay(350);
+            await runControlAction(b, () => delay(350), { cleanup: "control" });
           } else await sk.place(v, "dirt");
           if (sk.read(v) !== "dirt") throw Error("scaffold rejected");
           temporary.push(q);
@@ -575,7 +613,10 @@ export function works(
         sk.z.build = precinct(pos(origin));
         try {
           await sk.place(p, c.name);
+          lease?.check();
         } catch (e) {
+          if (e instanceof Error && e.name === "ControlStaleError") throw e;
+          lease?.check();
           sk.check();
           if (!air(sk.read(p))) throw e;
           failures.set(c.i, (failures.get(c.i) ?? 0) + 1);
@@ -592,6 +633,9 @@ export function works(
       } finally {
         sk.z.build = previous;
       }
+        },
+        { category: "use", label: "smithy-step" },
+      );
     },
   };
 }

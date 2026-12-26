@@ -1,5 +1,11 @@
 import type { Bot } from "mineflayer";
 import type { Item } from "prismarine-item";
+import {
+  runWithControlLease,
+  supervisorForBot,
+  withControlLease,
+} from "./skills.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 
 // All guards, the workshop and manual commands share one Mineflayer client.
 // A second consume() cancels the first even if the first guard already closed.
@@ -46,12 +52,7 @@ function consumed(bot: Bot, food: Item, foodBefore: number, countBefore: number)
   return foodCount(bot, food.name) < countBefore;
 }
 
-export function eatOnce(bot: Bot, food: Item, ready: () => boolean = () => true) {
-  const other = meals.get(bot);
-  if (other) return other.done;
-  if (bot.food >= 20 || bot.health <= 0 || bot.currentWindow)
-    return Promise.resolve(false);
-
+function startMeal(bot: Bot, food: Item, ready: () => boolean) {
   let cancelled = false;
   let resolved = false;
   let using = false;
@@ -133,4 +134,30 @@ export function eatOnce(bot: Bot, food: Item, ready: () => boolean = () => true)
   })();
 
   return done;
+}
+
+export function eatOnce(
+  bot: Bot,
+  food: Item,
+  ready: () => boolean = () => true,
+  supervisor?: ControlSupervisor,
+): Promise<boolean> {
+  const other = meals.get(bot);
+  if (other) return other.done;
+  if (bot.food >= 20 || bot.health <= 0 || bot.currentWindow)
+    return Promise.resolve(false);
+  return withControlLease(
+    bot,
+    supervisor ?? supervisorForBot(bot),
+    async (lease) => {
+      const active = meals.get(bot);
+      if (active) return active.done;
+      if (bot.food >= 20 || bot.health <= 0 || bot.currentWindow) return false;
+      const done = startMeal(bot, food, ready);
+      return await runWithControlLease(bot, lease, () => done, {
+        cleanup: "eat",
+      });
+    },
+    { category: "use", label: "eat" },
+  );
 }

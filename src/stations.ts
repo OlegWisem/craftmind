@@ -107,9 +107,9 @@ export type StonecutterSelectContext = {
 export type StonecutterOptions = StationOptions & {
   /**
    * Zero-based container button index of the desired stonecutter recipe.
-   * 26.1 servers expose this through the stonecutter recipe list; Mineflayer
-   * does not maintain that list, so the caller must supply the index (or a
-   * selector callback) rather than guessing it from the output item name.
+   * When omitted (and no selectRecipe callback is supplied), the station
+   * probes bounded container button indices and selects the one whose result
+   * slot matches the requested output item.
    */
   recipeIndex?: number;
   /**
@@ -122,6 +122,16 @@ export type StonecutterOptions = StationOptions & {
     | number
     | void
     | Promise<number | void>;
+  /**
+   * Bounded wait for each automatically scanned recipe index to produce a
+   * server response. Defaults to min(200ms, actionTimeoutMs).
+   */
+  scanTimeoutMs?: number;
+  /**
+   * Highest container button index considered during automatic recipe
+   * discovery (inclusive). Default 255 (256 candidate indices).
+   */
+  scanMaxIndex?: number;
 };
 
 export type SmithingOptions = StationOptions;
@@ -154,7 +164,7 @@ export type PotionInfo = {
   rawPotionId?: string | number;
   variant?: string;
   readable: boolean;
-  source?: "component" | "nbt" | "resolver";
+  source?: "component" | "nbt" | "resolver" | "registry";
 };
 
 export type StationReceiptBase = {
@@ -289,11 +299,71 @@ const VIRTUAL_POTION_ITEMS: Record<
   water_bottle: { item: "potion", variant: "water" },
   awkward_potion: { item: "potion", variant: "awkward" },
 };
+// Authoritative 26.1 vanilla potion registry ids from the server distribution's
+// `--reports` registries.json (`minecraft:potion`, protocol ids 0..45). The
+// protocol sends `potion_contents.potionId` as a registry id and does not sync
+// the potion registry to clients, so numeric ids are version-gated here and
+// never guessed for unknown versions.
+const POTION_VARIANTS_26_1: Readonly<Record<number, string>> = Object.freeze({
+  0: "water",
+  1: "mundane",
+  2: "thick",
+  3: "awkward",
+  4: "night_vision",
+  5: "long_night_vision",
+  6: "invisibility",
+  7: "long_invisibility",
+  8: "leaping",
+  9: "long_leaping",
+  10: "strong_leaping",
+  11: "fire_resistance",
+  12: "long_fire_resistance",
+  13: "swiftness",
+  14: "long_swiftness",
+  15: "strong_swiftness",
+  16: "slowness",
+  17: "long_slowness",
+  18: "strong_slowness",
+  19: "turtle_master",
+  20: "long_turtle_master",
+  21: "strong_turtle_master",
+  22: "water_breathing",
+  23: "long_water_breathing",
+  24: "healing",
+  25: "strong_healing",
+  26: "harming",
+  27: "strong_harming",
+  28: "poison",
+  29: "long_poison",
+  30: "strong_poison",
+  31: "regeneration",
+  32: "long_regeneration",
+  33: "strong_regeneration",
+  34: "strength",
+  35: "long_strength",
+  36: "strong_strength",
+  37: "weakness",
+  38: "long_weakness",
+  39: "luck",
+  40: "slow_falling",
+  41: "long_slow_falling",
+  42: "wind_charged",
+  43: "weaving",
+  44: "oozing",
+  45: "infested",
+});
 const DEFAULT_OPEN_TIMEOUT_MS = 2500;
 const DEFAULT_ACTION_TIMEOUT_MS = 2500;
 const DEFAULT_BREW_TIMEOUT_MS = 30000;
 const DEFAULT_POLL_MS = 50;
 const DEFAULT_SETTLE_MS = 300;
+const DEFAULT_SCAN_TIMEOUT_MS = 200;
+const DEFAULT_SCAN_MAX_INDEX = 255;
+const MAX_SCAN_INDEX_LIMIT = 4095;
+const SCAN_END_IGNORED_LIMIT = 4;
+const SCAN_INITIAL_IGNORED_LIMIT = 16;
+const STONECUTTER_RECIPE_CACHE_LIMIT = 256;
+const STONECUTTER_RECIPE_CACHE = new Map<string, number>();
 const MAX_STONECUTTER_OUTPUT = 256;
 const MAX_BREWING_BOTTLES = 3;
 
@@ -1443,6 +1513,263 @@ async function sendContainerButton(
   host.control.check();
 }
 
+type StonecutterButtonObservation = {
+  responded: boolean;
+  closed?: boolean;
+  slot?: StationItem | null;
+  propertyIndex?: number;
+};
+
+function stonecutterResultFingerprint(
+  item: StationItem | null | undefined,
+): string {
+  if (!item) return "";
+  return [
+    itemName(item) ?? "",
+    itemCount(item),
+    item.metadata ?? 0,
+    normalizeComponentsSignature(item),
+  ].join("|");
+}
+
+async function observeStonecutterButtonClick(
+  host: ResolvedHost,
+  window: StationWindow,
+  tracker: PropertyTracker,
+  buttonIndex: number,
+  scanTimeoutMs: number,
+): Promise<StonecutterButtonObservation> {
+  const beforeFingerprint = stonecutterResultFingerprint(
+    window.slots[STONECUTTER_RESULT_SLOT],
+  );
+  const updatesBefore = tracker.updates();
+  tracker.clear(0);
+  await sendContainerButton(host, window, buttonIndex);
+  const deadline = phaseDeadline(host, scanTimeoutMs);
+  const mismatchGraceMs = Math.min(
+    scanTimeoutMs,
+    Math.max(host.pollMs * 4, 100),
+  );
+  let acceptedAt: number | undefined;
+  let mismatchObservedAt: number | undefined;
+  for (;;) {
+    host.control.check();
+    if (host.bot.currentWindow !== window)
+      return { responded: false, closed: true };
+    const slot = window.slots[STONECUTTER_RESULT_SLOT];
+    const fingerprint = stonecutterResultFingerprint(slot);
+    const slotChanged = fingerprint !== beforeFingerprint;
+    const progressChanged = tracker.updates() > updatesBefore;
+    const propertyIndex = tracker.get(0);
+    const matchingProgress =
+      progressChanged && propertyIndex === buttonIndex;
+    const mismatchingProgress =
+      progressChanged &&
+      propertyIndex !== undefined &&
+      propertyIndex !== buttonIndex;
+    const now = Date.now();
+    if (slotChanged) {
+      if (matchingProgress)
+        return { responded: true, slot, propertyIndex };
+      if (mismatchingProgress) {
+        // A late progress packet from the previous scanned index can land
+        // just after the current set_slot. Give the current index's progress
+        // packet a short bounded grace period before reporting a mismatch.
+        if (mismatchObservedAt === undefined) mismatchObservedAt = now;
+        if (now - mismatchObservedAt >= mismatchGraceMs)
+          return { responded: true, slot, propertyIndex };
+      } else {
+        return { responded: true, slot, propertyIndex: undefined };
+      }
+    } else if (matchingProgress && itemName(slot)) {
+      // A server normally sends set_slot before the progress update. Wait
+      // one poll after a progress-only acknowledgement in case the slot sync
+      // arrives in the same tick.
+      if (acceptedAt !== undefined)
+        return { responded: true, slot, propertyIndex };
+      acceptedAt = now;
+    }
+    if (now >= deadline) {
+      if (matchingProgress)
+        return { responded: true, slot, propertyIndex };
+      if (
+        slotChanged &&
+        mismatchingProgress &&
+        mismatchObservedAt !== undefined &&
+        now - mismatchObservedAt >= mismatchGraceMs
+      )
+        return { responded: true, slot, propertyIndex };
+      return { responded: false };
+    }
+    await pause(Math.min(host.pollMs, Math.max(1, deadline - now)), host.control);
+  }
+}
+
+function stonecutterRecipeCacheKey(
+  version: unknown,
+  inputItem: string,
+  outputItem: string,
+): string | undefined {
+  const normalized = normalizeMinecraftVersion(version);
+  if (!normalized) return undefined;
+  return `${normalized}\u0000${inputItem}\u0000${outputItem}`;
+}
+
+function rememberStonecutterRecipe(key: string, index: number): void {
+  if (!STONECUTTER_RECIPE_CACHE.has(key) &&
+    STONECUTTER_RECIPE_CACHE.size >= STONECUTTER_RECIPE_CACHE_LIMIT) {
+    const oldest = STONECUTTER_RECIPE_CACHE.keys().next();
+    if (!oldest.done) STONECUTTER_RECIPE_CACHE.delete(oldest.value);
+  }
+  STONECUTTER_RECIPE_CACHE.set(key, index);
+}
+
+function stonecutterScanClosedError(
+  inputItem: string,
+  outputItem: string,
+  index: number,
+): StationError {
+  return new StationError(
+    "window_unavailable",
+    `stonecutter window closed while scanning recipe index ${index}`,
+    {
+      station: "stonecutter",
+      stage: "stonecutter_recipe_scan",
+      reason: "window_closed_during_recipe_scan",
+      inputItem,
+      outputItem,
+      index,
+    },
+  );
+}
+
+async function discoverStonecutterRecipe(
+  host: ResolvedHost,
+  window: StationWindow,
+  tracker: PropertyTracker,
+  inputItem: string,
+  outputItem: string,
+  scanTimeoutMs: number,
+  scanMaxIndex: number,
+): Promise<{ index: number; item: StationItem }> {
+  const checkScanDeadline = () => {
+    if (
+      host.overallDeadline !== undefined &&
+      Date.now() >= host.overallDeadline
+    )
+      throw new StationError(
+        "timeout",
+        "stonecutter recipe scan exceeded the overall station timeout",
+        {
+          station: "stonecutter",
+          stage: "stonecutter_recipe_scan",
+          inputItem,
+          outputItem,
+        },
+      );
+  };
+  const cacheKey = stonecutterRecipeCacheKey(
+    host.bot.version,
+    inputItem,
+    outputItem,
+  );
+  if (cacheKey) {
+    const cached = STONECUTTER_RECIPE_CACHE.get(cacheKey);
+    if (cached !== undefined) {
+      host.control.check();
+      checkScanDeadline();
+      const observation = await observeStonecutterButtonClick(
+        host,
+        window,
+        tracker,
+        cached,
+        scanTimeoutMs,
+      );
+      if (observation.closed)
+        throw stonecutterScanClosedError(inputItem, outputItem, cached);
+      if (observation.responded) {
+        const propertyMatches =
+          observation.propertyIndex === undefined ||
+          observation.propertyIndex === cached;
+        if (propertyMatches) {
+          const name = itemName(observation.slot);
+          if (name === outputItem && itemCount(observation.slot) > 0)
+            return { index: cached, item: observation.slot! };
+        }
+        STONECUTTER_RECIPE_CACHE.delete(cacheKey);
+      } else {
+        STONECUTTER_RECIPE_CACHE.delete(cacheKey);
+        checkScanDeadline();
+      }
+    }
+  }
+
+  let ignoredRun = 0;
+  let respondedOnce = false;
+  let scanned = 0;
+  const observed: string[] = [];
+  for (let index = 0; index <= scanMaxIndex; index++) {
+    host.control.check();
+    checkScanDeadline();
+    scanned++;
+    const observation = await observeStonecutterButtonClick(
+      host,
+      window,
+      tracker,
+      index,
+      scanTimeoutMs,
+    );
+    if (observation.closed)
+      throw stonecutterScanClosedError(inputItem, outputItem, index);
+    if (!observation.responded) {
+      checkScanDeadline();
+      ignoredRun++;
+      const limit = respondedOnce ? SCAN_END_IGNORED_LIMIT : SCAN_INITIAL_IGNORED_LIMIT;
+      if (ignoredRun >= limit) break;
+      continue;
+    }
+    respondedOnce = true;
+    ignoredRun = 0;
+    if (
+      observation.propertyIndex !== undefined &&
+      observation.propertyIndex !== index
+    )
+      throw new StationError(
+        "output_unverified",
+        `stonecutter selected recipe property is ${observation.propertyIndex}, expected ${index}`,
+        {
+          station: "stonecutter",
+          stage: "stonecutter_recipe_scan",
+          inputItem,
+          outputItem,
+          expectedRecipeIndex: index,
+          selectedRecipeIndex: observation.propertyIndex,
+        },
+      );
+    const name = itemName(observation.slot);
+    if (name && observed.length < 16 && !observed.includes(name))
+      observed.push(name);
+    if (name === outputItem && itemCount(observation.slot) > 0) {
+      if (cacheKey) rememberStonecutterRecipe(cacheKey, index);
+      return { index, item: observation.slot! };
+    }
+  }
+  throw new StationError(
+    "output_unverified",
+    `stonecutter could not find a recipe producing ${outputItem} from ${inputItem} within ${scanned} scanned indices`,
+    {
+      station: "stonecutter",
+      stage: "stonecutter_recipe_scan",
+      reason: "stonecutter_recipe_not_found",
+      inputItem,
+      outputItem,
+      scanMaxIndex,
+      scannedCount: scanned,
+      observedOutputs: observed.slice(0, 16),
+    },
+  );
+}
+
 function normalizeVariant(value: string): string {
   return value.trim().replace(/^minecraft:/i, "").toLowerCase();
 }
@@ -1509,14 +1836,21 @@ function extractLegacyNbtPotion(nbt: unknown): string | undefined {
   return undefined;
 }
 
+function normalizeMinecraftVersion(version: unknown): string | undefined {
+  return typeof version === "string" && version.trim()
+    ? version.trim()
+    : undefined;
+}
+
 /**
  * Inspect the portion of a potion item that Mineflayer exposes. 26.1 uses a
- * `potion_contents` data component whose `potionId` is an opaque numeric
- * registry id; minecraft-data does not include the potion registry, so numeric
- * ids are reported as present-but-unreadable instead of being guessed. Older
- * NBT `Potion` strings and string component fixtures are readable.
+ * `potion_contents` data component whose `potionId` is a numeric registry id;
+ * minecraft-data does not include the potion registry, so numeric ids are
+ * resolved only when the caller confirms the verified 26.1 version. Otherwise
+ * they remain present-but-unreadable instead of being guessed. Older NBT
+ * `Potion` strings and string component fixtures are always readable.
  */
-export function inspectPotionItem(item: StationItem): PotionInfo {
+export function inspectPotionItem(item: StationItem, version?: string): PotionInfo {
   const name = itemName(item) ?? "";
   const info: PotionInfo = {
     item: name,
@@ -1559,6 +1893,15 @@ export function inspectPotionItem(item: StationItem): PotionInfo {
     }
   }
   if (!info.readable) {
+    if (
+      normalizeMinecraftVersion(version) === "26.1" &&
+      typeof info.rawPotionId === "number" &&
+      Number.isInteger(info.rawPotionId)
+    ) {
+      const variant = POTION_VARIANTS_26_1[info.rawPotionId];
+      if (variant)
+        return { ...info, variant, readable: true, source: "registry" };
+    }
     const legacy = extractLegacyNbtPotion(item.nbt);
     if (legacy) {
       const variant = normalizeVariant(legacy);
@@ -1572,8 +1915,9 @@ export function inspectPotionItem(item: StationItem): PotionInfo {
 async function identifyPotion(
   item: StationItem,
   options: BrewingOptions,
+  version?: string,
 ): Promise<PotionInfo> {
-  const info = inspectPotionItem(item);
+  const info = inspectPotionItem(item, version);
   const resolver = options.resolvePotionVariant;
   if (typeof resolver !== "function") return info;
   let custom: string | undefined;
@@ -1658,7 +2002,11 @@ async function verifyPotionExpectation(
     );
   if (!expected.variant)
     return { variant: undefined, variantVerified: false };
-  const info = await identifyPotion(item, options);
+  const info = await identifyPotion(
+    item,
+    options,
+    normalizeMinecraftVersion(host.bot.version),
+  );
   host.control.check();
   if (!info.readable || !info.variant) {
     throw new StationError(
@@ -1777,23 +2125,33 @@ export async function useStonecutter(
   verifyStationBlock(host, station, "stonecutter");
   preflightCounts(host, { [inputItem]: 1 });
 
-  const hasRecipeIndex = options.recipeIndex !== undefined;
-  if (hasRecipeIndex) {
-    if (!Number.isInteger(options.recipeIndex) || options.recipeIndex! < 0)
+  if (options.recipeIndex !== undefined) {
+    if (!Number.isInteger(options.recipeIndex) || options.recipeIndex < 0)
       throw new StationError(
         "invalid_request",
         "stonecutter recipeIndex must be a non-negative integer",
         { recipeIndex: options.recipeIndex },
       );
-  } else if (typeof options.selectRecipe !== "function") {
-    throw new StationError(
-      "unsupported_window",
-      "stonecutter recipe selection is unavailable: Mineflayer 4.39.1 does not track the stonecutter recipe list; provide options.recipeIndex or options.selectRecipe",
-      { station: "stonecutter", reason: "recipe_selection_unavailable" },
-    );
+  }
+  const scanTimeoutMs = finiteNonNegative(
+    options.scanTimeoutMs,
+    Math.min(DEFAULT_SCAN_TIMEOUT_MS, host.actionTimeoutMs),
+  );
+  let scanMaxIndex = DEFAULT_SCAN_MAX_INDEX;
+  if (options.scanMaxIndex !== undefined) {
+    if (
+      !Number.isInteger(options.scanMaxIndex) ||
+      options.scanMaxIndex < 0 ||
+      options.scanMaxIndex > MAX_SCAN_INDEX_LIMIT
+    )
+      throw new StationError(
+        "invalid_request",
+        `stonecutter scanMaxIndex must be an integer from 0 to ${MAX_SCAN_INDEX_LIMIT}`,
+        { scanMaxIndex: options.scanMaxIndex },
+      );
+    scanMaxIndex = options.scanMaxIndex;
   }
   if (
-    hasRecipeIndex &&
     typeof options.selectRecipe !== "function" &&
     typeof host.bot._client?.write !== "function"
   )
@@ -1843,9 +2201,10 @@ export async function useStonecutter(
             state,
           );
 
-          let selectorReturned: number | void = undefined;
+          let requestedIndex: number | undefined;
+          let selectionAlreadyObserved = false;
           if (typeof options.selectRecipe === "function") {
-            selectorReturned = await options.selectRecipe({
+            const selectorReturned = await options.selectRecipe({
               window,
               inputItem,
               outputItem,
@@ -1857,16 +2216,27 @@ export async function useStonecutter(
               },
             });
             host.control.check();
-          }
-
-          let requestedIndex: number | undefined;
-          if (typeof selectorReturned === "number")
-            requestedIndex = selectorReturned;
-          else if (
-            typeof options.selectRecipe !== "function" &&
-            options.recipeIndex !== undefined
-          )
+            if (typeof selectorReturned === "number")
+              requestedIndex = selectorReturned;
+          } else if (options.recipeIndex !== undefined) {
             requestedIndex = options.recipeIndex;
+          } else if (lastRecipeIndex !== undefined) {
+            requestedIndex = lastRecipeIndex;
+          } else {
+            const discovered = await discoverStonecutterRecipe(
+              host,
+              window,
+              tracker,
+              inputItem,
+              outputItem,
+              scanTimeoutMs,
+              scanMaxIndex,
+            );
+            host.control.check();
+            requestedIndex = discovered.index;
+            lastRecipeIndex = discovered.index;
+            selectionAlreadyObserved = true;
+          }
 
           if (requestedIndex !== undefined) {
             if (!Number.isInteger(requestedIndex) || requestedIndex < 0)
@@ -1876,10 +2246,12 @@ export async function useStonecutter(
                 { recipeIndex: requestedIndex },
               );
             lastRecipeIndex = requestedIndex;
-            // Clear any old property value so only this selection's server
-            // acknowledgement is compared below.
-            tracker.clear(0);
-            await sendContainerButton(host, window, requestedIndex);
+            if (!selectionAlreadyObserved) {
+              // Clear any old property value so only this selection's server
+              // acknowledgement is compared below.
+              tracker.clear(0);
+              await sendContainerButton(host, window, requestedIndex);
+            }
           }
 
           const result = await waitForValue(

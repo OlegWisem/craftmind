@@ -9,7 +9,7 @@ const [command = "run", name = "default", ...args] = process.argv.slice(2);
 try {
   if (["help", "--help", "-h"].includes(command)) {
     console.log(
-      "CraftMind: setup [profile] | run [profile] | status [profile] | halt [profile] | resume [profile] | stop [profile] | task [profile] <own goal>",
+      "CraftMind: setup [profile] | run [profile] | status [profile] | halt [profile] | resume [profile] | stop [profile] | task [profile] <own goal> | skill <profile> <skillId> [json params]",
     );
   } else if (command === "setup") {
     await setup(name);
@@ -27,15 +27,27 @@ try {
     process.env.CRAFTMIND_STATE_DIR = state;
     const { runProfile } = await import("./runner.ts");
     await runProfile(profile);
-  } else if (["status", "halt", "resume", "stop", "task"].includes(command)) {
+  } else if (
+    ["status", "halt", "resume", "stop", "task", "skill"].includes(command)
+  ) {
     profilePath(name); // Validate the name before resolving a state path.
-    const result = await sendLive(
-      resolve("state", name, "control"),
+    const control =
       command === "status"
         ? "__state"
         : command === "task"
           ? `task ${args.join(" ")}`
-          : command,
+          : command === "skill"
+            ? (() => {
+                const skillId = args[0];
+                if (!skillId)
+                  throw Error("Usage: skill <profile> <skillId> [json params]");
+                const params = args.slice(1).join(" ").trim();
+                return `skill ${skillId}${params ? ` ${params}` : ""}`;
+              })()
+            : command;
+    const result = await sendLive(
+      resolve("state", name, "control"),
+      control,
       15000,
     );
     if (!result.ok) throw Error(result.error);

@@ -2,7 +2,13 @@ import type { Bot } from "mineflayer";
 import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 import { xyz } from "./world.ts";
 import { safeApproach } from "./cave-survey.ts";
 import { walkGoal, type WalkOptions } from "./walk.ts";
@@ -120,61 +126,78 @@ export async function collectOre(
   loot: string,
   before: number,
   safe: Safe,
+  supervisor?: ControlSupervisor,
 ) {
   const b = s.b;
-  const gained = () => s.count(loot) > before;
-  const matches = (e: Entity) =>
-    matchesLootDrop(e, loot, ore, b.entity.position);
-  // Allow drops to settle and the normal pickup delay to elapse.
-  let seen: Entity | undefined;
-  let walks = 0;
-  for (let i = 0; i < 14 && !gained(); i++) {
-    await delay(100);
-    s.check();
-    if (i < 4 || gained()) continue;
-    // Keep tracking the same entity if it drifts while falling or in water.
-    const tracked = (e: Entity) =>
-      matches(e) ||
-      (!!seen &&
-        e === seen &&
-        e.isValid !== false &&
-        e.getDroppedItem()?.name === loot &&
-        e.position.distanceTo(b.entity.position) <= 6);
-    const drop = b.nearestEntity(tracked);
-    if (!drop) continue;
-    seen = drop;
-    if (walks >= 3) continue;
-    const targets = pickupStands(
-      b.entity.position.floored(),
-      drop.position,
-      safe,
-    );
-    if (!targets.length) continue;
-    walks++;
-    try {
-      const goals = targets.map((p) => new pf.goals.GoalBlock(...xyz(p)));
-      await walkGoal(
-        b,
-        goals.length === 1
-          ? goals[0]
-          : new pf.goals.GoalCompositeAny(goals),
-        () => s.check(),
-        {
-          timeoutMs: 3500,
-          stop: () => gained() || drop.isValid === false || !tracked(drop),
-          ...orePath(b, targets, safe, 5),
-        },
-      );
-    } catch (error) {
-      s.check();
-      if (!gained() && drop.isValid !== false)
-        console.log("DROP_SKIP", loot, String(error));
-    }
-    for (let j = 0; j < 6 && !gained(); j++) {
-      await delay(100);
-      s.check();
-    }
-  }
-  if (!gained() && seen && seen.isValid !== false) pending.set(seen, loot);
-  return s.count(loot) - before;
+  return await withControlLease(
+    b,
+    supervisor ?? s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
+      const gained = () => s.count(loot) > before;
+      const matches = (e: Entity) =>
+        matchesLootDrop(e, loot, ore, b.entity.position);
+      // Allow drops to settle and the normal pickup delay to elapse.
+      let seen: Entity | undefined;
+      let walks = 0;
+      for (let i = 0; i < 14 && !gained(); i++) {
+        await runControlAction(b, () => delay(100));
+        s.check();
+        lease?.check();
+        if (i < 4 || gained()) continue;
+        // Keep tracking the same entity if it drifts while falling or in water.
+        const tracked = (e: Entity) =>
+          matches(e) ||
+          (!!seen &&
+            e === seen &&
+            e.isValid !== false &&
+            e.getDroppedItem()?.name === loot &&
+            e.position.distanceTo(b.entity.position) <= 6);
+        const drop = b.nearestEntity(tracked);
+        if (!drop) continue;
+        seen = drop;
+        if (walks >= 3) continue;
+        const targets = pickupStands(
+          b.entity.position.floored(),
+          drop.position,
+          safe,
+        );
+        if (!targets.length) continue;
+        walks++;
+        try {
+          const goals = targets.map((p) => new pf.goals.GoalBlock(...xyz(p)));
+          await walkGoal(
+            b,
+            goals.length === 1
+              ? goals[0]
+              : new pf.goals.GoalCompositeAny(goals),
+            () => {
+              s.check();
+              lease?.check();
+            },
+            {
+              timeoutMs: 3500,
+              stop: () => gained() || drop.isValid === false || !tracked(drop),
+              lease,
+              signal: lease?.signal,
+              ...orePath(b, targets, safe, 5),
+            },
+          );
+        } catch (error) {
+          s.check();
+          lease?.check();
+          if (!gained() && drop.isValid !== false)
+            console.log("DROP_SKIP", loot, String(error));
+        }
+        for (let j = 0; j < 6 && !gained(); j++) {
+          await runControlAction(b, () => delay(100));
+          s.check();
+          lease?.check();
+        }
+      }
+      if (!gained() && seen && seen.isValid !== false)
+        pending.set(seen, loot);
+      return s.count(loot) - before;
+    },
+    { category: "move", label: "collect-ore" },
+  );
 }

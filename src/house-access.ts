@@ -2,7 +2,12 @@ import {setTimeout as delay} from "node:timers/promises";
 import type {Vec3} from "vec3";
 import {air,pos,xyz,type Point} from "./world.ts";
 import {directions} from "./land.ts";
-import type {Skills} from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
 import type {HouseLayout} from "./house.ts";
 import type {HouseReader,Site} from "./house-site.ts";
 import {accessRoute,removableSupport,temporaryCell,type ScaffoldBook} from "./house-scaffold.ts";
@@ -16,6 +21,10 @@ export type AccessWork = {
 
 export async function removeScaffold(work:AccessWork,at:Point) {
   const {s,site,reader,book,halted}=work;
+  return await withControlLease(
+    s.b,
+    s.supervisor ?? supervisorForBot(s.b),
+    async (lease) => {
   const p=pos(at),b=s.b;
   const allowed=(feet:Vec3)=> site.stand(feet) &&
     !(feet.x===p.x && feet.z===p.z && feet.y===p.y+1) &&
@@ -42,21 +51,25 @@ export async function removeScaffold(work:AccessWork,at:Point) {
   if(!safe())return false;
   const tool=["stone_pickaxe","iron_pickaxe","diamond_pickaxe"].map(name=>b.inventory.items().find(i=>i.name===name)).find(Boolean);
   if(!tool)return false;
-  await b.equip(tool,"hand");
-  await b.lookAt(p.offset(0.5,0.5,0.5),true);
+  await runControlAction(b, () => b.equip(tool,"hand"), { cleanup: "use" });
+  await runControlAction(b, () => b.lookAt(p.offset(0.5,0.5,0.5),true), {
+    cleanup: "control",
+  });
   try{
     await book.remove(at,async()=>{
       checkBuilder(s,halted);
+      lease?.check();
       const block=b.blockAt(p);
       const eye=b.entity.position.offset(0,1.62,0);
       if(block?.name!=="cobblestone"||!safe()||
         (!sight(b,eye,p,p.offset(0.5,0.5,0.5)) && !b.canSeeBlock(block))||
         b.heldItem?.name!==tool.name || eye.distanceTo(p.offset(0.5,0.5,0.5))>4.6)
         throw Error("unsafe scaffold removal");
-      await b.dig(block,true);
-      await delay(250);
+      await runControlAction(b, () => b.dig(block,true), { cleanup: "dig" });
+      await runControlAction(b, () => delay(250), { cleanup: "dig" });
     });
   }catch(error){
+    if(error instanceof Error && error.name === "ControlStaleError") throw error;
     if(/unsafe scaffold removal/.test(String(error))){
       const dbg=b.blockAt(p);
       console.log("SCAFFOLD_UNSAFE",JSON.stringify(p),"pos",JSON.stringify(xyz(b.entity.position)),"canSee",!!dbg&&b.canSeeBlock(dbg),"eye",b.entity.position.offset(0,1.62,0).distanceTo(p.offset(0.5,0.5,0.5)));
@@ -65,6 +78,9 @@ export async function removeScaffold(work:AccessWork,at:Point) {
     throw error;
   }
   return true;
+    },
+    { category: "dig", label: "remove-scaffold" },
+  );
 }
 
 /** Crouch on a full owned block to extend a horizontal walkway by one
@@ -77,10 +93,14 @@ async function extendFromEdge(work:AccessWork,p:Vec3) {
   if(!anchor)throw Error("no legal placement for extension");
   const dir=p.minus(anchor),stand=anchor.offset(0,1,0);
   await walkHouse(s,[stand],site.stand,22000,halted);
-  await alignTo(b,stand.x+0.5,stand.z+0.5,()=>checkBuilder(s,halted),0.08,1800);
+  await runControlAction(
+    b,
+    () => alignTo(b,stand.x+0.5,stand.z+0.5,()=>checkBuilder(s,halted),0.08,1800),
+    { cleanup: "control" },
+  );
   const item=b.inventory.items().find(i=>i.name==="cobblestone");
   if(!item)throw Error("no scaffold stock");
-  await b.equip(item,"hand");
+  await runControlAction(b, () => b.equip(item,"hand"), { cleanup: "use" });
   const check=()=>{
     checkBuilder(s,halted);
     if(!b.entity.onGround || !site.stand(b.entity.position) ||
@@ -92,33 +112,45 @@ async function extendFromEdge(work:AccessWork,p:Vec3) {
   const point=anchor.offset(0.5,0.5,0.5).plus(dir.scaled(0.5));
   try {
     b.setControlState("sneak",true);
-    await delay(150);
-    await b.look(Math.atan2(-dir.x,-dir.z),0,true);
+    await runControlAction(b, () => delay(150), { cleanup: "control" });
+    await runControlAction(b, () => b.look(Math.atan2(-dir.x,-dir.z),0,true), {
+      cleanup: "control",
+    });
     const deadline=Date.now()+2400;
     while(b.entity.position.minus(centre).dot(dir)<0.56){
       check();
       if(Date.now()>deadline)throw Error("scaffold edge inaccessible");
       b.setControlState("forward",true);
-      await delay(40);
+      await runControlAction(b, () => delay(40), { cleanup: "control" });
     }
     b.setControlState("forward",false);
-    await delay(180);
+    await runControlAction(b, () => delay(180), { cleanup: "control" });
     check();
     const support=b.blockAt(anchor);
     if(!support || !air(b.blockAt(p)?.name) || b.heldItem?.name!=="cobblestone" ||
         !sight(b,b.entity.position.offset(0,1.27,0),anchor,point))
       throw Error("scaffold edge changed");
-    await b.placeBlock(support,dir);
-    await delay(250);
+    await runControlAction(b, () => b.placeBlock(support,dir), {
+      cleanup: "use",
+    });
+    await runControlAction(b, () => delay(250), { cleanup: "use" });
   } finally {
     b.setControlState("forward",false);
     // Either the new block is underfoot or we must back up before
     // releasing sneak. The prior stand was checked before walking out.
     if(b.entity.onGround && b.blockAt(p)?.name!=="cobblestone" &&
         b.blockAt(anchor)?.name==="cobblestone" && !halted()){
-      await b.look(Math.atan2(-dir.x,-dir.z),0,true);
-      b.setControlState("back",true);
-      await delay(360);
+      try {
+        await runControlAction(b, () => b.look(Math.atan2(-dir.x,-dir.z),0,true), {
+          cleanup: "control",
+        });
+        b.setControlState("back",true);
+        await runControlAction(b, () => delay(360), { cleanup: "control" });
+      } catch (error) {
+        if (error instanceof Error && error.name === "ControlStaleError")
+          throw error;
+        // Cancellation cleanup must still clear controls below.
+      }
     }
     b.clearControlStates();
   }
@@ -126,23 +158,39 @@ async function extendFromEdge(work:AccessWork,p:Vec3) {
 
 export async function addScaffold(work:AccessWork,at:Point,role:"access"|"support"){
   const {s,layout,site,book,halted}=work,b=s.b;
+  return await withControlLease(
+    b,
+    s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
   const p=pos(at);
   if(!site.allowed(p)||!air(b.blockAt(p)?.name)||!s.count("cobblestone"))return false;
   await book.place(at,role,async()=>{
+    checkBuilder(s,halted);
+    lease?.check();
     const overhang = !b.blockAt(p.offset(0,-1,0))?.shapes.length &&
       directions.some(d=>book.role(xyz(p.minus(d))) && dryStand(b,p.minus(d).offset(0,1,0),site.stand));
     if(overhang && role==="access")await extendFromEdge(work,p);
     else await placeHouseCell(b,s,temporaryCell(layout,at),"cobblestone",undefined,undefined,site.stand,halted);
   });
   return true;
+    },
+    { category: "use", label: "add-scaffold" },
+  );
 }
 
 export async function extendAccess(work:AccessWork) {
-  const {layout,site,reader,book}=work;
+  const {s,layout,site,reader,book}=work;
+  return await withControlLease(
+    s.b,
+    s.supervisor ?? supervisorForBot(s.b),
+    async () => {
   for(const at of accessRoute(layout,site)) {
     if(book.role(at))continue;
     if(!air(reader.readAt(at)?.name))return false;
     return addScaffold(work,at,"access");
   }
   return false;
+    },
+    { category: "use", label: "extend-access" },
+  );
 }

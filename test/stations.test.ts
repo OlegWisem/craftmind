@@ -572,21 +572,328 @@ test("stonecutter supports a custom recipe selector callback", async () => {
   assert.equal(env.closeCalls, 1);
 });
 
-test("stonecutter returns typed unsupported_window without guessing a recipe index", async () => {
+test("stonecutter automatically discovers a matching recipe without taking output while scanning", async () => {
+  const env = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 2)],
+    stonecutterRecipes: {
+      0: { input: "stone", output: "cobblestone", count: 1 },
+      2: { input: "stone", output: "stone_bricks", count: 1 },
+    },
+  });
+  const events: Array<[string, number]> = [];
+  const originalClick = env.bot.clickWindow;
+  env.bot.clickWindow = (slot: number, button: number, mode: number) => {
+    events.push(["click", slot]);
+    return originalClick(slot, button, mode);
+  };
+  const originalWrite = env.bot._client.write;
+  env.bot._client.write = (name: string, params: Record<string, unknown>) => {
+    if (name === "enchant_item")
+      events.push(["write", Number(params.enchantment)]);
+    return originalWrite(name, params);
+  };
+  const receipt = await useStonecutter(
+    env.skills,
+    STATION_POS,
+    "stone",
+    "stone_bricks",
+    2,
+    { pollMs: 1, actionTimeoutMs: 100, scanTimeoutMs: 5 },
+  );
+  assert.equal(receipt.recipeIndex, 2);
+  assert.equal(receipt.producedCount, 2);
+  assert.equal(receipt.runs, 2);
+  assert.equal(receipt.batchOutput, 1);
+  assert.deepEqual(receipt.inventoryDelta, { stone: -2, stone_bricks: 2 });
+  assert.deepEqual(
+    env.writes.map((entry) => entry.params.enchantment),
+    [0, 1, 2, 2],
+  );
+  const firstMatchingWrite = events.findIndex(
+    ([kind, value]) => kind === "write" && value === 2,
+  );
+  assert.ok(firstMatchingWrite >= 0);
+  assert.ok(
+    events
+      .slice(0, firstMatchingWrite)
+      .every(([kind, value]) => !(kind === "click" && value === 1)),
+    "result slot was clicked while scanning",
+  );
+  assert.ok(
+    events
+      .slice(firstMatchingWrite + 1)
+      .filter(([kind, value]) => kind === "click" && value === 1).length >= 2,
+  );
+  assert.equal(env.backingCount("stone"), 0);
+  assert.equal(env.backingCount("stone_bricks"), 2);
+  assert.equal(env.closeCalls, 1);
+});
+
+test("stonecutter auto scan fails bounded without matching recipe and ignores stale results", async () => {
+  const noMatch = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {
+      0: { input: "stone", output: "cobblestone", count: 1 },
+      1: { input: "stone", output: "stone_stairs", count: 1 },
+    },
+  });
+  await assert.rejects(
+    useStonecutter(noMatch.skills, STATION_POS, "stone", "stone_slab", 1, {
+      pollMs: 1,
+      actionTimeoutMs: 50,
+      scanTimeoutMs: 2,
+      scanMaxIndex: 5,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof StationError);
+      assert.equal(error.code, "output_unverified");
+      assert.equal(error.details?.reason, "stonecutter_recipe_not_found");
+      assert.equal(error.details?.inputItem, "stone");
+      assert.equal(error.details?.outputItem, "stone_slab");
+      assert.equal(error.details?.scanMaxIndex, 5);
+      assert.ok(Number(error.details?.scannedCount) <= 6);
+      assert.deepEqual(error.details?.observedOutputs, [
+        "cobblestone",
+        "stone_stairs",
+      ]);
+      return true;
+    },
+  );
+  assert.equal(noMatch.closeCalls, 1);
+  assert.equal(noMatch.backingCount("stone"), 1);
+  assert.ok(!noMatch.clicks.some((click) => click.slot === 1));
+  assert.ok(noMatch.writes.length >= 2 && noMatch.writes.length <= 6);
+
+  const stale = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {},
+  });
+  const originalClick = stale.bot.clickWindow;
+  stale.bot.clickWindow = (slot: number, button: number, mode: number) => {
+    const result = originalClick(slot, button, mode);
+    if (
+      slot === 0 &&
+      button === 1 &&
+      mode === 0 &&
+      stale.window?.slots[0]?.name === "stone"
+    ) {
+      stale.window.slots[1] = makeItem("stone_bricks", 1);
+    }
+    return result;
+  };
+  await assert.rejects(
+    useStonecutter(stale.skills, STATION_POS, "stone", "stone_bricks", 1, {
+      pollMs: 1,
+      actionTimeoutMs: 50,
+      scanTimeoutMs: 2,
+      scanMaxIndex: 2,
+    }),
+    isStationError("output_unverified"),
+  );
+  assert.equal(stale.closeCalls, 1);
+  assert.equal(stale.backingCount("stone"), 1);
+  assert.ok(!stale.clicks.some((click) => click.slot === 1));
+});
+
+test("stonecutter auto scan stops on abort, lease check failure, timeout and closed window", async () => {
+  const aborted = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {},
+  });
+  const controller = new AbortController();
+  const pending = useStonecutter(
+    aborted.skills,
+    STATION_POS,
+    "stone",
+    "stone_bricks",
+    1,
+    {
+      pollMs: 1,
+      actionTimeoutMs: 100,
+      scanTimeoutMs: 100,
+      signal: controller.signal,
+    },
+  );
+  setTimeout(() => controller.abort(new Error("cancelled during scan")), 5);
+  await assert.rejects(pending, /cancelled during scan/);
+  assert.equal(aborted.closeCalls, 1);
+  assert.equal(aborted.bot.currentWindow, null);
+  assert.ok(aborted.writes.length >= 1);
+  assert.ok(!aborted.clicks.some((click) => click.slot === 1));
+
+  const checked = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {},
+  });
+  await assert.rejects(
+    useStonecutter(checked.skills, STATION_POS, "stone", "stone_bricks", 1, {
+      pollMs: 1,
+      actionTimeoutMs: 100,
+      scanTimeoutMs: 100,
+      check: () => {
+        if (checked.writes.length >= 1)
+          throw new Error("outside zone or stopped during scan");
+      },
+    }),
+    /outside zone or stopped during scan/,
+  );
+  assert.equal(checked.closeCalls, 1);
+  assert.equal(checked.bot.currentWindow, null);
+  assert.ok(!checked.clicks.some((click) => click.slot === 1));
+
+  const timed = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {},
+  });
+  await assert.rejects(
+    useStonecutter(timed.skills, STATION_POS, "stone", "stone_bricks", 1, {
+      pollMs: 1,
+      actionTimeoutMs: 100,
+      scanTimeoutMs: 100,
+      timeoutMs: 10,
+    }),
+    isStationError("timeout"),
+  );
+  assert.equal(timed.closeCalls, 1);
+  assert.equal(timed.backingCount("stone"), 1);
+
+  const closed = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {
+      0: { input: "stone", output: "cobblestone", count: 1 },
+      1: { input: "stone", output: "stone_bricks", count: 1 },
+    },
+  });
+  const originalWrite = closed.bot._client.write;
+  closed.bot._client.write = (
+    name: string,
+    params: Record<string, unknown>,
+  ) => {
+    if (name === "enchant_item" && Number(params.enchantment) === 1) {
+      closed.bot.currentWindow = null;
+      return;
+    }
+    return originalWrite(name, params);
+  };
+  await assert.rejects(
+    useStonecutter(closed.skills, STATION_POS, "stone", "stone_bricks", 1, {
+      pollMs: 1,
+      actionTimeoutMs: 50,
+      scanTimeoutMs: 5,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof StationError);
+      assert.equal(error.code, "window_unavailable");
+      assert.equal(error.details?.reason, "window_closed_during_recipe_scan");
+      assert.equal(error.details?.index, 1);
+      return true;
+    },
+  );
+  assert.equal(closed.writes.length, 1);
+  assert.equal(closed.closeCalls, 0);
+  assert.ok(!closed.clicks.some((click) => click.slot === 1));
+});
+
+test("stonecutter explicit recipeIndex takes precedence over automatic scanning", async () => {
   const env = createEnv({
     station: "stonecutter",
     items: [makeItem("stone", 1)],
-    stonecutterRecipes: { 0: { input: "stone", output: "stone_stairs", count: 1 } },
+    stonecutterRecipes: {
+      0: { input: "stone", output: "stone_bricks", count: 1 },
+      2: { input: "stone", output: "stone_slab", count: 2 },
+    },
   });
-  await assert.rejects(
-    useStonecutter(env.skills, STATION_POS, "stone", "stone_stairs", 1, {
-      pollMs: 1,
-    }),
-    isStationError("unsupported_window"),
+  const receipt = await useStonecutter(
+    env.skills,
+    STATION_POS,
+    "stone",
+    "stone_slab",
+    2,
+    { recipeIndex: 2, pollMs: 1, actionTimeoutMs: 100 },
   );
-  assert.equal(env.activateCalls, 0);
-  assert.equal(env.clicks.length, 0);
-  assert.equal(env.writes.length, 0);
+  assert.equal(receipt.recipeIndex, 2);
+  assert.equal(receipt.producedCount, 2);
+  assert.deepEqual(
+    env.writes.map((entry) => entry.params.enchantment),
+    [2],
+  );
+});
+
+test("stonecutter caches verified recipe indexes by version and rescans when stale", async () => {
+  const version = "26.1-cache-test-stonecutter";
+  const first = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {
+      0: { input: "stone", output: "cobblestone", count: 1 },
+      3: { input: "stone", output: "stone_bricks", count: 1 },
+    },
+  });
+  first.bot.version = version;
+  const r1 = await useStonecutter(
+    first.skills,
+    STATION_POS,
+    "stone",
+    "stone_bricks",
+    1,
+    { pollMs: 1, actionTimeoutMs: 100, scanTimeoutMs: 2 },
+  );
+  assert.equal(r1.recipeIndex, 3);
+  assert.deepEqual(
+    first.writes.map((entry) => entry.params.enchantment),
+    [0, 1, 2, 3],
+  );
+
+  const second = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {
+      3: { input: "stone", output: "stone_bricks", count: 1 },
+    },
+  });
+  second.bot.version = version;
+  const r2 = await useStonecutter(
+    second.skills,
+    STATION_POS,
+    "stone",
+    "stone_bricks",
+    1,
+    { pollMs: 1, actionTimeoutMs: 100, scanTimeoutMs: 2 },
+  );
+  assert.equal(r2.recipeIndex, 3);
+  assert.deepEqual(
+    second.writes.map((entry) => entry.params.enchantment),
+    [3],
+  );
+
+  const moved = createEnv({
+    station: "stonecutter",
+    items: [makeItem("stone", 1)],
+    stonecutterRecipes: {
+      1: { input: "stone", output: "stone_bricks", count: 1 },
+    },
+  });
+  moved.bot.version = version;
+  const r3 = await useStonecutter(
+    moved.skills,
+    STATION_POS,
+    "stone",
+    "stone_bricks",
+    1,
+    { pollMs: 1, actionTimeoutMs: 100, scanTimeoutMs: 2 },
+  );
+  assert.equal(r3.recipeIndex, 1);
+  assert.deepEqual(
+    moved.writes.map((entry) => entry.params.enchantment),
+    [3, 0, 1],
+  );
 });
 
 test("stonecutter rejects a wrong result item without taking it", async () => {
@@ -1107,6 +1414,76 @@ test("brewing stand verifies potion variants with a resolver and rejects opaque 
   assert.equal(info.hasPotionContents, true);
   assert.equal(info.readable, false);
   assert.equal(info.rawPotionId, 7);
+});
+
+test("26.1 numeric potion registry ids resolve only with the verified version while string/NBT variants stay readable", () => {
+  const water = inspectPotionItem(potion("potion", 0), "26.1");
+  assert.equal(water.hasPotionContents, true);
+  assert.equal(water.rawPotionId, 0);
+  assert.equal(water.variant, "water");
+  assert.equal(water.readable, true);
+  assert.equal(water.source, "registry");
+  assert.equal(inspectPotionItem(potion("potion", 3), "26.1").variant, "awkward");
+  assert.equal(inspectPotionItem(potion("potion", 24), "26.1").variant, "healing");
+  assert.equal(inspectPotionItem(potion("potion", 45), "26.1").variant, "infested");
+  assert.equal(inspectPotionItem(potion("potion", 0)).readable, false);
+  assert.equal(inspectPotionItem(potion("potion", 3), "1.21.11").readable, false);
+  const unknown = inspectPotionItem(potion("potion", 999), "26.1");
+  assert.equal(unknown.readable, false);
+  assert.equal(unknown.rawPotionId, 999);
+
+  const stringComponent = makeItem("potion", 1, {
+    stackSize: 1,
+    components: [
+      { type: "potion_contents", data: { potion: "minecraft:healing" } },
+    ],
+  });
+  const fromComponent = inspectPotionItem(stringComponent);
+  assert.equal(fromComponent.readable, true);
+  assert.equal(fromComponent.variant, "healing");
+  assert.equal(fromComponent.source, "component");
+
+  const legacy = makeItem("potion", 1, {
+    stackSize: 1,
+    nbt: { Potion: "minecraft:awkward" },
+  });
+  const fromNbt = inspectPotionItem(legacy);
+  assert.equal(fromNbt.readable, true);
+  assert.equal(fromNbt.variant, "awkward");
+  assert.equal(fromNbt.source, "nbt");
+});
+
+test("brewing verifies 26.1 numeric potion variants without a custom resolver", async () => {
+  const env = createEnv({
+    station: "brewing_stand",
+    items: [
+      potion("potion", 0),
+      makeItem("nether_wart", 1),
+      makeItem("blaze_powder", 1),
+    ],
+    brew: {
+      delayMs: 5,
+      transform: (item) =>
+        item.name === "potion" ? potion("potion", 3) : item,
+    },
+  });
+  env.bot.version = "26.1";
+  const receipt = await useBrewingStand(
+    env.skills,
+    STATION_POS,
+    "nether_wart",
+    ["water_bottle"],
+    "awkward_potion",
+    { pollMs: 1, actionTimeoutMs: 100, brewTimeoutMs: 300, settleMs: 5 },
+  );
+  assert.equal(receipt.outputVerified, true);
+  assert.equal(receipt.variantVerified, true);
+  assert.deepEqual(receipt.outputItems, ["potion"]);
+  assert.deepEqual(receipt.inventoryDelta, {
+    blaze_powder: -1,
+    nether_wart: -1,
+  });
+  assert.equal(env.closeCalls, 1);
 });
 
 test("brewing stand reports wrong output, missing fuel, timeout and closes with cleanup", async () => {

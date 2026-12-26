@@ -1,6 +1,12 @@
 import {setTimeout as delay} from "node:timers/promises";
 import {Vec3} from "vec3";
-import type {Skills} from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import type {ControlLease, ControlSupervisor} from "./supervisor.ts";
 import {air,inside,pos,type Point} from "./world.ts";
 import {checkBuilder,dryStand,walkHouse,type StandFilter} from "./house-approach.ts";
 import {
@@ -14,6 +20,8 @@ export type Farmer={
   /** Crop positions belonging to the house footprint: harvest to clear
    * them (even immature) and never replant there. */
   clear?:(p:Vec3)=>boolean;
+  /** Explicit supervisor override for standalone calls. */
+  supervisor?:ControlSupervisor;
 };
 export type HomeCropJob=Farmer&{
   /** Crop to manage; defaults to every supported crop in the plots. */
@@ -67,7 +75,7 @@ function availableCropSeeds(s:Skills):Record<string,number>{
 /** Collect nearby crop drops when the client exposes item entities. Fake
  * clients and already-auto-collected drops simply skip this bounded check. */
 async function collectHomeDrops(job:HomeCropJob,p:Vec3,crop:CropDefinition,
-  allowed:(p:Vec3)=>boolean){
+  allowed:(p:Vec3)=>boolean,lease?:ControlLease){
   const {skills:s,halted,deadline}=job,b=s.b;
   if(typeof b.nearestEntity!=="function")return;
   for(let pass=0;pass<2;pass++){
@@ -82,10 +90,13 @@ async function collectHomeDrops(job:HomeCropJob,p:Vec3,crop:CropDefinition,
       const feet=drop.position.offset(0,0.15,0).floored();
       try{
         if(dryStand(b,feet,allowed))
-          await walkHouse(s,[feet],allowed,Math.min(3000,Math.max(1,deadline-Date.now())),
-            ()=>halted()||Date.now()>deadline,8);
-        await delay(300);
+          await runControlAction(b,
+            () => walkHouse(s,[feet],allowed,Math.min(3000,Math.max(1,deadline-Date.now())),
+              ()=>halted()||Date.now()>deadline,8),
+            { cleanup: "control" });
+        await runControlAction(b, () => delay(300), { cleanup: "control" });
       }catch{
+        lease?.check();
         await delay(200);
       }
     }
@@ -97,7 +108,12 @@ async function collectHomeDrops(job:HomeCropJob,p:Vec3,crop:CropDefinition,
  * collect drops and immediately replant from seed/produce stock while keeping
  * the configured reserve. Immature and unreachable plots are skipped. */
 export async function harvestHomeCrop(job:HomeCropJob):Promise<HarvestHomeCropResult>{
-  const {skills:s,cooldowns,plots,deadline,origin,halted}=job,b=s.b;
+  const {skills:s}=job;
+  return await withControlLease(
+    s.b,
+    job.supervisor??s.supervisor??supervisorForBot(s.b),
+    async (lease):Promise<HarvestHomeCropResult>=>{
+  const {cooldowns,plots,deadline,origin,halted}=job,b=s.b;
   let explicit:CropDefinition|undefined;
   if(job.crop){
     const requested=String(typeof job.crop==="string"?job.crop:job.crop.name).toLowerCase();
@@ -113,7 +129,7 @@ export async function harvestHomeCrop(job:HomeCropJob):Promise<HarvestHomeCropRe
   const allowed=(p:Vec3)=>job.allowed(p)&&inside(s.z.build,p);
   const safe=(p:Vec3)=>allowed(p)&&allowed(p.minus(new Vec3(0,1,0)))&&
     s.read(p.minus(new Vec3(0,1,0)))==="farmland";
-  const check=()=>checkBuilder(s,halted,8);
+  const check=()=>{checkBuilder(s,halted,8);lease?.check();};
   const key=(crop:CropDefinition|undefined,p:Vec3)=>(crop?.name??"crop")+":"+p;
   const tracked=explicit?[explicit]:CROP_LIST;
   const trackedItems=new Set<string>();
@@ -196,7 +212,9 @@ export async function harvestHomeCrop(job:HomeCropJob):Promise<HarvestHomeCropRe
       const stands=[p,p.offset(1,0,0),p.offset(-1,0,0),p.offset(0,0,1),p.offset(0,0,-1)]
         .filter(q=>dryStand(b,q,allowed));
       if(!stands.length)throw Error("no dry harvest stand");
-      await walkHouse(s,stands,allowed,Math.min(6500,Math.max(1,deadline-Date.now())),halted,8);
+      await runControlAction(b,
+        () => walkHouse(s,stands,allowed,Math.min(6500,Math.max(1,deadline-Date.now())),halted,8),
+        { cleanup: "control" });
       check();
       if(!safe(p))throw Error("plot changed");
       const mustClearNow=clear(p);
@@ -208,10 +226,10 @@ export async function harvestHomeCrop(job:HomeCropJob):Promise<HarvestHomeCropRe
         const block=b.blockAt(p)!;
         if(!b.canDigBlock(block)||b.entity.position.distanceTo(p.offset(0.5,0,0.5))>1.8)
           throw Error(cropNow.block+" out of reach");
-        await b.dig(block,true);
-        await delay(350);
+        await runControlAction(b, () => b.dig(block,true), { cleanup: "dig" });
+        await runControlAction(b, () => delay(350), { cleanup: "dig" });
         if(!air(s.read(p)))throw Error("harvest unconfirmed");
-        await collectHomeDrops(job,p,cropNow,allowed);
+        await collectHomeDrops(job,p,cropNow,allowed,lease);
         if(matureNow){
           harvested++;
           byCrop[cropNow.name].harvested++;
@@ -237,11 +255,13 @@ export async function harvestHomeCrop(job:HomeCropJob):Promise<HarvestHomeCropRe
         byCrop[sowCrop.name].skipped++;
         continue;
       }
-      await b.equip(seed,"hand");
+      await runControlAction(b, () => b.equip(seed,"hand"), { cleanup: "use" });
       check();
       if(!safe(p)||!air(s.read(p)))throw Error("sowing site changed");
-      await b.placeBlock(b.blockAt(p.minus(new Vec3(0,1,0)))!,new Vec3(0,1,0));
-      await delay(240);
+      await runControlAction(b,
+        () => b.placeBlock(b.blockAt(p.minus(new Vec3(0,1,0)))!,new Vec3(0,1,0)),
+        { cleanup: "use" });
+      await runControlAction(b, () => delay(240), { cleanup: "use" });
       if(s.read(p)!==sowCrop.block)throw Error("sowing unconfirmed");
       replanted++;
       byCrop[sowCrop.name].replanted++;
@@ -266,21 +286,32 @@ export async function harvestHomeCrop(job:HomeCropJob):Promise<HarvestHomeCropRe
   let gained=0;
   for(const crop of tracked)gained+=Math.max(0,deltas[crop.produce]??0);
   return {harvested,cleared,replanted,skipped,gained,deltas,byCrop};
+    },
+    { category: "dig", label: "harvest-home-crop" },
+  );
 }
 
 export async function harvestHomeWheat(job:Farmer){
-  const result=await harvestHomeCrop({
-    ...job,
-    crop:CROPS.wheat,
-    reserve:0,
-    requireSeedsToHarvest:true,
-    countImmatureSkipped:false,
-  });
-  return {
-    harvested:result.harvested,
-    cleared:result.cleared,
-    replanted:result.replanted,
-    skipped:result.skipped,
-    gained:result.gained,
-  };
+  const s=job.skills;
+  return await withControlLease(
+    s.b,
+    job.supervisor??s.supervisor??supervisorForBot(s.b),
+    async () => {
+      const result=await harvestHomeCrop({
+        ...job,
+        crop:CROPS.wheat,
+        reserve:0,
+        requireSeedsToHarvest:true,
+        countImmatureSkipped:false,
+      });
+      return {
+        harvested:result.harvested,
+        cleared:result.cleared,
+        replanted:result.replanted,
+        skipped:result.skipped,
+        gained:result.gained,
+      };
+    },
+    { category: "dig", label: "harvest-home-wheat" },
+  );
 }

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Isolated flat fixture for test/station-lab.ts. No public client or credentials.
+set -euo pipefail
+project=$(cd "$(dirname "$0")/.." && pwd)
+d=$(mktemp -d /tmp/station-lab.XXXXXXXX)
+echo "Station lab $d"
+server=""
+finish_lab(){
+  set +e
+  if [[ -n "$server" ]] && kill -0 "$server" 2>/dev/null; then
+    printf 'stop\n' >&3 2>/dev/null
+    for _ in {1..50}; do
+      kill -0 "$server" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$server" 2>/dev/null; then kill "$server" 2>/dev/null; fi
+    wait "$server" 2>/dev/null
+  fi
+  exec 3>&- 2>/dev/null
+  if [[ "${KEEP_STATION_LAB:-0}" == "1" ]]; then
+    echo "Kept station lab $d"
+  else
+    rm -rf "$d"
+  fi
+}
+trap finish_lab EXIT
+cp "$project/state/server/"{eula.txt,server.properties} "$d/"
+ln -s "$project"/state/server/{server.jar,versions,libraries} "$d/"
+cd "$d"
+grep -q '^eula=true' eula.txt
+grep -q '^level-type=.*flat' server.properties
+sed -i 's/^server-port=.*/server-port=25683/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=peaceful/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=station/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/' server.properties
+grep -qx 'server-ip=127.0.0.1' server.properties
+grep -qx 'server-port=25683' server.properties
+# Serialize fixtures sharing this port through full server shutdown.
+port=$(sed -n 's/^server-port=//p' server.properties)
+exec 4>"$project/state/station-$port.lock"
+flock -w 180 4
+mkdir -p state/default
+echo '{"forest":[],"quarry":[],"protected":[],"estate":[]}' >state/default/land.json
+mkfifo -m 600 console
+exec 3<>console
+/usr/bin/java -Xms384M -Xmx1400M -jar server.jar nogui <&3 >test.log 2>&1 &
+server=$!
+for attempt in {1..120}; do
+  kill -0 "$server" || { tail -30 test.log; exit 1; }
+  if grep -Fq 'Done (' test.log; then break; fi
+  sleep 1
+done
+grep -Fq 'Done (' test.log
+cd "$project"
+status=0
+timeout "${STATION_LAB_TIMEOUT:-120}" node test/station-lab.ts "$d" || status=$?
+if [[ $status -ne 0 ]]; then
+  echo "Station lab failed; server log tail:" >&2
+  tail -30 "$d/test.log" >&2 || true
+  exit "$status"
+fi

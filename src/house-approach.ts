@@ -3,7 +3,13 @@ import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
 import { air } from "./world.ts";
 import { alignTo, openPassage, walkGoal } from "./walk.ts";
-import type { Skills } from "./skills.ts";
+import {
+  currentControlLease,
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
 
 export type StandFilter = (feet: Vec3) => boolean;
 const unsafe = /^(water|lava|bubble_column|powder_snow|magma_block|cactus|.*fire|.*campfire|sweet_berry_bush|.*_fence|.*_wall|.*_fence_gate)$/;
@@ -37,6 +43,7 @@ export function standPosition(bot: Bot, feet: Vec3) {
 
 export function checkBuilder(s: Skills, halted?: () => boolean,minFood=14) {
   s.check();
+  currentControlLease(s.b)?.check();
   if (halted?.()) throw Error("house stopped");
   if (s.b.health < 16 || s.b.food < minFood || s.threat())
     throw Error("unsafe house work");
@@ -49,28 +56,40 @@ export function checkBuilder(s: Skills, halted?: () => boolean,minFood=14) {
 export async function walkHouse(s: Skills, stands: Vec3[], allowed?: StandFilter,
     timeoutMs = 9000, halted?: () => boolean,minFood=14) {
   const b = s.b;
-  const check = () => checkBuilder(s,halted,minFood);
-  check();
-  const goals = new pf.goals.GoalCompositeAny();
-  const seen = new Set<string>();
-  for (const p of stands) {
-    if (seen.has(p.toString()) || !dryStand(b,p,allowed)) continue;
-    seen.add(p.toString());
-    goals.push(new pf.goals.GoalBlock(p.x,p.y,p.z));
-  }
-  if (!seen.size) throw Error("path no dry stand");
-  // A* uses integer block coordinates, then pathfinder snaps each node to
-  // the top of the actual collision shape (including beds and half slabs).
-  const dry = (m: pf.Move) => !m.parkour && !m.toBreak.length && !m.toPlace.length &&
-    dryStand(b, new Vec3(Math.floor(m.x), Math.ceil(m.y), Math.floor(m.z)),allowed,true);
-  await walkGoal(b,goals,check,{
-    // Climbing temporary scaffolds around a 15-block facade needs a wider
-    // search than open ground; a 1.8s budget produced endless path timeouts.
-    timeoutMs,searchMs: Math.min(timeoutMs,5000),
-    canStep: (from,to) => Math.abs(to.y-from.y) <= 1 && dry(to),
-    acceptPath: (path) => path.every(dry),
-  });
-  check();
+  return await withControlLease(
+    b,
+    s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
+      const check = () => {
+        checkBuilder(s,halted,minFood);
+        lease?.check();
+      };
+      check();
+      const goals = new pf.goals.GoalCompositeAny();
+      const seen = new Set<string>();
+      for (const p of stands) {
+        if (seen.has(p.toString()) || !dryStand(b,p,allowed)) continue;
+        seen.add(p.toString());
+        goals.push(new pf.goals.GoalBlock(p.x,p.y,p.z));
+      }
+      if (!seen.size) throw Error("path no dry stand");
+      // A* uses integer block coordinates, then pathfinder snaps each node to
+      // the top of the actual collision shape (including beds and half slabs).
+      const dry = (m: pf.Move) => !m.parkour && !m.toBreak.length && !m.toPlace.length &&
+        dryStand(b, new Vec3(Math.floor(m.x), Math.ceil(m.y), Math.floor(m.z)),allowed,true);
+      await walkGoal(b,goals,check,{
+        // Climbing temporary scaffolds around a 15-block facade needs a wider
+        // search than open ground; a 1.8s budget produced endless path timeouts.
+        timeoutMs,searchMs: Math.min(timeoutMs,5000),
+        canStep: (from,to) => Math.abs(to.y-from.y) <= 1 && dry(to),
+        acceptPath: (path) => path.every(dry),
+        lease,
+        signal: lease?.signal,
+      });
+      check();
+    },
+    { category: "move", label: "house-walk" },
+  );
 }
 
 export function sight(b: Bot, eye: Vec3, anchor: Vec3, point: Vec3) {
@@ -90,35 +109,56 @@ export async function walkHouseFallback(
   halted?: () => boolean,
 ) {
   const b = s.b;
-  const goals = new pf.goals.GoalCompositeAny();
-  for (const p of stands) goals.push(new pf.goals.GoalBlock(p.x, p.y, p.z));
-  await walkGoal(b, goals, () => checkBuilder(s, halted), {
-    timeoutMs,
-    searchMs: Math.min(timeoutMs, 4000),
-    acceptPath: (path) =>
-      path.every(
-        (m) =>
-          !m.parkour && !m.toBreak.length && !m.toPlace.length &&
-          [0, 1, -1].every((d) => {
-            const q = new Vec3(
-              Math.floor(m.x),
-              Math.floor(m.y) + d,
-              Math.floor(m.z),
-            );
-            const block = b.blockAt(q);
-            return (
-              !!block && (!allowed || allowed(q)) && !unsafe.test(block.name)
-            );
-          }),
-      ),
-  });
-  checkBuilder(s, halted);
+  return await withControlLease(
+    b,
+    s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
+      const goals = new pf.goals.GoalCompositeAny();
+      for (const p of stands) goals.push(new pf.goals.GoalBlock(p.x, p.y, p.z));
+      const check = () => {
+        checkBuilder(s, halted);
+        lease?.check();
+      };
+      await walkGoal(b, goals, check, {
+        timeoutMs,
+        searchMs: Math.min(timeoutMs, 4000),
+        lease,
+        signal: lease?.signal,
+        acceptPath: (path) =>
+          path.every(
+            (m) =>
+              !m.parkour && !m.toBreak.length && !m.toPlace.length &&
+              [0, 1, -1].every((d) => {
+                const q = new Vec3(
+                  Math.floor(m.x),
+                  Math.floor(m.y) + d,
+                  Math.floor(m.z),
+                );
+                const block = b.blockAt(q);
+                return (
+                  !!block && (!allowed || allowed(q)) && !unsafe.test(block.name)
+                );
+              }),
+          ),
+      });
+      check();
+    },
+    { category: "move", label: "house-walk-fallback" },
+  );
 }
 
 /** Used for a resumed finish and for inspecting/removing our scaffolding.
  * Never use an unrestricted approach here, including when a drop is lost. */
 export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilter,halted?: () => boolean,canUse:StandFilter=()=>true,relaxed=false,walkFallback=false) {
   const b = s.b;
+  return await withControlLease(
+    b,
+    s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
+  const check = () => {
+    checkBuilder(s,halted);
+    lease?.check();
+  };
   const visible = () => {
     const block = b.blockAt(target);
     const eye = b.entity.position.offset(0,1.62,0);
@@ -132,7 +172,7 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
       eye.distanceTo(target.offset(0.5,0.5,0.5)) <= 4.35 &&
       (!allowed || allowed(b.entity.position.floored()));
   };
-  checkBuilder(s,halted);
+  check();
   if (visible()) return;
   const stands: Vec3[] = [];
   for (let x = -4; x<=4; x++) for(let y=-5;y<=3;y++) for(let z=-4;z<=4;z++) {
@@ -155,7 +195,7 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
     await walkHouse(s,stands,allowed,35000,halted);
   } catch (error) {
     if ((!relaxed && !walkFallback) || !stands.length) throw error;
-    checkBuilder(s,halted);
+    check();
     // Some roof/deck slabs and scaffold stairs do not satisfy the strict
     // dryStand filter used by walkHouse, although plain pathfinder can
     // traverse them safely inside the confirmed plot. Fall back to it for
@@ -164,7 +204,15 @@ export async function reachHouseBlock(s: Skills,target: Vec3,allowed?: StandFilt
   }
   if(!visible()){
     const stand=stands.find(p=>standPosition(b,p).floored().equals(b.entity.position.floored()));
-    if(stand)await alignTo(b,stand.x+0.5,stand.z+0.5,()=>checkBuilder(s,halted),0.09,1800);
+    if(stand)await runControlAction(
+      b,
+      () => alignTo(b,stand.x+0.5,stand.z+0.5,check,0.09,1800),
+      { cleanup: "control" },
+    );
   }
+  check();
   if (!visible()) throw Error("house target out of reach");
+    },
+    { category: "move", label: "house-reach" },
+  );
 }

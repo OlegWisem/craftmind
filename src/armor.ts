@@ -2,6 +2,12 @@ import type { Bot } from "mineflayer";
 import type { Item } from "prismarine-item";
 import { durable } from "./survival-policy.ts";
 import { eating } from "./meal.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+} from "./skills.ts";
+import { ControlStaleError, type ControlSupervisor } from "./supervisor.ts";
 
 export type ArmorSlot = "head" | "torso" | "legs" | "feet";
 export const ARMOR_SLOTS: readonly ArmorSlot[] = ["head", "torso", "legs", "feet"];
@@ -158,32 +164,46 @@ function inventoryAvailable(bot: Bot) {
 export async function equipBestArmor(
   bot: Bot,
   allowed: () => boolean = () => true,
+  supervisor?: ControlSupervisor,
 ) {
-  const equipped: string[] = [];
-  const failed = new Set<ArmorSlot>();
-  const done = new Set<ArmorSlot>();
-  for (let pass = 0; pass < ARMOR_SLOTS.length; pass++) {
-    if (!inventoryAvailable(bot) || !allowed()) break;
-    let items: ArmorItem[] = [];
-    try {
-      items = bot.inventory?.items?.() ?? [];
-    } catch {
-      break;
-    }
-    const choice = bestArmor(items, equippedArmor(bot))
-      .filter((upgrade) => !failed.has(upgrade.slot) && !done.has(upgrade.slot))[0];
-    if (!choice) break;
-    const live = items.find((item) => item === choice.item) ??
-      items.find((item) => item.slot === choice.item.slot && item.name === choice.item.name);
-    if (!live) break;
-    if (!inventoryAvailable(bot) || !allowed()) break;
-    try {
-      await bot.equip(live as unknown as Item, choice.slot);
-      equipped.push(live.name);
-      done.add(choice.slot);
-    } catch {
-      failed.add(choice.slot);
-    }
-  }
-  return equipped;
+  return await withControlLease(
+    bot,
+    supervisor ?? supervisorForBot(bot),
+    async (lease) => {
+      const equipped: string[] = [];
+      const failed = new Set<ArmorSlot>();
+      const done = new Set<ArmorSlot>();
+      for (let pass = 0; pass < ARMOR_SLOTS.length; pass++) {
+        if (!inventoryAvailable(bot) || !allowed()) break;
+        let items: ArmorItem[] = [];
+        try {
+          items = bot.inventory?.items?.() ?? [];
+        } catch {
+          break;
+        }
+        const choice = bestArmor(items, equippedArmor(bot))
+          .filter((upgrade) => !failed.has(upgrade.slot) && !done.has(upgrade.slot))[0];
+        if (!choice) break;
+        const live = items.find((item) => item === choice.item) ??
+          items.find((item) => item.slot === choice.item.slot && item.name === choice.item.name);
+        if (!live) break;
+        if (!inventoryAvailable(bot) || !allowed()) break;
+        try {
+          await runControlAction(
+            bot,
+            () => bot.equip(live as unknown as Item, choice.slot),
+            { cleanup: "use" },
+          );
+          equipped.push(live.name);
+          done.add(choice.slot);
+        } catch (error) {
+          if (error instanceof ControlStaleError) throw error;
+          lease?.check();
+          failed.add(choice.slot);
+        }
+      }
+      return equipped;
+    },
+    { category: "use", label: "equip-armor" },
+  );
 }

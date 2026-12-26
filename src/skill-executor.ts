@@ -258,6 +258,10 @@ export interface SkillExecutorOptions {
   leaseId?: string;
   /** Injectable clock for deterministic receipts/tests. */
   now?: () => number;
+  /** Optional validated parameter overrides merged into every step's params.
+   * Handler receipts still require real observation; overrides can choose a
+   * target/item/count but cannot fabricate success. */
+  params?: SkillParams;
   /** Close hook invoked once after execution, before lease release. */
   onClose?: (outcome: SkillExecutionOutcome) => void | Promise<void>;
 }
@@ -903,6 +907,43 @@ function optionIssue(options: SkillExecutorOptions): string | undefined {
     return "options.lease must be a control lease";
   if (options.now !== undefined && typeof options.now !== "function")
     return "options.now must be a function";
+  if (options.params !== undefined) {
+    if (!isPlainRecord(options.params))
+      return "options.params must be a plain parameter object";
+    const entries = Object.entries(options.params);
+    if (entries.length > 24)
+      return "options.params exceeds 24 keys";
+    for (const [key, value] of entries) {
+      if (
+        !PARAM_KEY_PATTERN.test(key) ||
+        FORBIDDEN_KEYS.has(key.toLowerCase())
+      )
+        return `options.params contains invalid key "${key}"`;
+      if (Array.isArray(value)) {
+        if (value.length > MAX_EVIDENCE_ARRAY)
+          return `options.params["${key}"] exceeds ${MAX_EVIDENCE_ARRAY} entries`;
+        for (const item of value) {
+          if (
+            !(
+              typeof item === "string" ||
+              typeof item === "boolean" ||
+              item === null ||
+              (typeof item === "number" && Number.isFinite(item))
+            )
+          )
+            return `options.params["${key}"] must contain scalar values`;
+        }
+      } else if (
+        !(
+          typeof value === "string" ||
+          typeof value === "boolean" ||
+          value === null ||
+          (typeof value === "number" && Number.isFinite(value))
+        )
+      )
+        return `options.params["${key}"] must be a scalar or scalar array`;
+    }
+  }
   if (options.onClose !== undefined && typeof options.onClose !== "function")
     return "options.onClose must be a function";
   return undefined;
@@ -1231,13 +1272,17 @@ export async function executeSkill(
 
         const stepSignal = stepController.signal;
         const stepParams = cloneParams(step.params);
+        if (opts.params) {
+          for (const [key, value] of Object.entries(cloneParams(opts.params)))
+            stepParams[key] = value;
+        }
         const stepSnapshot = cloneState(workingState);
         const ctx: SkillStepContext = {
           skillId: definition.id,
           version: definition.version,
           stepIndex: index,
           step: cloneStepObject(step),
-          params: cloneSkillParams(step.params),
+          params: cloneSkillParams(stepParams),
           state: stepSnapshot,
           snapshot: cloneState(stepSnapshot),
           initialState: cloneState(initialState),

@@ -1,5 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 import { checkBuilder, reachHouseBlock } from "./house-approach.ts";
 import { removableSupport } from "./house-scaffold.ts";
 import type { HomesteadBot } from "./homestead.ts";
@@ -97,10 +103,15 @@ export async function clearSite(job: {
   cooldowns: Map<string, number>;
   deadline: number;
   dirt: () => Promise<boolean>;
+  supervisor?: ControlSupervisor;
 }) {
   const { home, state, s, reader, layout, site, halted, cooldowns } = job;
   const b = s.b,
     base = state.site.base;
+  return await withControlLease(
+    b,
+    job.supervisor ?? s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
   const check = () => checkBuilder(s, halted);
   check();
   if (
@@ -208,8 +219,9 @@ export async function clearSite(job: {
         )
           continue;
         check();
-        await b.dig(wheat, true);
-        await delay(250);
+        lease?.check();
+        await runControlAction(b, () => b.dig(wheat, true), { cleanup: "dig" });
+        await runControlAction(b, () => delay(250), { cleanup: "dig" });
       }
       await reachHouseBlock(
         s,
@@ -220,8 +232,12 @@ export async function clearSite(job: {
         true,
         true,
       );
+      lease?.check();
       const axe = b.inventory.items().find((i) => i.name.endsWith("_axe"));
-      if (axe && !replace) await b.equip(axe, "hand");
+      if (axe && !replace)
+        await runControlAction(b, () => b.equip(axe, "hand"), {
+          cleanup: "use",
+        });
       const block = b.blockAt(p);
       if (
         !block ||
@@ -232,16 +248,20 @@ export async function clearSite(job: {
       )
         continue;
       check();
+      lease?.check();
       if (replace) {
         state.siteFill = at;
         home.save(state);
       }
-      await b.dig(block, true);
-      await delay(250);
+      await runControlAction(b, () => b.dig(block, true), { cleanup: "dig" });
+      await runControlAction(b, () => delay(250), { cleanup: "dig" });
       if (!air(home.read(p))) throw Error("unconfirmed demolition");
       dug++;
       await fill();
     } catch (error) {
+      if (error instanceof Error && error.name === "ControlStaleError")
+        throw error;
+      lease?.check();
       if (state.siteFill && home.read(p) === name) {
         delete state.siteFill;
         home.save(state);
@@ -273,4 +293,7 @@ export async function clearSite(job: {
   };
   console.log("SITE_CLEARANCE", JSON.stringify(report));
   return report;
+    },
+    { category: "dig", label: "clear-site" },
+  );
 }

@@ -5,7 +5,13 @@ import { air, inside, pos, type Box, type Point } from "./world.ts";
 import { permitted, type Land } from "./land.ts";
 import { checkBuilder, reachHouseBlock } from "./house-approach.ts";
 import { APRON } from "./house-schedule.ts";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 
 type Read = (p: Vec3) => string | undefined;
 
@@ -177,6 +183,8 @@ export type GroundJob = {
   place: (at: Point, item: string, stand: (feet: Vec3) => boolean) => Promise<void>;
   gather?: (stand: (feet: Vec3) => boolean) => Promise<void>;
   done?: () => void;
+  /** Explicit supervisor override for standalone calls. */
+  supervisor?: ControlSupervisor;
 };
 export type GroundResult = { status: "continue" | "waiting"; error?: string; item?: string; full?: boolean };
 
@@ -189,83 +197,112 @@ export const room = (bot: Bot, item: string) => bot.inventory.emptySlotCount() >
  * work can stop anywhere. Returns nothing once the plot is ready. */
 export async function levelGround(ground: Ground, job: GroundJob): Promise<GroundResult | undefined> {
   const { bot, skills, halted, over, floor } = job;
-  const rough = (p: Vec3) => job.stand(p) && p.y >= floor - 3 && p.y <= floor + 4;
-  const near = (a: Point, b: Point) => pos(a).distanceTo(bot.entity.position) - pos(b).distanceTo(bot.entity.position);
-  const tool = (kind: string) => bot.inventory.items().find((i) => i.name.endsWith(kind));
-  const read = (q: Vec3) => bot.blockAt(q, false)?.name;
-  const dig = async (at: Point, kind?: string) => {
-    const p = pos(at), block = bot.blockAt(p)!;
-    checkBuilder(skills, halted);
-    await reachHouseBlock(skills, p, rough, halted, (feet) => !feet.floored().equals(p.offset(0, 1, 0)), true, true);
-    const held = kind && tool(kind);
-    if (held) await bot.equip(held, "hand");
-    await bot.dig(block, true);
-    await delay(100);
-    if (!air(read(p))) throw Error("digging unconfirmed at " + at);
-    job.done?.();
-  };
-  let dug = 0;
-  const pause = async () => { if (++dug % 12 === 0) await job.gather?.(rough); };
-
-  // Nearest first, low logs before high ones. A log behind leaves or higher
-  // logs comes within reach once those are gone, so go round again.
-  const trunks = () => (ground.logs ?? []).filter((p) => {
-    const name = read(pos(p));
-    if (name === undefined) throw Error("plot not loaded");
-    return log.test(name);
-  }).sort((a, b) => a[1] - b[1] || near(a, b));
-  let failure = "";
-  for (let round = 0; ; round++) {
-    let felled = 0;
-    for (const at of trunks()) {
-      if (over()) return { status: "continue" };
-      if (!room(bot, read(pos(at)) ?? "")) return { status: "waiting", error: "inventory full", full: true };
-      try {
-        await dig(at, "_axe");
-        felled++;
-      } catch (error) {
+  return await withControlLease(
+    bot,
+    job.supervisor ?? skills.supervisor ?? supervisorForBot(bot),
+    async (lease) => {
+      const check = () => {
         checkBuilder(skills, halted);
-        failure = at + " " + String(error).slice(0, 120);
-        continue;
+        lease?.check();
+      };
+      const rough = (p: Vec3) => job.stand(p) && p.y >= floor - 3 && p.y <= floor + 4;
+      const near = (a: Point, b: Point) => pos(a).distanceTo(bot.entity.position) - pos(b).distanceTo(bot.entity.position);
+      const tool = (kind: string) => bot.inventory.items().find((i) => i.name.endsWith(kind));
+      const read = (q: Vec3) => bot.blockAt(q, false)?.name;
+      const gather = async () => {
+        if (!job.gather) return;
+        await runControlAction(bot, () => job.gather!(rough), { cleanup: "control" });
+      };
+      const dig = async (at: Point, kind?: string) => {
+        const p = pos(at), block = bot.blockAt(p)!;
+        check();
+        await runControlAction(
+          bot,
+          () => reachHouseBlock(skills, p, rough, halted, (feet) => !feet.floored().equals(p.offset(0, 1, 0)), true, true),
+          { cleanup: "control" },
+        );
+        check();
+        const held = kind && tool(kind);
+        if (held)
+          await runControlAction(bot, () => bot.equip(held, "hand"), {
+            cleanup: "use",
+          });
+        await runControlAction(bot, () => bot.dig(block, true), {
+          cleanup: "dig",
+        });
+        await runControlAction(bot, () => delay(100), { cleanup: "dig" });
+        if (!air(read(p))) throw Error("digging unconfirmed at " + at);
+        job.done?.();
+      };
+      let dug = 0;
+      const pause = async () => { if (++dug % 12 === 0) await gather(); };
+
+      // Nearest first, low logs before high ones. A log behind leaves or higher
+      // logs comes within reach once those are gone, so go round again.
+      const trunks = () => (ground.logs ?? []).filter((p) => {
+        const name = read(pos(p));
+        if (name === undefined) throw Error("plot not loaded");
+        return log.test(name);
+      }).sort((a, b) => a[1] - b[1] || near(a, b));
+      let failure = "";
+      for (let round = 0; ; round++) {
+        let felled = 0;
+        for (const at of trunks()) {
+          if (over()) return { status: "continue" };
+          if (!room(bot, read(pos(at)) ?? "")) return { status: "waiting", error: "inventory full", full: true };
+          try {
+            await dig(at, "_axe");
+            felled++;
+          } catch (error) {
+            check();
+            failure = at + " " + String(error).slice(0, 120);
+            continue;
+          }
+          await pause();
+        }
+        // Leaves out of reach decay without their tree, or are cut from the roof later.
+        for (const at of ground.leaves ?? []) {
+          if (at[1] > floor + 5 || !grown(bot, pos(at))) continue;
+          if (over()) return { status: "continue" };
+          try { await dig(at); felled++; } catch { check(); }
+        }
+        if (!trunks().length) break;
+        if (!felled || round >= 4) return { status: "waiting", error: "tree out of reach " + failure };
       }
-      await pause();
-    }
-    // Leaves out of reach decay without their tree, or are cut from the roof later.
-    for (const at of ground.leaves ?? []) {
-      if (at[1] > floor + 5 || !grown(bot, pos(at))) continue;
-      if (over()) return { status: "continue" };
-      try { await dig(at); felled++; } catch { checkBuilder(skills, halted); }
-    }
-    if (!trunks().length) break;
-    if (!felled || round >= 4) return { status: "waiting", error: "tree out of reach " + failure };
-  }
-  for (;;) {
-    const open = ground.cut.filter((p) => !air(read(pos(p))));
-    if (!open.length) break;
-    if (over()) return { status: "continue" };
-    const top = Math.max(...open.map((q) => q[1])), at = open.filter((p) => p[1] === top).sort(near)[0], p = pos(at), name = read(p);
-    if (name === undefined) throw Error("plot not loaded");
-    // The plan was made from what grew there then; anything else is not ours to dig.
-    if (!natural.test(name) && !weeds.test(name)) return { status: "waiting", error: "plot changed at " + at + ": " + name };
-    if (wet(p, read)) return { status: "waiting", error: "water beside the plot at " + at };
-    const rocky = stony.test(name);
-    if (rocky && !tool("_pickaxe")) return { status: "waiting", error: "no pickaxe for the plot", item: "stone_pickaxe" };
-    if (!room(bot, rocky ? "cobblestone" : "dirt")) return { status: "waiting", error: "inventory full", full: true };
-    await dig(at, rocky ? "_pickaxe" : "_shovel");
-    await pause();
-  }
-  if (dug) await job.gather?.(rough);
-  for (;;) {
-    const at = ground.fill.filter((p) => !solid(bot, p)).sort((a, b) => a[1] - b[1] || near(a, b))[0];
-    if (!at) return;
-    if (over()) return { status: "continue" };
-    const name = read(pos(at));
-    if (name === undefined) throw Error("plot not loaded");
-    if (weeds.test(name)) await dig(at);
-    const item = job.filling();
-    if (!skills.count(item)) return { status: "waiting", error: "no filling", item };
-    checkBuilder(skills, halted);
-    await job.place(at, item, rough);
-    job.done?.();
-  }
+      for (;;) {
+        const open = ground.cut.filter((p) => !air(read(pos(p))));
+        if (!open.length) break;
+        if (over()) return { status: "continue" };
+        const top = Math.max(...open.map((q) => q[1])), at = open.filter((p) => p[1] === top).sort(near)[0], p = pos(at), name = read(p);
+        if (name === undefined) throw Error("plot not loaded");
+        // The plan was made from what grew there then; anything else is not ours to dig.
+        if (!natural.test(name) && !weeds.test(name)) return { status: "waiting", error: "plot changed at " + at + ": " + name };
+        if (wet(p, read)) return { status: "waiting", error: "water beside the plot at " + at };
+        const rocky = stony.test(name);
+        if (rocky && !tool("_pickaxe")) return { status: "waiting", error: "no pickaxe for the plot", item: "stone_pickaxe" };
+        if (!room(bot, rocky ? "cobblestone" : "dirt")) return { status: "waiting", error: "inventory full", full: true };
+        await dig(at, rocky ? "_pickaxe" : "_shovel");
+        await pause();
+      }
+      if (dug) await gather();
+      for (;;) {
+        const at = ground.fill.filter((p) => !solid(bot, p)).sort((a, b) => a[1] - b[1] || near(a, b))[0];
+        if (!at) return;
+        if (over()) return { status: "continue" };
+        const name = read(pos(at));
+        if (name === undefined) throw Error("plot not loaded");
+        if (weeds.test(name)) await dig(at);
+        const item = job.filling();
+        if (!skills.count(item)) return { status: "waiting", error: "no filling", item };
+        check();
+        await runControlAction(
+          bot,
+          () => job.place(at, item, rough),
+          { cleanup: "use" },
+        );
+        job.done?.();
+      }
+    },
+    { category: "dig", label: "level-ground" },
+  );
 }

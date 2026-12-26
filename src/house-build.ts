@@ -1,6 +1,17 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import type { Bot } from "mineflayer";
 import { air, type Point } from "./world.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+} from "./skills.ts";
+import {
+  ControlStaleError,
+  type ControlLease,
+  type ControlSupervisor,
+} from "./supervisor.ts";
 import {
   buildOrder,
   matchesHouseState,
@@ -74,6 +85,14 @@ export type HouseBuildIO = {
   };
   /** Ask the caller whether a failed placement without side effects may be skipped for this pass. */
   skipFailed?: (cell: CompiledCell, error: unknown) => boolean;
+  /** Optional bot/supervisor for standalone leased execution. */
+  bot?: Bot;
+  supervisor?: ControlSupervisor;
+};
+
+export type HouseBuildControl = {
+  bot?: Bot;
+  supervisor?: ControlSupervisor;
 };
 
 export type BuildStepResult = {
@@ -761,8 +780,54 @@ export class HouseDropLost extends Error {}
 /** Journal before each interaction. Restarting never buys a second item for
  * a placement that was already accepted or an unfinished interaction. */
 export async function houseBuildStep(
-  layout: HouseLayout, journal: BuildJournal, io: HouseBuildIO, plan = buildPlan(layout),
+  layout: HouseLayout,
+  journal: BuildJournal,
+  io: HouseBuildIO,
+  plan = buildPlan(layout),
+  control?: HouseBuildControl | ControlSupervisor,
 ): Promise<BuildStepResult> {
+  const settings: HouseBuildControl =
+    control && typeof (control as ControlSupervisor).acquire === "function"
+      ? { supervisor: control as ControlSupervisor }
+      : ((control as HouseBuildControl | undefined) ?? {});
+  const bot = settings.bot ?? io.bot;
+  const supervisor =
+    settings.supervisor ??
+    io.supervisor ??
+    (bot ? supervisorForBot(bot) : undefined);
+  if (!bot && !supervisor)
+    return await buildHouseStep(layout, journal, io, plan, { supervisor });
+  const actor = bot ?? (io as unknown as Bot);
+  return await withControlLease(
+    actor,
+    supervisor,
+    (lease) =>
+      buildHouseStep(layout, journal, io, plan, { bot: actor, lease }),
+    { category: "use", label: "house-build-step" },
+  );
+}
+
+async function buildHouseStep(
+  layout: HouseLayout,
+  journal: BuildJournal,
+  io: HouseBuildIO,
+  plan: BuildPlan,
+  control: {
+    bot?: Bot;
+    lease?: ControlLease;
+    supervisor?: ControlSupervisor;
+  } = {},
+): Promise<BuildStepResult> {
+  const bot = control.bot;
+  const lease = control.lease;
+  const act = async <T>(
+    action: () => T | Promise<T>,
+    cleanup: "use" | "dig" | "window" | "control",
+  ): Promise<T> => {
+    if (bot) return await runControlAction(bot, action, { cleanup });
+    return await action();
+  };
+  lease?.check();
   validateJournal(plan, journal);
   const { actual, matching } = scanWorld(plan, journal, io);
   reconcilePairState(plan, journal, actual, matching, io);
@@ -804,7 +869,8 @@ export async function houseBuildStep(
   const ensure = async (required: string) => {
     if (io.count(required) >= 1) return true;
     if (!io.ensureItem) throw Error("missing house item " + required + " for " + cellLabel(cell));
-    return await io.ensureItem(required, cell) && io.count(required) >= 1;
+    return await act(() => io.ensureItem!(required, cell), "control") &&
+      io.count(required) >= 1;
   };
   if (next === "place") {
     // A pot needs both items before starting. Never strand a whole run on
@@ -828,12 +894,12 @@ export async function houseBuildStep(
           if(attached.name!=="lever" || attachmentSupport(attached)?.join()!==c.at.join())continue;
           if(!io.scaffold.detach || !matching[i] || io.deferred?.(attached))
             return {status:"skipped",error:"scaffold inaccessible: attached lever",cell,index,item};
-          await io.scaffold.detach(attached);
+          await act(() => io.scaffold!.detach!(attached), "dig");
           if(!air(io.read(attached)?.name))throw Error("lever removal unconfirmed");
           journal.verified=journal.verified.filter(n=>n!==i);
           io.save(journal);
         }
-        if (!await io.scaffold.remove(c))
+        if (!await act(() => io.scaffold!.remove(c), "dig"))
           return {status:"skipped",error:"scaffold inaccessible",cell,index,item};
       }
     }
@@ -845,8 +911,11 @@ export async function houseBuildStep(
     journal.pending = { index, step: "place", item, before };
     io.save(journal);
     try {
-      await io.place(cell, item);
+      lease?.check();
+      await act(() => io.place(cell, item), "use");
     } catch (error) {
+      if (error instanceof ControlStaleError) throw error;
+      lease?.check();
       const current = io.count(item);
       const lost = error instanceof HouseDropLost && current === before - 1;
       if ((current === before || lost) && relevant.every((c) => air(io.read(c)?.name)) &&
@@ -870,7 +939,9 @@ export async function houseBuildStep(
   if (next === "plant" && io.count(op.item) < 1)
     return { status: "waiting", error: "plant missing", cell, index, item: op.item };
   const action = next === "plant" ? "plant" : op.finish!;
-  await io.finish(cell, action, op.item);
+  lease?.check();
+  await act(() => io.finish(cell, action, op.item), "use");
+  lease?.check();
   const final = scanWorld(plan, journal, io);
   if (checkPendingPlace(plan, journal, io, final.actual, final.matching) !== "done")
     throw Error("house operation unconfirmed at " + cellLabel(cell));

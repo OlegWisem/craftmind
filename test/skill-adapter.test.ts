@@ -1503,6 +1503,49 @@ test("station missing blocks, missing params, unsupported selection and wrong ou
   assert.match(badParams.error?.message ?? "", /stonecutter output/);
   assert.equal(missingParamsEnv.activateCalls, 0);
 
+  const autoEnv = makeStationEnv({
+    station: "stonecutter",
+    items: [fakeStationStack("stone", 1)],
+    stonecutterRecipes: {
+      2: { input: "stone", output: "stone_slab", count: 2 },
+    },
+  });
+  const autoRegistry = new SkillRegistry({
+    capabilities: { stonecutter: "Cut stone at a stonecutter" },
+    skills: [
+      singleStepSkill({
+        id: "auto_recipe_selector",
+        capability: "stonecutter",
+        params: {
+          station: [3, 64, 3],
+          input: "stone",
+          output: "stone_slab",
+          count: 1,
+          pollMs: 1,
+          actionTimeoutMs: 100,
+          scanTimeoutMs: 1,
+        },
+        receipt: "stonecutter_output",
+      }),
+    ],
+    builtins: false,
+  });
+  const auto = await runHomesteadSkill({
+    home: autoEnv.home,
+    skills: autoEnv.skills,
+    registry: autoRegistry,
+    skillId: "auto_recipe_selector",
+    state: { inventory: { stone: 1 } },
+  });
+  assert.equal(auto.ok, true);
+  assert.equal(auto.steps[0]?.verified, "stonecutter_output");
+  assert.equal(auto.steps[0]?.evidence?.recipe_index, 2);
+  assert.equal(auto.state.inventory?.stone, 0);
+  assert.equal(auto.state.inventory?.stone_slab, 2);
+  assert.equal(autoEnv.backingCount("stone"), 0);
+  assert.equal(autoEnv.backingCount("stone_slab"), 2);
+  assert.equal(autoEnv.closeCalls, 1);
+
   const noRecipeEnv = makeStationEnv({
     station: "stonecutter",
     items: [fakeStationStack("stone", 1)],
@@ -1518,6 +1561,10 @@ test("station missing blocks, missing params, unsupported selection and wrong ou
           input: "stone",
           output: "stone_slab",
           count: 1,
+          pollMs: 1,
+          actionTimeoutMs: 50,
+          scanTimeoutMs: 1,
+          scanMaxIndex: 1,
         },
         receipt: "stonecutter_output",
       }),
@@ -1533,9 +1580,16 @@ test("station missing blocks, missing params, unsupported selection and wrong ou
   });
   assert.equal(noRecipe.ok, false);
   assert.equal(noRecipe.error?.code, "step_failed");
-  assert.equal(noRecipe.error?.details?.stationError, "unsupported_window");
-  assert.match(noRecipe.error?.message ?? "", /unsupported_window/);
-  assert.equal(noRecipeEnv.activateCalls, 0);
+  assert.equal(noRecipe.error?.details?.stationError, "output_unverified");
+  assert.equal(
+    noRecipe.error?.details?.stationReason,
+    "stonecutter_recipe_not_found",
+  );
+  assert.match(noRecipe.error?.message ?? "", /output_unverified/);
+  assert.equal(noRecipeEnv.activateCalls, 1);
+  assert.equal(noRecipeEnv.closeCalls, 1);
+  assert.equal(noRecipeEnv.backingCount("stone"), 1);
+  assert.equal(noRecipeEnv.backingCount("stone_slab"), 0);
 
   const wrongOutputEnv = makeStationEnv({
     station: "stonecutter",
@@ -1603,4 +1657,119 @@ test("observed state includes inventory, zones, stations and survival fields", (
   assert.equal(state.health, 17);
   assert.equal(state.food, 15);
   assert.equal(state.timeOfDay, 13000);
+});
+
+test("built-in water_recovery runs through water_pickup with a verified delta", async () => {
+  const fixture = makeFixture({ inventory: { stone: 20 } });
+  for (let x = 0; x <= 3; x++) fixture.setBlock(new Vec3(x, 63, 0), "stone");
+  const dropPosition = new Vec3(2.4, 64.2, 0.5);
+  const drop = {
+    id: 41,
+    name: "item",
+    isValid: true,
+    position: dropPosition,
+    getDroppedItem: () => ({ name: "raw_iron", count: 1 }),
+  };
+  fixture.bot.entities = { 41: drop };
+  fixture.skills.go = async (goal: unknown) => {
+    fixture.calls.walkGoals.push(goal);
+    const target = goal as { x?: number; y?: number; z?: number };
+    if (typeof target.x !== "number" || typeof target.y !== "number" || typeof target.z !== "number")
+      return;
+    fixture.bot.entity.position = new Vec3(target.x, target.y, target.z);
+    const center = fixture.bot.entity.position.offset(0.5, 0.5, 0.5);
+    if (drop.isValid && center.distanceTo(drop.position) <= 2.85) {
+      fixture.add("raw_iron", 1);
+      drop.isValid = false;
+    }
+  };
+  const outcome = await runHomesteadSkill({
+    home: fixture.home,
+    skills: fixture.skills,
+    skillId: "water_recovery",
+    state: observeHomesteadSkillState(fixture.home, fixture.skills),
+    adapterOptions: { waterOptions: { pickupWaitMs: 30, pollMs: 5 } },
+  });
+  assert.equal(outcome.ok, true, JSON.stringify(outcome.error));
+  assert.equal(outcome.receipt?.skillId, "water_recovery");
+  const step = outcome.steps.find((s) => s.capability === "water_pickup");
+  assert.equal(step?.ok, true);
+  assert.equal(step?.verified, "inventory_delta");
+  assert.equal(step?.evidence?.strategy, "dry-shore");
+  assert.equal(fixture.counts.raw_iron, 1);
+});
+
+test("water_pickup fails honestly when no inventory gain is observed", async () => {
+  const fixture = makeFixture({ inventory: {} });
+  for (let x = 0; x <= 3; x++) fixture.setBlock(new Vec3(x, 63, 0), "stone");
+  const drop = {
+    id: 42,
+    name: "item",
+    isValid: true,
+    position: new Vec3(2.4, 64.2, 0.5),
+    getDroppedItem: () => ({ name: "raw_iron", count: 1 }),
+  };
+  fixture.bot.entities = { 42: drop };
+  fixture.skills.go = async (goal: unknown) => {
+    const target = goal as { x?: number; y?: number; z?: number };
+    if (typeof target.x === "number" && typeof target.y === "number" && typeof target.z === "number")
+      fixture.bot.entity.position = new Vec3(target.x, target.y, target.z);
+  };
+  const outcome = await runHomesteadSkill({
+    home: fixture.home,
+    skills: fixture.skills,
+    skillId: "water_recovery",
+    state: observeHomesteadSkillState(fixture.home, fixture.skills),
+    adapterOptions: { waterOptions: { pickupWaitMs: 20, pollMs: 5, maxAttempts: 1 } },
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.error?.code, "step_failed");
+  assert.match(outcome.error?.message ?? "", /did not collect|no verified inventory gain/);
+  assert.equal(fixture.counts.raw_iron ?? 0, 0);
+});
+
+test("farming capabilities expose typed failures and the farm planner receipt", async () => {
+  const fixture = makeFixture({ inventory: { stone: 4 } });
+  fixture.skills.z = {
+    build: [-20, 50, -20, 40, 85, 40],
+    mine: [-20, 50, -20, 40, 85, 40],
+    travel: [-30, 40, -30, 50, 100, 50],
+    home: [0, 64, 0],
+    dimension: "overworld",
+  };
+  const planOutcome = await runHomesteadSkill({
+    home: fixture.home,
+    skills: fixture.skills,
+    skillId: "assess_farms",
+    state: observeHomesteadSkillState(fixture.home, fixture.skills),
+  });
+  assert.equal(planOutcome.ok, true, JSON.stringify(planOutcome.error));
+  const planStep = planOutcome.steps.find((s) => s.capability === "farm_plan");
+  assert.equal(planStep?.verified, "farm_plan_ready");
+  assert.equal(planStep?.evidence?.operation, "plan_renewable_farms");
+  assert.equal(typeof planStep?.evidence?.feasible_count, "number");
+
+  const registry = new SkillRegistry({
+    capabilities: { fish: "Fish from safe shore" },
+    skills: [
+      singleStepSkill({
+        id: "test_fish",
+        capability: "fish",
+        params: { count: 1 },
+        receipt: "inventory_delta",
+      }),
+    ],
+    builtins: false,
+  });
+  const fishOutcome = await runHomesteadSkill({
+    home: fixture.home,
+    skills: fixture.skills,
+    registry,
+    skillId: "test_fish",
+    state: observeHomesteadSkillState(fixture.home, fixture.skills),
+  });
+  assert.equal(fishOutcome.ok, false);
+  assert.equal(fishOutcome.error?.code, "step_failed");
+  assert.match(fishOutcome.error?.message ?? "", /missing_rod/);
+  assert.equal(fishOutcome.error?.details?.farmingError, "missing_rod");
 });

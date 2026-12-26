@@ -50,6 +50,15 @@ import { walkPauses } from "./walk.ts";
 import { createControlSupervisor } from "./supervisor.ts";
 import { serveLive } from "./live-control.ts";
 import type { Mission, MissionChoice, WorkshopAction } from "./mission.ts";
+import { SkillRegistry } from "./skill-library.ts";
+import {
+  SkillRequestQueue,
+  executeSkillRequest,
+  parseSkillCommand,
+  type HomesteadSkillHomeLike,
+  type QueuedSkillRequest,
+  type SkillRunRecord,
+} from "./skill-runner.ts";
 import { updateWork, type WorkResult } from "./work-plan.ts";
 import { miningOrder } from "./mining-order.ts";
 import { selectFood } from "./expedition.ts";
@@ -137,8 +146,44 @@ export async function runProfile(profile: Profile) {
   let death: Death | undefined;
   let nextHomeAttemptAt = 0;
   const supervisor = createControlSupervisor();
+  const skillRegistry = new SkillRegistry();
+  const skillQueue = new SkillRequestQueue();
+  type ActiveSkill = {
+    request: QueuedSkillRequest;
+    startedAt: number;
+    controller: AbortController;
+  };
+  let currentSkill: ActiveSkill | undefined;
+  const cancelSkillWork = (reason: string) => {
+    const cleared = skillQueue.clear();
+    const current = currentSkill;
+    if (current && !current.controller.signal.aborted)
+      current.controller.abort(new Error(reason));
+    return { cleared, cancelledCurrent: !!current };
+  };
+  const skillStatus = () => ({
+    queued: skillQueue.list().map((request) => ({
+      id: request.id,
+      skillId: request.skillId,
+      params: request.params,
+      source: request.source,
+      requestedAt: request.requestedAt,
+    })),
+    current: currentSkill
+      ? {
+          id: currentSkill.request.id,
+          skillId: currentSkill.request.skillId,
+          params: currentSkill.request.params,
+          source: currentSkill.request.source,
+          requestedAt: currentSkill.request.requestedAt,
+          startedAt: currentSkill.startedAt,
+        }
+      : undefined,
+    last: mission?.lastSkill,
+  });
   let stopLifecycleHalted = false;
   const requestStop = (source = "control") => {
+    cancelSkillWork(source);
     if (!shutdown) {
       console.log("SESSION_STOP", source);
       if (!stopLifecycleHalted) supervisor.halt(source);
@@ -228,6 +273,7 @@ export async function runProfile(profile: Profile) {
       console.error("CONNECTION_ERROR", e.message);
     });
     b.on("end", () => {
+      cancelSkillWork("connection ended");
       if (!shutdown) {
         console.log("SESSION_STOP", "connection ended");
         if (!stopLifecycleHalted) supervisor.halt("connection ended");
@@ -249,6 +295,7 @@ export async function runProfile(profile: Profile) {
       if (profile.server.acceptResourcePack) b.acceptResourcePack();
     });
     b.on("death", () => {
+      cancelSkillWork("player died");
       supervisor.death("player died");
       currentHome?.halt();
       controller?.abort();
@@ -277,6 +324,7 @@ export async function runProfile(profile: Profile) {
     b.on("messagestr", (message, origin) => {
       if (origin === "system" && serverNotice(message, origin) && denied(message)) {
         paused = true;
+        cancelSkillWork("server denied edit");
         supervisor.halt("server denied edit");
         currentHome?.halt();
         controller?.abort();
@@ -313,11 +361,13 @@ export async function runProfile(profile: Profile) {
       stored: currentHome?.life.inventoryKnown ? currentHome.life.bank : undefined,
       error,
       ai: advisor.status(),
+      skill: skillStatus(),
       viewer: viewerUrl || undefined,
     });
     control = await serveLive(runtimePath("control"), (command) => {
       if (command === "__state") return { ok: true, state: state() };
       if (command === "stop") {
+        cancelSkillWork("control stop");
         if (!stopLifecycleHalted && !shutdown && !supervisor.closed) {
           supervisor.halt("control stop");
           stopLifecycleHalted = true;
@@ -327,6 +377,7 @@ export async function runProfile(profile: Profile) {
       }
       if (command === "halt") {
         paused = true;
+        cancelSkillWork("control halt");
         if (!shutdown) supervisor.halt("control halt");
         controller?.abort();
         currentHome?.halt();
@@ -350,6 +401,7 @@ export async function runProfile(profile: Profile) {
       if (command.startsWith("task ") && command.slice(5).trim()) {
         if (
           busy ||
+          currentSkill ||
           (mission!.task && mission!.task.status === "running" && !paused)
         )
           return {
@@ -357,9 +409,63 @@ export async function runProfile(profile: Profile) {
             error: "Finish or pause the active task before replacing it",
           };
         goalChange = command.slice(5).trim();
+        cancelSkillWork("goal replaced");
         supervisor.replaceTask(`goal: ${goalChange}`);
         paused = false;
         return { ok: true };
+      }
+      // Chosen behavior: live skill requests are accepted when the runner is
+      // awake/connected and no mission task/work is active. They are queued
+      // (bounded) and executed at the next safe checkpoint in the main loop.
+      // Active task/work is rejected instead of paused or clobbered.
+      if (command === "skill" || command.startsWith("skill ")) {
+        let parsed: ReturnType<typeof parseSkillCommand>;
+        try {
+          parsed = parseSkillCommand(command);
+        } catch (failure) {
+          return {
+            ok: false,
+            error: failure instanceof Error ? failure.message : String(failure),
+          };
+        }
+        if (!skillRegistry.has(parsed.skillId))
+          return {
+            ok: false,
+            error: `Unknown skill "${parsed.skillId}"; use a registered built-in skill id`,
+          };
+        if (!connected || shutdown || paused || !currentHome)
+          return {
+            ok: false,
+            error:
+              "Runner is not active; resume and connect before requesting a skill",
+          };
+        if (b.health <= 0)
+          return {
+            ok: false,
+            error: "Player is not alive; wait for respawn before requesting a skill",
+          };
+        if (currentSkill)
+          return {
+            ok: false,
+            error: `Skill "${currentSkill.request.skillId}" is already running`,
+          };
+        if (mission!.task || mission!.work)
+          return {
+            ok: false,
+            error:
+              "Runner is busy with an active task/work; finish or pause it before running a skill",
+          };
+        const queued = skillQueue.enqueue({
+          skillId: parsed.skillId,
+          ...(parsed.params !== undefined ? { params: parsed.params } : {}),
+          source: "control",
+          reason: "Live control skill request",
+        });
+        if (!queued.ok) return { ok: false, error: queued.error };
+        return {
+          ok: true,
+          output: `Queued skill ${parsed.skillId} (${queued.position}/${skillQueue.limit})`,
+        };
       }
       return { ok: false, error: "Unknown command" };
     });
@@ -638,6 +744,7 @@ export async function runProfile(profile: Profile) {
     let recovery: { action: string; category: string; detail: string; suggestion?: string } | undefined;
     const keyOf = (choice: MissionChoice) => {
       if (choice.kind === "workshop") return choice.action;
+      if (choice.kind === "skill") return `skill:${choice.skillId}`;
       if (choice.kind !== "task") return choice.kind;
       const { action, item, site } = choice.decision;
       return action === "build" ? `build:${site}` : `${action}:${item}`;
@@ -683,6 +790,17 @@ export async function runProfile(profile: Profile) {
       project: projectEvidence(true),
       recovery,
       coolingDown: [...cooldown].filter(([, until]) => until > Date.now()).map(([key]) => key),
+      lastSkill: mission!.lastSkill
+        ? {
+            skillId: mission!.lastSkill.skillId,
+            status: mission!.lastSkill.status,
+            ok: mission!.lastSkill.ok,
+            result: mission!.lastSkill.result,
+            ...(mission!.lastSkill.error
+              ? { error: mission!.lastSkill.error }
+              : {}),
+          }
+        : undefined,
     });
     const startPlanning = () => {
       if (controller || preparedPlan || Date.now() < nextPlanAt) return;
@@ -983,6 +1101,7 @@ export async function runProfile(profile: Profile) {
         }
       }
       if (goalChange) {
+        cancelSkillWork("goal changed");
         controller?.abort();
         recoveryController?.abort();
         preparedPlan = undefined;
@@ -1036,9 +1155,109 @@ export async function runProfile(profile: Profile) {
         }
       }
       if (!active()) {
+        if (paused || shutdown || b.health <= 0)
+          cancelSkillWork("runner inactive");
         preparedPlan = undefined;
         await delay(250);
         continue;
+      }
+      // Safe skill checkpoint: awake/active, no active mission task/work and
+      // not already running a skill. Halt/stop/death/goal changes clear the
+      // queue and abort the current request through its supervisor lease.
+      if (
+        !currentSkill &&
+        skillQueue.size > 0 &&
+        !mission.task &&
+        !mission.work
+      ) {
+        const request = skillQueue.dequeue();
+        if (request) {
+          const controller = new AbortController();
+          const activeSkill: ActiveSkill = {
+            request,
+            startedAt: Date.now(),
+            controller,
+          };
+          currentSkill = activeSkill;
+          actionInFlight = `skill:${request.skillId}`;
+          busy = true;
+          let skillRecord: SkillRunRecord;
+          try {
+            skillRecord = await executeSkillRequest({
+              request,
+              bot: b,
+              supervisor,
+              home: home as unknown as HomesteadSkillHomeLike,
+              skills: skills as unknown as Parameters<
+                typeof executeSkillRequest
+              >[0]["skills"],
+              registry: skillRegistry,
+              signal: controller.signal,
+              check: () => {
+                if (!active()) throw Error("Runner is not active");
+                if (home.halted) throw Error("Homestead is halted");
+                if (b.health <= 0) throw Error("Player is dead");
+              },
+            });
+          } catch (failure) {
+            const message =
+              failure instanceof Error
+                ? failure.message
+                : String(failure);
+            skillRecord = {
+              id: request.id,
+              skillId: request.skillId,
+              ...(request.params !== undefined
+                ? { params: request.params }
+                : {}),
+              source: request.source,
+              ...(request.reason !== undefined
+                ? { reason: request.reason }
+                : {}),
+              status: "failed",
+              ok: false,
+              result: `skill_failed: ${message}`.slice(0, 500),
+              error: {
+                code: "skill_failed",
+                message: message.slice(0, 300),
+              },
+              steps: [],
+              startedAt: activeSkill.startedAt,
+              finishedAt: Date.now(),
+              durationMs: Math.max(0, Date.now() - activeSkill.startedAt),
+            };
+          } finally {
+            if (currentSkill === activeSkill) currentSkill = undefined;
+            busy = false;
+            actionInFlight = "mission";
+          }
+          mission.lastSkill = skillRecord;
+          save();
+          if (skillRecord.ok) {
+            record(
+              `skill:${skillRecord.skillId}`,
+              `Verified completion: ${skillRecord.result}`,
+            );
+            error = "";
+          } else {
+            record(
+              `skill:${skillRecord.skillId}`,
+              `Skill ${skillRecord.skillId} ${skillRecord.status}: ${skillRecord.result}`,
+            );
+            if (skillRecord.error?.code === "timeout")
+              cooldown.set(
+                `skill:${skillRecord.skillId}`,
+                Date.now() + 120000,
+              );
+            else if (skillRecord.status === "failed")
+              cooldown.set(
+                `skill:${skillRecord.skillId}`,
+                Date.now() + 120000,
+              );
+          }
+          await delay(250);
+          continue;
+        }
       }
       if (mission.status !== "running") {
         await idle();
@@ -1155,6 +1374,33 @@ export async function runProfile(profile: Profile) {
                 startedAt: now, lastProgressAt: now, stalledSlices: 0 };
               workFailures = 0;
               record("plan", choice.reason);
+            }
+          } else if (choice.kind === "skill") {
+            if (!skillRegistry.has(choice.skillId)) {
+              cooldown.set(keyOf(choice), Date.now() + 120000);
+              record("defer", `Unknown skill "${choice.skillId}"`);
+              nextPlanAt = Date.now() + 10000;
+            } else {
+              const queued = skillQueue.enqueue({
+                skillId: choice.skillId,
+                ...(choice.params !== undefined
+                  ? { params: choice.params }
+                  : {}),
+                source: "mission",
+                reason: choice.reason,
+              });
+              if (queued.ok) {
+                record(
+                  "plan",
+                  `Queued skill ${choice.skillId}: ${choice.reason}`,
+                );
+                nextPlanAt = Date.now() + 10000;
+                if (!mission.work) continue;
+              } else {
+                cooldown.set(keyOf(choice), Date.now() + 120000);
+                record("defer", queued.error);
+                nextPlanAt = Date.now() + 10000;
+              }
             }
           } else if (choice.kind === "task") {
             mission.work = undefined;
@@ -1338,6 +1584,7 @@ export async function runProfile(profile: Profile) {
       await delay(250);
     }
   } finally {
+    cancelSkillWork("runner closed");
     shutdown = true;
     supervisor.close();
     controller?.abort();

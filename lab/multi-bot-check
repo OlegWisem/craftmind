@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Isolated 3-agent + owner multi-client collaboration lab.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+project="$PWD"
+d=$(mktemp -d /tmp/multibot-lab.XXXXXXXX)
+echo "Multi-bot lab $d"
+cp state/server/{eula.txt,server.properties} "$d/"
+ln -s "$project"/state/server/{server.jar,versions,libraries} "$d/"
+cd "$d"
+grep -q '^eula=true' eula.txt
+sed -i 's/^server-port=.*/server-port=25684/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=peaceful/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=multibot/;s/^level-type=.*/level-type=minecraft\\:flat/;s/^level-seed=.*/level-seed=1567/;s/^max-players=.*/max-players=8/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/;s/^online-mode=.*/online-mode=false/;s/^view-distance=.*/view-distance=6/;s/^simulation-distance=.*/simulation-distance=4/' server.properties
+grep -qx 'server-ip=127.0.0.1' server.properties
+grep -qx 'server-port=25684' server.properties
+grep -qx 'online-mode=false' server.properties
+mkdir -p team-state
+exec 4>"$project/state/multibot-25684.lock"
+flock -w 300 4
+mkfifo -m 600 console
+exec 3<>console
+/usr/bin/java -Xms512M -Xmx1600M -jar server.jar nogui <&3 >test.log 2>&1 &
+server=$!
+finish_lab(){
+ if kill -0 "$server" 2>/dev/null; then printf 'stop\n' >&3; fi
+ wait "$server"
+}
+trap finish_lab EXIT
+for attempt in {1..180}; do
+ kill -0 "$server" || { tail -40 test.log; exit 1; }
+ if grep -Fq 'Done (' test.log; then break; fi
+ sleep 1
+done
+grep -Fq 'Done (' test.log
+cd "$project"
+LAB_TIMEOUT="${LAB_TIMEOUT:-300}" timeout "$(( ${LAB_TIMEOUT:-300} + 45 ))" node test/multi-bot-lab.ts "$d"

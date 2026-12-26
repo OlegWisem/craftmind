@@ -19,7 +19,7 @@ import {
 export const DEFAULT_KNOWLEDGE_DIR = fileURLToPath(
   new URL("../docs/skills/", import.meta.url),
 );
-export const DEFAULT_KNOWLEDGE_INDEX_MAX_CHARS = 1600;
+export const DEFAULT_KNOWLEDGE_INDEX_MAX_CHARS = 2200;
 export const DEFAULT_CARD_RENDER_MAX_CHARS = 4000;
 export const MAX_KNOWLEDGE_CARD_CHARS = 12000;
 

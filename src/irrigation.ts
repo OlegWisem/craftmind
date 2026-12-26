@@ -3,7 +3,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Bot } from "mineflayer";
 import type { Vec3 } from "vec3";
 import { directions } from "./land.ts";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 import { air, inside, xyz } from "./world.ts";
 
 const source = (b: Bot, p: Vec3) => {
@@ -91,54 +97,79 @@ export function waterAccess(s: Skills, sources: Vec3[]) {
   return [...stands.values()];
 }
 
-export async function fetchWater(s: Skills, marker: Vec3) {
+export async function fetchWater(
+  s: Skills,
+  marker: Vec3,
+  supervisor?: ControlSupervisor,
+) {
   const b = s.b;
-  s.check();
-  if (!s.count("bucket") || s.threat()) return false;
-  const sources = b.findBlocks({
-    matching: b.registry.blocksByName.water.id,
-    point: marker,
-    maxDistance: 15,
-    count: 160,
-    useExtraInfo: (block) =>
-      inside(s.z.build, block.position) &&
-      Number(block.getProperties().level) === 0 &&
-      air(s.read(block.position.offset(0, 1, 0))),
-  });
-  const access = waterAccess(s, sources);
-  if (!access.length) return false;
-  await s.go(
-    new pf.goals.GoalCompositeAny(
-      access.map(({ stand }) => new pf.goals.GoalBlock(...xyz(stand))),
-    ),
+  return await withControlLease(
+    b,
+    supervisor ?? s.supervisor ?? supervisorForBot(b),
+    async (lease) => {
+      s.check();
+      lease?.check();
+      if (!s.count("bucket") || s.threat()) return false;
+      const sources = b.findBlocks({
+        matching: b.registry.blocksByName.water.id,
+        point: marker,
+        maxDistance: 15,
+        count: 160,
+        useExtraInfo: (block) =>
+          inside(s.z.build, block.position) &&
+          Number(block.getProperties().level) === 0 &&
+          air(s.read(block.position.offset(0, 1, 0))),
+      });
+      const access = waterAccess(s, sources);
+      if (!access.length) return false;
+      await runControlAction(
+        b,
+        () =>
+          s.go(
+            new pf.goals.GoalCompositeAny(
+              access.map(({ stand }) => new pf.goals.GoalBlock(...xyz(stand))),
+            ),
+          ),
+        { cleanup: "control" },
+      );
+      s.check();
+      lease?.check();
+      const spot = access.find(({ stand }) =>
+        b.entity.position.floored().equals(stand),
+      );
+      const bucket = b.inventory.items().find((i) => i.name === "bucket");
+      if (!spot || !bucket) return false;
+      const { water, stand } = spot;
+      await runControlAction(b, () => b.equip(bucket, "hand"), {
+        cleanup: "use",
+      });
+      await runControlAction(b, () => b.lookAt(aim(water), true), {
+        cleanup: "control",
+      });
+      s.check();
+      lease?.check();
+      if (
+        s.threat() ||
+        !b.entity.onGround ||
+        !b.entity.position.floored().equals(stand) ||
+        !dryBank(s, stand) ||
+        !renewable(s, water) ||
+        !visibleSurface(b, b.entity.position, water) ||
+        b.heldItem?.name !== "bucket"
+      )
+        return false;
+      const before = s.count("water_bucket");
+      await runControlAction(b, () => b.activateItem(), { cleanup: "use" });
+      await runControlAction(b, () => delay(500), { cleanup: "use" });
+      await runControlAction(b, () => b.deactivateItem(), { cleanup: "use" });
+      s.check();
+      lease?.check();
+      if (s.count("water_bucket") <= before)
+        throw Error("water bucket unconfirmed");
+      return true;
+    },
+    { category: "use", label: "fetch-water" },
   );
-  const spot = access.find(({ stand }) =>
-    b.entity.position.floored().equals(stand),
-  );
-  const bucket = b.inventory.items().find((i) => i.name === "bucket");
-  if (!spot || !bucket) return false;
-  const { water, stand } = spot;
-  await b.equip(bucket, "hand");
-  await b.lookAt(aim(water), true);
-  s.check();
-  if (
-    s.threat() ||
-    !b.entity.onGround ||
-    !b.entity.position.floored().equals(stand) ||
-    !dryBank(s, stand) ||
-    !renewable(s, water) ||
-    !visibleSurface(b, b.entity.position, water) ||
-    b.heldItem?.name !== "bucket"
-  )
-    return false;
-  const before = s.count("water_bucket");
-  b.activateItem();
-  await delay(500);
-  b.deactivateItem();
-  s.check();
-  if (s.count("water_bucket") <= before)
-    throw Error("water bucket unconfirmed");
-  return true;
 }
 
 // Pour onto the top of the basin floor. A click on a side wall can put

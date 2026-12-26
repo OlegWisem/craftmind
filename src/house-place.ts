@@ -3,7 +3,13 @@ import { Vec3 } from "vec3";
 import type { Bot } from "mineflayer";
 import { air, inside, pos, type Point } from "./world.ts";
 import { permitted, type Land } from "./land.ts";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import { ControlStaleError, type ControlSupervisor } from "./supervisor.ts";
 import { checkBuilder, dryStand, reachHouseBlock, sight, standPosition, walkHouse, walkHouseFallback, type StandFilter } from "./house-approach.ts";
 import { alignTo } from "./walk.ts";
 import {
@@ -43,17 +49,25 @@ function cardinalFaceFromBlockTo(bot: Bot, blockPos: Vec3) {
 
 async function emptyHand(bot: Bot) {
   const slot = bot.inventory.slots.slice(36, 45).findIndex((i) => !i);
-  if (slot >= 0) bot.setQuickBarSlot(slot);
-  else if (bot.inventory.emptySlotCount() > 0) await bot.unequip("hand");
+  if (slot >= 0)
+    await runControlAction(bot, () => bot.setQuickBarSlot(slot), {
+      cleanup: "use",
+    });
+  else if (bot.inventory.emptySlotCount() > 0)
+    await runControlAction(bot, () => bot.unequip("hand"), {
+      cleanup: "use",
+    });
   else throw Error("no free hand");
-  await delay(120);
+  await runControlAction(bot, () => delay(120), { cleanup: "use" });
 }
 
 async function equipItem(bot: Bot, name: string) {
   const item = bot.inventory.items().find((i) => i.name === name);
   if (!item) throw Error("missing item " + name);
-  await bot.equip(item, "hand");
-  await delay(120);
+  await runControlAction(bot, () => bot.equip(item, "hand"), {
+    cleanup: "use",
+  });
+  await runControlAction(bot, () => delay(120), { cleanup: "use" });
 }
 
 function standCandidates(
@@ -127,50 +141,69 @@ function looseStateMatch(cell: CompiledCell, props: Record<string, string>) {
 export async function rollbackPlaced(
   bot: Bot, skills: Skills, cell: CompiledCell, item: string, before: number,
   allowedStand?: StandFilter, halted?: () => boolean,
+  supervisor?: ControlSupervisor,
 ) {
-  const target = pos(cell.at), meta = placementMeta(cell);
-  const expected = meta.finish === "plant" ? "flower_pot" :
-    meta.finish === "strip" ? item : cell.name;
-  const block = bot.blockAt(target);
-  const checkOwned = () => {
-    checkBuilder(skills,halted);
-    const current = bot.blockAt(target);
-    if (!block || current?.name !== expected || current.stateId !== block.stateId ||
-        skills.count(item) !== before-1 || !bot.canSeeBlock(current) ||
-        bot.entity.position.offset(0,1.62,0).distanceTo(target.offset(0.5,0.5,0.5)) > 4.5 ||
-        (allowedStand && !allowedStand(bot.entity.position.floored())) ||
-        /^(chest|barrel|.*furnace|smoker|hopper|.*shulker_box)$/.test(expected) ||
-        String(current.getProperties().occupied) === "true")
-      throw Error("unsafe house rollback " + cell.local.join(","));
-    return current;
-  };
-  checkOwned();
-  const kind = /_(log|wood|trapdoor|door|fence|gate|planks|shelf)$/.test(item) ? "axe" : "pickaxe";
-  const tool = ["diamond","iron","stone","wooden"].map(t=>t+"_"+kind)
-    .find(n=>skills.count(n)>0);
-  if (tool) await equipItem(bot,tool);
-  else await emptyHand(bot);
-  await bot.lookAt(target.offset(0.5,0.5,0.5),true);
-  // A paired bed or door breaks as a unit. Never dig an independent
-  // second target, even when it happens to contain another bed/door.
-  await bot.dig(checkOwned(),true);
-  await delay(350);
-  if (!air(bot.blockAt(target)?.name)) throw Error("house rollback unconfirmed");
-  if (skills.count(item) < before) {
-    const drop = bot.nearestEntity(e=>e.name==="item" &&
-      e.getDroppedItem?.()?.name===item && e.position.distanceTo(target) < 4);
-    if (drop && dryStand(bot,drop.position.floored(),allowedStand)) {
-      try {
-        await walkHouse(skills,[drop.position.floored()],allowedStand,2200,halted);
-      } catch {
+  return await withControlLease(
+    bot,
+    supervisor ?? skills.supervisor ?? supervisorForBot(bot),
+    async (lease) => {
+      const target = pos(cell.at), meta = placementMeta(cell);
+      const expected = meta.finish === "plant" ? "flower_pot" :
+        meta.finish === "strip" ? item : cell.name;
+      const block = bot.blockAt(target);
+      const checkOwned = () => {
         checkBuilder(skills,halted);
+        lease?.check();
+        const current = bot.blockAt(target);
+        if (!block || current?.name !== expected || current.stateId !== block.stateId ||
+            skills.count(item) !== before-1 || !bot.canSeeBlock(current) ||
+            bot.entity.position.offset(0,1.62,0).distanceTo(target.offset(0.5,0.5,0.5)) > 4.5 ||
+            (allowedStand && !allowedStand(bot.entity.position.floored())) ||
+            /^(chest|barrel|.*furnace|smoker|hopper|.*shulker_box)$/.test(expected) ||
+            String(current.getProperties().occupied) === "true")
+          throw Error("unsafe house rollback " + cell.local.join(","));
+        return current;
+      };
+      checkOwned();
+      const kind = /_(log|wood|trapdoor|door|fence|gate|planks|shelf)$/.test(item) ? "axe" : "pickaxe";
+      const tool = ["diamond","iron","stone","wooden"].map(t=>t+"_"+kind)
+        .find(n=>skills.count(n)>0);
+      if (tool) await equipItem(bot,tool);
+      else await emptyHand(bot);
+      await runControlAction(bot, () => bot.lookAt(target.offset(0.5,0.5,0.5),true), {
+        cleanup: "control",
+      });
+      checkOwned();
+      // A paired bed or door breaks as a unit. Never dig an independent
+      // second target, even when it happens to contain another bed/door.
+      const owned = checkOwned();
+      await runControlAction(bot, () => bot.dig(owned,true), { cleanup: "dig" });
+      await runControlAction(bot, () => delay(350), { cleanup: "dig" });
+      if (!air(bot.blockAt(target)?.name)) throw Error("house rollback unconfirmed");
+      if (skills.count(item) < before) {
+        const drop = bot.nearestEntity(e=>e.name==="item" &&
+          e.getDroppedItem?.()?.name===item && e.position.distanceTo(target) < 4);
+        if (drop && dryStand(bot,drop.position.floored(),allowedStand)) {
+          try {
+            await runControlAction(
+              bot,
+              () => walkHouse(skills,[drop.position.floored()],allowedStand,2200,halted),
+              { cleanup: "control" },
+            );
+          } catch (error) {
+            if (error instanceof ControlStaleError) throw error;
+            lease?.check();
+            checkBuilder(skills,halted);
+          }
+        }
+        await runControlAction(bot, () => delay(400), { cleanup: "control" });
       }
-    }
-    await delay(400);
-  }
-  if (skills.count(item) < before)
-    throw new HouseDropLost("house rollback stock mismatch " + cell.local.join(",") + " " + item);
-  if (skills.count(item) !== before) throw Error("house inventory changed during rollback");
+      if (skills.count(item) < before)
+        throw new HouseDropLost("house rollback stock mismatch " + cell.local.join(",") + " " + item);
+      if (skills.count(item) !== before) throw Error("house inventory changed during rollback");
+    },
+    { category: "dig", label: "rollback-placed" },
+  );
 }
 
 function overlaps(feet: Vec3, p: Vec3) {
@@ -184,8 +217,13 @@ export async function placeHouseCell(
   bot: Bot, skills: Skills, cell: CompiledCell, item: string,
   plan?: BuildPlan, onAttempt?: (text:string)=>void,
   allowedStand?: StandFilter, halted?: () => boolean,
+  supervisor?: ControlSupervisor,
 ) {
-  const check = () => checkBuilder(skills,halted);
+  return await withControlLease(
+    bot,
+    supervisor ?? skills.supervisor ?? supervisorForBot(bot),
+    async (lease) => {
+  const check = () => { checkBuilder(skills,halted); lease?.check(); };
   check();
   const target = pos(cell.at), meta = placementMeta(cell);
   const pair = plan?.pairPrimary.get(plan.cells.indexOf(cell));
@@ -255,9 +293,16 @@ export async function placeHouseCell(
       if (hereStand) {
         stands.delete(hereStand.toString());
         try {
-          await alignTo(bot,hereStand.x+0.5,hereStand.z+0.5,check,0.08,1800);
-        } catch {}
-        await delay(80);
+          await runControlAction(
+            bot,
+            () => alignTo(bot,hereStand.x+0.5,hereStand.z+0.5,check,0.08,1800),
+            { cleanup: "control" },
+          );
+        } catch (error) {
+          if (error instanceof ControlStaleError) throw error;
+          lease?.check();
+        }
+        await runControlAction(bot, () => delay(80), { cleanup: "control" });
         check();
         tried.add(hereKey);
         index = faces.findIndex(f => f.usable(bot.entity.position));
@@ -265,15 +310,27 @@ export async function placeHouseCell(
       if (index < 0) {
         if (!stands.size || tried.size >= 4) break;
         try {
-          await walkHouse(skills,[...stands.values()],allowedStand,Math.min(18000,until-Date.now()),halted);
+          await runControlAction(
+            bot,
+            () => walkHouse(skills,[...stands.values()],allowedStand,Math.min(18000,until-Date.now()),halted),
+            { cleanup: "control" },
+          );
         } catch(error) {
+          if (error instanceof ControlStaleError) throw error;
           check();
+          lease?.check();
           if (!/path |walk stuck|walk stalled|no dry stand/.test(String(error))) throw error;
           lastError = String(error);
           try {
-            await walkHouseFallback(skills,[...stands.values()],allowedStand,Math.min(12000,Math.max(1500,until-Date.now())),halted);
+            await runControlAction(
+              bot,
+              () => walkHouseFallback(skills,[...stands.values()],allowedStand,Math.min(12000,Math.max(1500,until-Date.now())),halted),
+              { cleanup: "control" },
+            );
           } catch (fallbackError) {
+            if (fallbackError instanceof ControlStaleError) throw fallbackError;
             check();
+            lease?.check();
             lastError = String(fallbackError);
             // A composite search can time out on one obstructed stand.
             // Try a few nearby individual goals under the same site filter.
@@ -284,18 +341,24 @@ export async function placeHouseCell(
               const time = Math.min(3500,until-Date.now());
               if (time<1200) break;
               try {
-                await walkHouseFallback(skills,[feet],allowedStand,time,halted);
+                await runControlAction(
+                  bot,
+                  () => walkHouseFallback(skills,[feet],allowedStand,time,halted),
+                  { cleanup: "control" },
+                );
                 reached = true;
                 break;
               } catch (error) {
+                if (error instanceof ControlStaleError) throw error;
                 check();
+                lease?.check();
                 lastError = String(error);
               }
             }
             if (!reached) break;
           }
         }
-        await delay(100);
+        await runControlAction(bot, () => delay(100), { cleanup: "control" });
         check();
         const arrived=bot.entity.position.floored();
         tried.add(arrived.toString());
@@ -304,7 +367,17 @@ export async function placeHouseCell(
         index = faces.findIndex(f=>f.usable(bot.entity.position));
         if(index<0) index = faces.findIndex(f=>f.loose(bot.entity.position));
           if(index<0 && [...stands.values()].some(feet=>standPosition(bot,feet).floored().equals(arrived))){
-          try {await alignTo(bot,arrived.x+0.5,arrived.z+0.5,check,0.08,1800);} catch {check();}
+          try {
+            await runControlAction(
+              bot,
+              () => alignTo(bot,arrived.x+0.5,arrived.z+0.5,check,0.08,1800),
+              { cleanup: "control" },
+            );
+          } catch (error) {
+            if (error instanceof ControlStaleError) throw error;
+            lease?.check();
+            check();
+          }
           index=faces.findIndex(f=>f.usable(bot.entity.position));
           if(index<0) index=faces.findIndex(f=>f.loose(bot.entity.position));
         }
@@ -319,9 +392,9 @@ export async function placeHouseCell(
     if (!wasSneaking) bot.setControlState("sneak",true);
     let accepted = false;
     try {
-      await delay(100);
-      await bot.lookAt(point,true);
-      await delay(110);
+      await runControlAction(bot, () => delay(100), { cleanup: "control" });
+      await runControlAction(bot, () => bot.lookAt(point,true), { cleanup: "control" });
+      await runControlAction(bot, () => delay(110), { cleanup: "control" });
       check();
       if (!free() || bot.heldItem?.name !== item || skills.count(item) !== countBefore)
         throw Error("house target or held item changed");
@@ -335,21 +408,27 @@ export async function placeHouseCell(
           opts:{delta: Vec3; swingArm: "right"; forceLook:"ignore"}):Promise<void>;
       };
       try {
-        await raw._placeBlockWithOptions(support,pose.dir,{delta,swingArm:"right",forceLook:"ignore"});
+        await runControlAction(
+          bot,
+          () => raw._placeBlockWithOptions(support,pose.dir,{delta,swingArm:"right",forceLook:"ignore"}),
+          { cleanup: "use" },
+        );
         accepted = true;
       } catch(error) {
+        if (error instanceof ControlStaleError) throw error;
+        lease?.check();
         lastError = String(error).slice(0,180);
       }
     } finally {
       if(!wasSneaking) bot.setControlState("sneak",false);
     }
-    await delay(220);
+    await runControlAction(bot, () => delay(220), { cleanup: "control" });
     // The block and the inventory arrive in separate packets, late on a busy
     // server. Wait for both before calling the outcome ambiguous.
     const refused = () => !accepted && /Server refused/.test(lastError);
     for (const settled = Date.now()+2500; Date.now()<settled && !refused() &&
         (skills.count(item)!==countBefore-1 || air(bot.blockAt(target)?.name ?? "air"));) {
-      await delay(50);
+      await runControlAction(bot, () => delay(50), { cleanup: "control" });
       check();
     }
     const placed = bot.blockAt(target);
@@ -381,6 +460,9 @@ export async function placeHouseCell(
     tried:tried.size, ms:50000-(until-Date.now()), lastError, pos:bot.entity.position.floored().toArray(), y:bot.entity.position.y}));
   throw Error("no legal placement for " + cell.local.join(",") + " " + cell.name +
     (lastError ? " " + lastError : " (no reachable support face)"));
+    },
+    { category: "use", label: "place-house-cell" },
+  );
 }
 
 /** Run the strip/open/toggle/plant finishing interaction for a placed cell. */
@@ -391,14 +473,25 @@ export async function finishHouseCell(
   action: "strip" | "open" | "toggle" | "plant",
   item?: string,
   allowedStand?: StandFilter, halted?: () => boolean,
+  supervisor?: ControlSupervisor,
 ) {
+  return await withControlLease(
+    bot,
+    supervisor ?? skills.supervisor ?? supervisorForBot(bot),
+    async (lease) => {
   const target = pos(cell.at);
-  await reachHouseBlock(skills,target,allowedStand,halted,feet=>action!=="open"||canOpenFrom(cell,feet),true,true);
+  lease?.check();
+  await runControlAction(
+    bot,
+    () => reachHouseBlock(skills,target,allowedStand,halted,feet=>action!=="open"||canOpenFrom(cell,feet),true,true),
+    { cleanup: "control" },
+  );
   const block = bot.blockAt(target);
   const expected = action === "plant" ? "flower_pot" : action === "strip" ? placementMeta(cell).item : cell.name;
   if (!block || block.name!==expected) throw Error("house finish changed");
   const checked = () => {
     checkBuilder(skills,halted);
+    lease?.check();
     const current = bot.blockAt(target);
     const eye = bot.entity.position.offset(0, 1.62, 0);
     // Thin blocks (open/closed trapdoors, doors, slabs) do not cover their
@@ -410,8 +503,10 @@ export async function finishHouseCell(
       throw Error("house finish changed");
     return current;
   };
-  await bot.lookAt(target.offset(0.5, 0.5, 0.5), true);
-  await delay(120);
+  await runControlAction(bot, () => bot.lookAt(target.offset(0.5, 0.5, 0.5), true), {
+    cleanup: "control",
+  });
+  await runControlAction(bot, () => delay(120), { cleanup: "control" });
   if (action === "strip") {
     const axe = ["diamond_axe", "iron_axe", "stone_axe", "wooden_axe"].find(
       (name) => bot.inventory.items().some((i) => i.name === name),
@@ -419,8 +514,11 @@ export async function finishHouseCell(
     if (!axe) throw Error("no axe for stripping");
     await equipItem(bot, axe);
     const face = cardinalFaceFromBlockTo(bot, target);
-    await bot.activateBlock(checked(), face);
-    await delay(650);
+    const blockToUse = checked();
+    await runControlAction(bot, () => bot.activateBlock(blockToUse, face), {
+      cleanup: "use",
+    });
+    await runControlAction(bot, () => delay(650), { cleanup: "use" });
     const after = bot.blockAt(target);
     if (
       after?.name !== cell.name ||
@@ -435,8 +533,11 @@ export async function finishHouseCell(
     if (!item) throw Error("missing plant item");
     await equipItem(bot, item);
     const face = new Vec3(0, 1, 0);
-    await bot.activateBlock(checked(), face);
-    await delay(450);
+    const blockToUse = checked();
+    await runControlAction(bot, () => bot.activateBlock(blockToUse, face), {
+      cleanup: "use",
+    });
+    await runControlAction(bot, () => delay(450), { cleanup: "use" });
     const after = bot.blockAt(target);
     if (after?.name !== cell.name)
       throw Error("pot plant failed " + cell.local.join(",") + " got " + after?.name);
@@ -453,8 +554,11 @@ export async function finishHouseCell(
     if (already && matchesBuildState(cell, block.name, before)) return;
     await emptyHand(bot);
     const face = cardinalFaceFromBlockTo(bot, target);
-    await bot.activateBlock(checked(), face);
-    await delay(500);
+    const blockToUse = checked();
+    await runControlAction(bot, () => bot.activateBlock(blockToUse, face), {
+      cleanup: "use",
+    });
+    await runControlAction(bot, () => delay(500), { cleanup: "use" });
     const after = bot.blockAt(target);
     if (
       !after ||
@@ -467,6 +571,9 @@ export async function finishHouseCell(
       );
     return;
   }
+    },
+    { category: "use", label: "finish-house-cell" },
+  );
 }
 
 export type RuntimeHouseOptions = {
@@ -489,6 +596,8 @@ export type RuntimeHouseOptions = {
   onAttempt?: (text: string) => void;
   onProgress?: (result: BuildStepResult) => void;
   halted?: () => boolean;
+  /** Explicit supervisor override for standalone slices. */
+  supervisor?: ControlSupervisor;
 };
 
 export function runtimeHouseReader(bot: Bot,layout:HouseLayout,zones:Land) {
@@ -505,8 +614,14 @@ export function runtimeHouseReader(bot: Bot,layout:HouseLayout,zones:Land) {
 
 export function runtimeHouseIO(opts: RuntimeHouseOptions) {
   const { bot, skills, layout, plan, journalFile, zones } = opts;
+  const supervisorOf = () =>
+    opts.supervisor ?? skills.supervisor ?? supervisorForBot(bot);
   const io: HouseBuildIO = {
     ...runtimeHouseReader(bot,layout,zones),
+    bot,
+    get supervisor() {
+      return supervisorOf();
+    },
     count: (item) => skills.count(item),
     async place(cell, item) {
       await placeHouseCell(bot, skills, cell, item, plan, opts.onAttempt, opts.allowedStand,opts.halted);
@@ -527,23 +642,32 @@ export function runtimeHouseIO(opts: RuntimeHouseOptions) {
 }
 
 export async function runHouseBuildSlice(opts: RuntimeHouseOptions, seconds: number) {
-  const { plan, layout } = opts;
-  const { io, journal } = runtimeHouseIO(opts);
-  const until = Date.now() + Math.max(1, seconds) * 1000;
-  let last: BuildStepResult = { status: "continue" };
-  let steps = 0, progress = 0;
-  const skipped = new Set<CompiledCell>();
-  io.deferred = c => skipped.has(c) || !!opts.deferred?.(c);
-  while (Date.now() < until && !opts.halted?.()) {
-    last = await houseBuildStep(layout, journal, io, plan);
-    steps++;
-    opts.onProgress?.(last);
-    if (last.status === "progress" || last.status === "reconciled") progress++;
-    if (last.status === "skipped" && last.cell) {
-      skipped.add(last.cell);
-      opts.onSkipped?.(last.cell, new Error(last.error ?? "skipped"));
-    }
-    if (last.status === "complete" || last.status === "waiting") break;
-  }
-  return { ...last, steps, progress, verified: journal.verified.length };
+  const { plan, layout, bot, skills } = opts;
+  return await withControlLease(
+    bot,
+    opts.supervisor ?? skills.supervisor ?? supervisorForBot(bot),
+    async (lease) => {
+      const { io, journal } = runtimeHouseIO(opts);
+      const until = Date.now() + Math.max(1, seconds) * 1000;
+      let last: BuildStepResult = { status: "continue" };
+      let steps = 0, progress = 0;
+      const skipped = new Set<CompiledCell>();
+      io.deferred = c => skipped.has(c) || !!opts.deferred?.(c);
+      while (Date.now() < until && !opts.halted?.()) {
+        lease?.check();
+        last = await houseBuildStep(layout, journal, io, plan);
+        lease?.check();
+        steps++;
+        opts.onProgress?.(last);
+        if (last.status === "progress" || last.status === "reconciled") progress++;
+        if (last.status === "skipped" && last.cell) {
+          skipped.add(last.cell);
+          opts.onSkipped?.(last.cell, new Error(last.error ?? "skipped"));
+        }
+        if (last.status === "complete" || last.status === "waiting") break;
+      }
+      return { ...last, steps, progress, verified: journal.verified.length };
+    },
+    { category: "use", label: "house-build" },
+  );
 }

@@ -16,7 +16,13 @@ import { groundSurvey, groundWork, grown, levelGround, room, solid, weeds, type 
 import { APRON, buildStages, forecourt, late, type BuildOrder } from "./house-schedule.ts";
 import { temporaryCell } from "./house-scaffold.ts";
 import { houseRecipes, productionBill } from "./house-production.ts";
-import type { Skills } from "./skills.ts";
+import {
+  runControlAction,
+  supervisorForBot,
+  withControlLease,
+  type Skills,
+} from "./skills.ts";
+import type { ControlSupervisor } from "./supervisor.ts";
 
 type Read = (p: Vec3) => string | undefined;
 export type PlannedHouse = {
@@ -148,6 +154,7 @@ export type BuildOptions = {
   skills: Skills;
   land: Land;
   halted: () => boolean;
+  supervisor?: ControlSupervisor;
 };
 
 export function openPlannedHouse(house: PlannedHouse, bot: Bot, land: Land) {
@@ -269,6 +276,10 @@ export async function buildPlannedHouse(house: PlannedHouse, options: BuildOptio
 
 async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: number) {
   const { bot, skills, land, halted } = options;
+  return await withControlLease(
+    bot,
+    options.supervisor ?? skills.supervisor ?? supervisorForBot(bot),
+    async (lease) => {
   const { design, layout, plan, reader } = openPlannedHouse(house, bot, land);
   const [x0, y0, z0, x1, y1, z1] = layout.bounds;
   const around = (p: Vec3) => p.x >= x0 - APRON - 1 && p.x <= x1 + APRON + 2 && p.z >= z0 - APRON - 1 && p.z <= z1 + APRON + 2;
@@ -303,8 +314,12 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
         if (Math.hypot(feet.x + 0.5 - drop.position.x, feet.z + 0.5 - drop.position.z) <= 1.2 && allowed(feet) && dryStand(bot, feet)) stands.push(feet);
       }
       if (!stands.length) continue;
-      try { await walkHouse(skills, stands, allowed, 6000, halted); } catch { check(); }
-      for (let n = 0; n < 6 && drop.isValid; n++) await delay(100);
+      try { await walkHouse(skills, stands, allowed, 6000, halted); } catch {
+        check();
+        lease?.check();
+      }
+      for (let n = 0; n < 6 && drop.isValid; n++)
+        await runControlAction(bot, () => delay(100), { cleanup: "control" });
     }
     stats.dropsLeft = drops().length;
   };
@@ -319,9 +334,14 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
       const current = bot.blockAt(p);
       if (!current || current.name !== block.name || !(weeds.test(current.name) || grown(bot,p))) return false;
       check();
-      await bot.dig(current, true);
-      await delay(100);
+      await runControlAction(bot, () => bot.dig(current, true), {
+        cleanup: "dig",
+      });
+      await runControlAction(bot, () => delay(100), { cleanup: "dig" });
     } catch (error) {
+      if (error instanceof Error && error.name === "ControlStaleError")
+        throw error;
+      lease?.check();
       check();
       console.log("HOUSE_WEED_SKIP", at.join(), block.name, String(error).slice(0, 120));
     }
@@ -332,7 +352,11 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   if (!around(bot.entity.position) || (!house.ground && !stand(bot.entity.position))) {
     const here = bot.entity.position.floored();
     const x = Math.min(x1 + APRON, Math.max(x0 - APRON, here.x)), z = Math.min(z1 + APRON, Math.max(z0 - APRON, here.z));
-    await skills.go(house.ground ? new pf.goals.GoalNearXZ(x, z, 1) : new pf.goals.GoalNear(x, y0, z, 1));
+    await runControlAction(
+      bot,
+      () => skills.go(house.ground ? new pf.goals.GoalNearXZ(x, z, 1) : new pf.goals.GoalNear(x, y0, z, 1)),
+      { cleanup: "control" },
+    );
   }
 
   if (house.ground) {
@@ -384,9 +408,14 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
     if (!half) continue;
     await reachHouseBlock(skills, half.position, stand, halted, (feet) => !feet.floored().equals(half.position.offset(0, 1, 0)), true, true);
     const dig = tool("_axe");
-    if (dig) await bot.equip(dig, "hand");
-    await bot.dig(half, true);
-    await delay(150);
+    if (dig)
+      await runControlAction(bot, () => bot.equip(dig, "hand"), {
+        cleanup: "use",
+      });
+    await runControlAction(bot, () => bot.dig(half, true), {
+      cleanup: "dig",
+    });
+    await runControlAction(bot, () => delay(150), { cleanup: "dig" });
     await gather(stand);
   }
   if (now.changed) {
@@ -411,12 +440,17 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
         if (!dig && house.brief.stone) return { status: "waiting" as const, stage: stage.name, error: "no pickaxe for the steps", item: "stone_pickaxe", progress };
         if (!room(bot, step)) return { status: "waiting" as const, stage: stage.name, error: "inventory full", full: true, progress };
         await reachHouseBlock(skills, pos(at), (p) => stand(p) && !p.floored().equals(pos(at).offset(0, 1, 0)), halted, stage.dig ?? stage.stand, true, true);
-        if (dig) await bot.equip(dig, "hand");
+        if (dig)
+          await runControlAction(bot, () => bot.equip(dig, "hand"), {
+            cleanup: "use",
+          });
         check();
         const current = bot.blockAt(pos(at),false);
         if (!current || current.name!==step) throw Error("house step changed before removal");
-        await bot.dig(current, true);
-        await delay(150);
+        await runControlAction(bot, () => bot.dig(current, true), {
+          cleanup: "dig",
+        });
+        await runControlAction(bot, () => delay(150), { cleanup: "dig" });
         if (!air(bot.blockAt(pos(at))?.name)) throw Error("step removal unconfirmed");
         progress++;
         taken++;
@@ -501,4 +535,7 @@ async function buildSlice(house: PlannedHouse, options: BuildOptions, seconds: n
   }
   return { status: complete ? "complete" as const : "waiting" as const,
     error: verification.firstIssue ?? (complete ? undefined : "temporary house steps remain"), conflicts: [...foreign], progress, verification };
+    },
+    { category: "use", label: "house-plot" },
+  );
 }

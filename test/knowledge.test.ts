@@ -139,10 +139,12 @@ test("repository knowledge cards load and validate against the builtin registry"
     "crafting-stations",
     "death-and-pickup-recovery",
     "night-and-defense",
+    "renewable-farms",
     "resource-progression",
     "safe-mining",
     "smelting-and-fuel",
     "tree-gathering",
+    "water-recovery",
   ];
   assert.deepEqual(catalog.ids(), expectedIds);
   assert.equal(catalog.size, expectedIds.length);
@@ -326,7 +328,7 @@ test("knowledge index, tag lookup and full card rendering stay bounded", () => {
   const index = catalog.index();
   assert.equal(index, catalog.index());
   assert.ok(index.length <= DEFAULT_KNOWLEDGE_INDEX_MAX_CHARS);
-  assert.match(index, /^KNOWLEDGE \(8\)/);
+  assert.match(index, /^KNOWLEDGE \(10\)/);
   for (const id of catalog.ids()) assert.ok(index.includes(id));
 
   for (const maxChars of [0, 1, 5, 20, 60, 120, 240, 500, 900]) {
@@ -346,7 +348,7 @@ test("knowledge index, tag lookup and full card rendering stay bounded", () => {
     .split("\n")
     .filter((line) => line.startsWith("- ") && !line.includes("more card"));
   assert.equal(cardLines.length, 2);
-  assert.match(limited, /6 more cards/);
+  assert.match(limited, /8 more cards/);
 
   const filtered = catalog.index({ tags: ["mining"] });
   assert.ok(filtered.includes("safe-mining"));

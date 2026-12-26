@@ -15,6 +15,15 @@ process.chdir(dir);
 const properties = readFileSync("server.properties", "utf8");
 const port = Number(properties.match(/^server-port=(\d+)$/m)![1]);
 const budgetMs = Number(process.env.NATURAL_TIMEOUT ?? 300) * 1000;
+const targetProgress = Math.max(
+  1,
+  Math.min(2000, Number(process.env.NATURAL_TARGET_PROGRESS ?? 1) || 1),
+);
+const requireComplete = process.env.NATURAL_REQUIRE_COMPLETE === "1";
+const metricsInterval = Math.max(
+  5,
+  Number(process.env.NATURAL_METRICS_INTERVAL ?? 30) || 30,
+) * 1000;
 const command = (...lines: string[]) =>
   writeFileSync("console", lines.join("\n") + "\n");
 
@@ -105,35 +114,129 @@ let naturalSpawn: Vec3 | undefined;
       const name = scout.blockAt(p);
       return !!name && /^(air|cave_air|short_grass|tall_grass|fern|leaf_litter)$/.test(name.name);
     };
-    let best: Vec3 | undefined;
-    let bestDistance = Infinity;
-    for (let dx = -28; dx <= 28; dx++)
-      for (let dz = -28; dz <= 28; dz++) {
-        const distance = dx * dx + dz * dz;
-        if (distance >= bestDistance) continue;
-        for (let y = origin.y + 8; y >= origin.y - 48; y--) {
-          const at = new Vec3(origin.x + dx, y, origin.z + dz);
-          const ground = scout.blockAt(at);
-          if (!ground || !natural.test(ground.name)) continue;
-          const feet = at.offset(0, 1, 0);
-          if (!clear(feet) || !clear(feet.offset(0, 1, 0))) continue;
-          // A small open landing keeps the test off cliffs and treetops.
-          if (
-            !clear(feet.offset(1, 0, 0)) ||
-            !clear(feet.offset(-1, 0, 0)) ||
-            !clear(feet.offset(0, 0, 1)) ||
-            !clear(feet.offset(0, 0, -1))
-          )
-            continue;
-          best = feet;
-          bestDistance = distance;
-          break;
+    type Candidate = { feet: Vec3; valid: number; logs: number; score: number };
+    const countNearbyLogs = (feet: Vec3) => {
+      let logs = 0;
+      for (let dx = -24; dx <= 24; dx += 2)
+        for (let dz = -24; dz <= 24; dz += 2) {
+          if (dx * dx + dz * dz > 24 * 24) continue;
+          for (let dy = -6; dy <= 10; dy++) {
+            const b = scout.blockAt(feet.offset(dx, dy, dz));
+            if (b && /_(log|wood)$/.test(b.name)) {
+              logs++;
+              break;
+            }
+          }
         }
+      return logs;
+    };
+    const scanProbe = (cx: number, cz: number): Candidate | undefined => {
+      const candidates: Array<{ feet: Vec3; valid: number }> = [];
+      for (let dx = -12; dx <= 12; dx++)
+        for (let dz = -12; dz <= 12; dz++) {
+          for (let y = 140; y >= 40; y--) {
+            const at = new Vec3(cx + dx, y, cz + dz);
+            const ground = scout.blockAt(at);
+            if (!ground || !natural.test(ground.name)) continue;
+            const feet = at.offset(0, 1, 0);
+            if (!clear(feet) || !clear(feet.offset(0, 1, 0))) continue;
+            // Score a 5x7 starter-cabin footprint around this natural column.
+            let valid = 0;
+            for (let fx = -3; fx <= 3; fx++)
+              for (let fz = -4; fz <= 4; fz++) {
+                const floor = scout.blockAt(new Vec3(at.x + fx, at.y, at.z + fz));
+                if (!floor || !natural.test(floor.name)) continue;
+                if (
+                  clear(new Vec3(at.x + fx, feet.y, at.z + fz)) &&
+                  clear(new Vec3(at.x + fx, feet.y + 1, at.z + fz))
+                )
+                  valid++;
+              }
+            if (valid >= 24) candidates.push({ feet, valid });
+            break;
+          }
+        }
+      candidates.sort((a, b) => b.valid - a.valid);
+      let best: Candidate | undefined;
+      for (const candidate of candidates.slice(0, 12)) {
+        const logs = countNearbyLogs(candidate.feet);
+        if (logs <= 0) continue;
+        const score = candidate.valid * 3 + Math.min(logs, 12) * 4;
+        if (!best || score > best.score)
+          best = { ...candidate, logs, score };
       }
+      return best;
+    };
+    const offsets: Array<[number, number]> = [
+      [0, 0],
+      [64, 0],
+      [-64, 0],
+      [0, 64],
+      [0, -64],
+      [128, 0],
+      [-128, 0],
+      [0, 128],
+      [0, -128],
+      [64, 64],
+      [-64, 64],
+      [64, -64],
+      [-64, -64],
+      [192, 0],
+      [-192, 0],
+      [0, 192],
+      [0, -192],
+    ];
+    let best: Candidate | undefined;
+    for (const [ox, oz] of offsets) {
+      if (ox !== 0 || oz !== 0) {
+        command(`tp LabScout ${origin.x + ox} 160 ${origin.z + oz}`);
+        await delay(850);
+        await scout.waitForChunksToLoad().catch(() => {});
+      }
+      const candidate = scanProbe(origin.x + ox, origin.z + oz);
+      console.log(
+        "NATURAL_PROBE",
+        JSON.stringify({
+          offset: [ox, oz],
+          valid: candidate?.valid ?? 0,
+          logs: candidate?.logs ?? 0,
+          feet: candidate?.feet.toArray() ?? null,
+        }),
+      );
+      if (candidate && (!best || candidate.score > best.score)) best = candidate;
+      if (best && best.valid >= 28 && best.logs >= 2) break;
+    }
+    if (!best) {
+      // Last-resort open landing near the probe origin (same natural world).
+      const base = scout.entity.position.floored();
+      for (let dx = -28; dx <= 28 && !best; dx++)
+        for (let dz = -28; dz <= 28 && !best; dz++)
+          for (let y = origin.y + 8; y >= origin.y - 48; y--) {
+            const at = new Vec3(origin.x + dx, y, origin.z + dz);
+            const ground = scout.blockAt(at);
+            if (!ground || !natural.test(ground.name)) continue;
+            const feet = at.offset(0, 1, 0);
+            if (!clear(feet) || !clear(feet.offset(0, 1, 0))) continue;
+            if (
+              !clear(feet.offset(1, 0, 0)) ||
+              !clear(feet.offset(-1, 0, 0)) ||
+              !clear(feet.offset(0, 0, 1)) ||
+              !clear(feet.offset(0, 0, -1))
+            )
+              continue;
+            best = { feet, valid: 1, logs: 0, score: 1 };
+            break;
+          }
+      void base;
+    }
     if (best) {
-      naturalSpawn = best;
-      command(`setworldspawn ${best.x} ${best.y} ${best.z}`);
-      console.log("NATURAL_SPAWN", JSON.stringify(best.toArray()));
+      naturalSpawn = best.feet;
+      command(`setworldspawn ${best.feet.x} ${best.feet.y} ${best.feet.z}`);
+      console.log(
+        "NATURAL_SPAWN",
+        JSON.stringify(best.feet.toArray()),
+        JSON.stringify({ valid: best.valid, logs: best.logs }),
+      );
       await delay(500);
     }
   } finally {
@@ -187,6 +290,7 @@ function readSurvey() {
 }
 const deadline = Date.now() + budgetMs;
 let lastProgress = "";
+let lastMetricAt = Date.now();
 try {
   while (Date.now() < deadline) {
     if (child.exitCode != null)
@@ -201,8 +305,27 @@ try {
       lastProgress = home.job.progress;
       console.log("NATURAL_PROGRESS", JSON.stringify(home.job));
     }
+    if (Date.now() - lastMetricAt >= metricsInterval) {
+      lastMetricAt = Date.now();
+      const count = (re: RegExp) => (output.match(re) ?? []).length;
+      console.log(
+        "NATURAL_METRIC",
+        JSON.stringify({
+          elapsedSeconds: Math.round((budgetMs - (deadline - Date.now())) / 1000),
+          progress: home?.job?.progress ?? null,
+          status: home?.job?.status ?? null,
+          claimed: home?.claimed === true,
+          deaths: count(/MISSION_RETRY death|death\b/gi),
+          failures: count(/MISSION_RETRY/g),
+          verifiedReceipts: count(/Verified completion:/g),
+        }),
+      );
+    }
     const progress = Number((home?.job?.progress ?? "0").split("/")[0]);
-    if (home?.claimed && progress >= 1) break;
+    const done = home?.job?.status === "done";
+    if (home?.claimed && (progress >= targetProgress || (requireComplete && done)))
+      break;
+    if (requireComplete && done && progress >= targetProgress) break;
     await delay(500);
   }
   child.kill("SIGTERM");
@@ -228,7 +351,16 @@ try {
       outputTail: output.slice(-600),
     }),
   );
-  assert.ok(progress >= 1, "natural runner made no verified starter-cabin progress");
+  if (requireComplete)
+    assert.equal(
+      home?.job?.status,
+      "done",
+      "natural runner did not complete the starter cabin: " + output.slice(-1200),
+    );
+  assert.ok(
+    progress >= targetProgress,
+    `natural runner progress ${progress} < target ${targetProgress}`,
+  );
   console.log("NATURAL_OK");
 } finally {
   if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");

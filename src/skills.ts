@@ -295,6 +295,24 @@ export function stop(b: Bot) {
 
 type BotLeaseScope = Map<Bot, ControlLease>;
 const leaseScopes = new AsyncLocalStorage<BotLeaseScope>();
+const botSupervisors = new WeakMap<Bot, ControlSupervisor>();
+
+/** Associate a bot with its shared control supervisor so standalone helpers
+ * that only receive the bot can still acquire protected leases. The binding
+ * is per bot and never crosses client instances. */
+export function bindBotSupervisor(
+  bot: Bot,
+  supervisor: ControlSupervisor | undefined,
+) {
+  if (supervisor) botSupervisors.set(bot, supervisor);
+  else botSupervisors.delete(bot);
+  return supervisor;
+}
+
+/** The supervisor explicitly bound to this bot, if any. */
+export function supervisorForBot(bot: Bot): ControlSupervisor | undefined {
+  return botSupervisors.get(bot);
+}
 
 /** The exclusive bot-control lease currently held by the active operation
  * chain for this bot, if any. Nested helpers call this to reuse the outer
@@ -379,6 +397,24 @@ export async function withControlLease<T>(
   } finally {
     scope.delete(bot);
     lease.release();
+  }
+}
+
+/** Run work under an already-acquired lease so nested helpers reuse it. */
+export async function withHeldControlLease<T>(
+  bot: Bot,
+  lease: ControlLease | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!lease) return await run();
+  const inherited = leaseScopes.getStore();
+  const scope: BotLeaseScope = new Map(inherited ?? []);
+  scope.set(bot, lease);
+  try {
+    lease.check();
+    return await leaseScopes.run(scope, run);
+  } finally {
+    scope.delete(bot);
   }
 }
 
@@ -592,7 +628,8 @@ export class Skills {
     this.b = b;
     this.z = z;
     this.guard = guard;
-    this.supervisor = supervisor;
+    if (supervisor) bindBotSupervisor(b, supervisor);
+    this.supervisor = supervisor ?? supervisorForBot(b);
     // Use the plugin registered on this client, including its protocol data.
     const MovementClass = b.pathfinder.movements
       .constructor as typeof Movements;
@@ -647,7 +684,12 @@ export class Skills {
     run: (lease: ControlLease | undefined) => Promise<T>,
     label = "move",
   ): Promise<T> {
-    return withMoveLease(this.b, this.supervisor, run, { label });
+    return withMoveLease(
+      this.b,
+      this.supervisor ?? supervisorForBot(this.b),
+      run,
+      { label },
+    );
   }
   /** Run a bot operation under this Skills supervisor, reusing an outer
    * lease from the same operation chain for nested calls. */
@@ -656,7 +698,12 @@ export class Skills {
     label: string,
     run: (lease: ControlLease | undefined) => Promise<T>,
   ): Promise<T> {
-    return withControlLease(this.b, this.supervisor, run, { category, label });
+    return withControlLease(
+      this.b,
+      this.supervisor ?? supervisorForBot(this.b),
+      run,
+      { category, label },
+    );
   }
   /** walkGoal with supervisor lease/signal and the caller's safety check. */
   async walkGoalWithLease(
@@ -1147,7 +1194,12 @@ export class Skills {
       !air(this.read(p))
     )
       throw Error("occupied or forbidden");
-    const faces = directions.filter((d) => {
+    const supportDirections = [
+      ...directions,
+      new Vec3(0, -1, 0),
+      new Vec3(0, 1, 0),
+    ];
+    const faces = supportDirections.filter((d) => {
       const v = p.plus(d),
         n = this.read(v);
       return (
@@ -1156,6 +1208,7 @@ export class Skills {
           n.endsWith("terracotta") ||
           n.endsWith("_planks") ||
           n.endsWith("_log") ||
+          n.endsWith("glass_pane") ||
           [
             "stone_bricks",
             "polished_diorite",
@@ -1165,9 +1218,9 @@ export class Skills {
             "deepslate_tiles",
             "polished_deepslate",
             "andesite",
+            "cobblestone",
           ].includes(n) ||
-          n === "glass" ||
-          n === "cobblestone") &&
+          n === "glass") &&
         b.blockAt(v)?.boundingBox === "block"
       );
     });
