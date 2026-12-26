@@ -170,13 +170,29 @@ function bedHome(initial: Record<string, any> & { silentAck?: boolean }) {
     approach: async () => {},
   };
   Object.assign(bot, {
-    entity: { position: new Vec3(1, 64, 2) },
+    entity: { position: initial.botPosition ?? new Vec3(1, 64, 2) },
     health: 20,
     food: 20,
     inventory: { items: inventory },
-    blockAt: (p: Vec3) =>
-      blocks.get(key(p)) ?? { name: "air", position: p.floored(), getProperties: () => ({}) },
-    activateBlock: async () => {
+    blockAt: (p: Vec3) => {
+      const block = blocks.get(key(p));
+      if (!block)
+        return { name: "air", position: p.floored(), getProperties: () => ({}) };
+      if (!block._wrapped) {
+        block.props = block.getProperties ? { ...block.getProperties() } : {};
+        block.getProperties = () => ({
+          ...block.props,
+          ...(block.open ? { open: true } : {}),
+        });
+        block._wrapped = true;
+      }
+      return block;
+    },
+    activateBlock: async (block: any) => {
+      if (block?.name?.endsWith("_door")) {
+        block.open = true;
+        return;
+      }
       if (!initial.silentAck)
         bot.emit("messagestr", "Respawn point set", "system");
       else bot.emit("messagestr", "You can only sleep at night", "system");
@@ -252,4 +268,24 @@ test("a successful bed pair without a server acknowledgment keeps respawn false"
   assert.deepEqual(env.placeCalls, ["white_bed"]);
   assert.deepEqual(env.state.bed, [2, 65, 4]);
   assert.equal(env.state.respawn, false);
+});
+
+test("a completed sealed cabin opens the verified starter door before placing and binding inside", async () => {
+  const doorProps = { half: "lower", facing: "north", open: false };
+  const door = {
+    name: "oak_door",
+    position: new Vec3(2, 65, 0),
+    open: false,
+    getProperties: () => doorProps,
+  };
+  const env = bedHome({
+    botPosition: new Vec3(2.5, 64, -1.5),
+    blocks: [["2,65,0", door]],
+    inventory: { white_wool: 3, oak_planks: 3 },
+  });
+  await env.home.bed(); // crafts the bed
+  await env.home.bed(); // opens the closed door, places and binds
+  assert.equal(door.open, true, "starter door was opened through a valid stand");
+  assert.deepEqual(env.state.bed, [2, 65, 4]);
+  assert.equal(env.state.respawn, true);
 });

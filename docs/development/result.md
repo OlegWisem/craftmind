@@ -244,3 +244,18 @@ Focused fixes:
 - `src/homestead.ts` `seekSheep()` scopes eight directions and expanding rings (48, 80, 112 blocks within travel), continues to approach visible sheep within permitted ground steps, and uses a 16-block near stop for scouting.
 
 Verified: `npm run check` passed; focused tests `bed-recovery`, `skills-craft`, `collection`: 22/22 passed. Remaining: fresh strict restart rerun for full `NATURAL_STRICT_OK`.
+
+### A3 follow-up — return home, open the sealed starter door, and faster wool recovery
+
+Fifth strict restart run on seed 1567 (`NATURAL_RESTART_AT=scaffold`, 1800s) reached the same successful state on alternate site `[24,71,121]`:
+
+- Same-site/same-plan restart resumed (`progressBefore 35 -> 36`), **143/143 permanent blocks**, door verified, scaffold ledger empty and all 10 stairs clear, no deaths.
+- Bed sourcing succeeded in the fixed wider search (three `white_wool`, `BED_CRAFT white_bed`), but the runner then timed out returning to place/bind: the completed cabin door was closed, and `bed()`'s approach/placement pathfinder could not enter the sealed house from the distant sheep pasture, logging `MISSION_RETRY path timeout` until the 1800s deadline. Mixed-colour/travel search also waited too long between retries (`Sheep moved beyond reach`).
+
+Focused fixes:
+
+- `src/homestead.ts` `ensureBedAccess()` returns home when the cabin is done and the runner is far, opens the recorded closed starter door from a verified exterior stand via the `use` lease, and runs before bed placement/binding; normal inside-room placement is unaffected.
+- `src/skills.ts` `gatherWool()` now retries approaching a moving sheep up to four times before failing and retries within the attack window without consuming attacks when a sheep steps away; `bed()` source retries use 1.2–2.5s in finished-cabin recovery instead of 15s (still 45s during wall construction to avoid starving it).
+- Added `test/bed-recovery.test.ts` regression for a sealed completed cabin opening the recorded door before inside placement/binding; 6/6 bed-recovery tests pass.
+
+Verified: `npm run check` passed; focused tests `bed-recovery`, `skills-craft`, `collection`: 23/23 passed. Remaining: strict restart rerun to complete bed binding, controlled respawn probe, strict marker.

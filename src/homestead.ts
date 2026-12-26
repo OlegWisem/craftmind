@@ -2422,8 +2422,12 @@ export class HomesteadBot {
         console.log("BED_SHEEP_SEARCH_FAILED", String(seekError).slice(0, 140));
       }
     }
-    // While walls remain, do not let a wool trip starve construction.
-    this.bedRetry = Date.now() + (allowSearch ? 15000 : 45000);
+    // During building do not starve construction; after the cabin is
+    // complete retry quickly so a wandering sheep does not cost 15s each.
+    const noSheep = /No sheep found/.test(String(error));
+    this.bedRetry = Date.now() + (
+      allowSearch ? (noSheep ? 2500 : 1200) : 45000
+    );
     return true;
   }
   sheepSearch = 0;
@@ -2915,6 +2919,75 @@ export class HomesteadBot {
     return { gained, remaining };
   }
 
+  private async ensureBedAccess(home: Home, sk: Skills, target: Vec3) {
+    if (home.job?.status !== "done") return;
+    const b = this.bot;
+    const marker = pos(home.site.marker);
+    if (b.entity.position.distanceTo(marker) > 16) {
+      try {
+        await sk.go(new goals.GoalNear(...xyz(marker), 4), 90000, 12000);
+        console.log("BED_RETURN", xyz(b.entity.position), xyz(marker));
+      } catch (error) {
+        if (!this.ready() || this.halted) throw error;
+        console.log("BED_RETURN_FAILED", String(error).slice(0, 140));
+      }
+    }
+    const plan = home.job?.plan;
+    const base = home.site?.base;
+    if (!plan || !base) return;
+    const [bx, by, bz] = base;
+    const width = Number(plan.width);
+    const length = Number(plan.length);
+    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(length)) return;
+    const insideHouse = (p: Vec3) =>
+      p.x >= bx && p.x < bx + width &&
+      p.z >= bz && p.z < bz + length &&
+      p.y >= by && p.y < by + 5;
+    if (insideHouse(b.entity.position)) return;
+    const doorPos = pos(base).offset(Math.floor(width / 2), 1, 0);
+    const doorName = (plan.wood ?? home.site.wood) + "_door";
+    const door = b.blockAt(doorPos);
+    if (!door || door.name !== doorName) return;
+    if (String(door.getProperties?.().open) === "true") return;
+    const outside = doorPos.offset(0, -1, -1);
+    if (b.entity.position.distanceTo(outside) > 1.6) {
+      try {
+        await sk.go(
+          new goals.GoalNear(outside.x + 0.5, outside.y, outside.z + 0.5, 0.8),
+          60000,
+          8000,
+        );
+      } catch (error) {
+        if (!this.ready() || this.halted) throw error;
+        console.log("BED_DOOR_WALK_FAILED", String(error).slice(0, 140));
+      }
+    }
+    const current = b.blockAt(doorPos);
+    if (!current || current.name !== doorName) return;
+    if (String(current.getProperties?.().open) === "true") return;
+    try {
+      await sk.approach(doorPos, 3);
+      await this.withLease(sk, "use", "bed-door", (lease) =>
+        runWithControlLease(
+          this.bot,
+          lease,
+          () => b.activateBlock(current),
+          { cleanup: "use" },
+        ),
+      );
+      await delay(350);
+      console.log(
+        "BED_DOOR_OPEN",
+        xyz(doorPos),
+        String(b.blockAt(doorPos)?.getProperties?.().open),
+      );
+    } catch (error) {
+      if (!this.ready() || this.halted) throw error;
+      console.log("BED_DOOR_OPEN_FAILED", String(error).slice(0, 140));
+    }
+    void target;
+  }
+
   async bed() {
     this.halted = false;
     const h = this.load(),
@@ -2940,9 +3013,9 @@ export class HomesteadBot {
         return new Set(props.map(p=>p.part)).size===2 && props[0].facing===props[1].facing;
       };
       if (!h.pendingBed) {
-        if (around.some(p=>!air(this.read(p)))) throw Error("bed needs two clear blocks");
         const bedItem = b.inventory.items().find(i => i.name.endsWith("_bed"));
         if (!bedItem) {
+          if (around.some(p=>!air(this.read(p)))) throw Error("bed needs two clear blocks");
           const wool: Record<string, number> = {};
           for (const item of b.inventory.items())
             if (item.name.endsWith("_wool"))
@@ -2972,8 +3045,12 @@ export class HomesteadBot {
           }
           return;
         }
+        await this.ensureBedAccess(h, sk, target);
+        if (around.some(p=>!air(this.read(p)))) throw Error("bed needs two clear blocks");
         h.pendingBed={at:xyz(target),name:bedItem.name,before:sk.count(bedItem.name)};
         this.save(h);
+      } else {
+        await this.ensureBedAccess(h, sk, target);
       }
       const pending=h.pendingBed;
       if (pending.at.join()!==xyz(target).join()) throw Error("Bed placement site changed");
@@ -2986,6 +3063,8 @@ export class HomesteadBot {
       delete h.pendingBed;
       this.save(h);
       console.log("BED_PLACED",h.bed);
+    } else {
+      await this.ensureBedAccess(h, sk, target);
     }
     await sk.approach(target, 3);
     const bed = b.blockAt(target);

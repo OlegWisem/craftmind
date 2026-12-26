@@ -1959,30 +1959,59 @@ export class Skills {
     const allowed = (p: Vec3) => inside(this.z.travel,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
     const sheep = this.woolSheep();
     if (!sheep) throw Error("No sheep found in the authorized gathering area");
-    await this.go(new goals.GoalNear(...xyz(sheep.position),2));
-    if (!sheep.isValid || !allowed(sheep.position) || sheep.position.distanceTo(b.entity.position)>3.5) throw Error("Sheep moved beyond reach");
+    const approachSheep = async () => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        this.check();
+        if (!sheep.isValid) return;
+        if (!allowed(sheep.position)) throw Error("Sheep moved beyond reach");
+        if (sheep.position.distanceTo(b.entity.position) <= 3.3) return;
+        try {
+          await this.go(new goals.GoalNear(...xyz(sheep.position), 2));
+        } catch (error) {
+          this.check();
+          if (/outside zone|stopped|inventory full/.test(String(error))) throw error;
+        }
+        await delay(150);
+      }
+      if (!sheep.isValid) return;
+      if (!allowed(sheep.position) || sheep.position.distanceTo(b.entity.position) > 3.8)
+        throw Error("Sheep moved beyond reach");
+    };
+    await approachSheep();
+    if (!sheep.isValid) throw Error("Sheep moved beyond reach");
     const shears = b.inventory.items().find(item=>item.name === "shears");
     const before = this.woolCounts();
     const deathSite = sheep.position.clone();
     if (shears) {
       await runControlAction(this.b, () => b.equip(shears,"hand"), { cleanup: "use" });
+      await approachSheep();
       await runControlAction(this.b, () => b.activateEntity(sheep), { cleanup: "use" });
     }
     else {
       const sword = b.inventory.items().find(item=>item.name.endsWith("_sword"));
       if (sword) await runControlAction(this.b, () => b.equip(sword,"hand"), { cleanup: "use" });
-      // Eight hits by hand, and a hurt sheep runs.
+      // Eight hits by hand, and a hurt sheep runs; retry approach without
+      // consuming the attack budget when it slips out of reach.
       const until = Date.now()+45000;
-      for (let hits=0;hits<16 && sheep.isValid && Date.now()<until;) {
+      let hits = 0;
+      while (hits < 24 && sheep.isValid && Date.now() < until) {
         this.check();
         if (!allowed(sheep.position) || this.threat()) break;
-        if (sheep.position.distanceTo(b.entity.position)>3) {
-          try { await this.go(new goals.GoalNear(...xyz(sheep.position),2)); }
-          catch { this.check(); await delay(500); }
-          if (!sheep.isValid || sheep.position.distanceTo(b.entity.position)>3.5) continue;
+        if (sheep.position.distanceTo(b.entity.position) > 3.2) {
+          try { await approachSheep(); }
+          catch (error) {
+            if (/Sheep moved beyond reach/.test(String(error))) {
+              await delay(250);
+              continue;
+            }
+            throw error;
+          }
+          if (!sheep.isValid) break;
         }
         await runControlAction(this.b, () => b.lookAt(sheep.position.offset(0,0.8,0),true), { cleanup: "control" });
         this.check();
+        if (!sheep.isValid) break;
+        if (sheep.position.distanceTo(b.entity.position) > 4) continue;
         b.attack(sheep); hits++;
         deathSite.set(sheep.position.x, sheep.position.y, sheep.position.z);
         await runControlAction(this.b, () => delay(700));
