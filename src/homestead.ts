@@ -2179,7 +2179,7 @@ export class HomesteadBot {
             home.respawn = true;
             this.syncHomeAfterBed(home);
           } else {
-            await delay(500);
+            await delay(Math.min(5000, Math.max(500, this.bedRetry - Date.now())));
             continue;
           }
         }
@@ -2479,8 +2479,24 @@ export class HomesteadBot {
     allowSearch = true,
   ) {
     if (!this.isBedSourceError(error)) return false;
-    console.log("BED_SOURCE_RETRY", String(error).slice(0, 160));
-    if (allowSearch && /No sheep found/.test(String(error))) {
+    const message = String(error);
+    console.log("BED_SOURCE_RETRY", message.slice(0, 160));
+    if (/Unsafe wool gathering conditions/.test(message)) {
+      const b = this.bot;
+      if (
+        /night/.test(message) ||
+        (b.time.timeOfDay >= 12000 && b.health >= 14 && b.food >= 10 && !sk.threat())
+      ) {
+        const ticks = Math.max(1, 24000 - b.time.timeOfDay);
+        const waitMs = Math.max(1000, Math.min(60000, Math.ceil(ticks * 50) + 1500));
+        this.bedRetry = Date.now() + waitMs;
+        console.log("BED_NIGHT_WAIT", Math.round(b.time.timeOfDay), Math.ceil(waitMs / 1000));
+      } else {
+        this.bedRetry = Date.now() + 5000;
+      }
+      return true;
+    }
+    if (allowSearch && /No sheep found/.test(message)) {
       try { await this.seekSheep(home, sk); } catch (seekError) {
         console.log("BED_SHEEP_SEARCH_FAILED", String(seekError).slice(0, 140));
       }

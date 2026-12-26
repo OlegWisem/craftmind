@@ -1955,7 +1955,12 @@ export class Skills {
     return this.withControl("use", "gather-wool", async () => {
     this.check();
     const b = this.b;
-    if (b.health < 14 || b.food < 10 || this.threat() || b.time.timeOfDay >= 12000) throw Error("Unsafe wool gathering conditions");
+    if (b.health < 14 || b.food < 10)
+      throw Error("Unsafe wool gathering conditions: health or food");
+    if (this.threat())
+      throw Error("Unsafe wool gathering conditions: threat");
+    if (b.time.timeOfDay >= 12000)
+      throw Error("Unsafe wool gathering conditions: night");
     const allowed = (p: Vec3) => inside(this.z.travel,p) && (this.canHuntAt ?? this.canHarvestAt)?.(p)!==false;
     const sheep = this.woolSheep();
     if (!sheep) throw Error("No sheep found in the authorized gathering area");
