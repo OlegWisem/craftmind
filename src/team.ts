@@ -319,6 +319,7 @@ export type TaskView = {
   updatedAt: number;
   completedAt?: number;
   checkpoint?: ChestTransferCheckpoint;
+  checkpointBlocked?: string;
 };
 
 export type TaskTicket = {
@@ -1229,6 +1230,7 @@ type TaskRecord = {
   updatedAt: number;
   completedAt?: number;
   checkpoint?: ChestTransferCheckpoint;
+  checkpointBlocked?: string;
 };
 
 type PlanRecord = {
@@ -2896,6 +2898,7 @@ export class TeamBoard {
             task.status === "review" &&
             (task.kind === "deliver" || task.kind === "retrieve") &&
             !!task.checkpoint &&
+            !task.checkpointBlocked &&
             task.checkpoint.worker === record.name &&
             (options.taskId === undefined || task.id === options.taskId),
         )
@@ -3017,6 +3020,7 @@ export class TeamBoard {
   blockTask(
     ticket: { taskId: string; worker: string; token: string; epoch?: number },
     detail: string,
+    options: { checkpointBlocked?: boolean } = {},
   ): boolean {
     if (typeof detail !== "string" || !detail.trim())
       throw Error("block reason required");
@@ -3024,8 +3028,24 @@ export class TeamBoard {
     return this.tx((s, { now }) => {
       const task = this.ownedTask(s, ticket);
       if (!task) return false;
-      this.toReviewTask(s, task, detail.trim(), now);
-      this.log(s, "task-blocked", task.worker ?? "", task.id + " " + detail.trim());
+      const trimmed = detail.trim();
+      const checkpointFailure =
+        !!task.checkpoint &&
+        (options.checkpointBlocked === true ||
+          /chest checkpoint .*(?:disagree|mismatch|regressed|missing|outside bounds)|chest chunk receipt mismatch|final chest checkpoint incomplete|chest checkpoint identity mismatch|shared chest .* insufficient|carried .* insufficient|inventory full for retrieval|chest destination capacity insufficient|registered chest .* missing|chest .* mismatch/i.test(
+            trimmed,
+          ));
+      this.toReviewTask(s, task, trimmed, now);
+      if (checkpointFailure) {
+        task.checkpointBlocked = trimmed.slice(0, 240);
+        this.log(
+          s,
+          "task-checkpoint-blocked",
+          task.worker ?? "",
+          task.id + " " + trimmed.slice(0, 200),
+        );
+      }
+      this.log(s, "task-blocked", task.worker ?? "", task.id + " " + trimmed);
       return true;
     });
   }

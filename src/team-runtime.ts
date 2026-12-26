@@ -598,8 +598,13 @@ export class TeamBotRuntime {
     } catch (error) {
       const message = bounded(error, 400);
       this.lastError = message;
+      const checkpointBlocked =
+        !!ticket.task.checkpoint &&
+        !/task lease was lost|lease is not current|stopped|aborted|paused|inactive|dimension outside/i.test(
+          message,
+        );
       try {
-        this.board.blockTask(ticket, message);
+        this.board.blockTask(ticket, message, { checkpointBlocked });
       } catch {}
       this.log("TEAM_TASK_FAILED", {
         member: this.identity.name,

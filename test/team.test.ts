@@ -4565,3 +4565,83 @@ test("chest checkpoint zero movement stays resumable until physical movement is 
     board.close();
   }
 });
+
+test("inconsistent chest checkpoint remainder preserves reservation and stops automatic resume", () => {
+  const config = baseConfig();
+  const { board } = initBoard(config, { cobblestone: 3 });
+  try {
+    joinAll(board, config);
+    const alpha = identityOf(config, "Alpha");
+    const beta = identityOf(config, "Beta");
+    board.addPlan(
+      plan("blocked-chest-checkpoint", [
+        task("retrieve-blocked", westDeliverArea, {
+          kind: "retrieve",
+          target: depotPoint,
+          product: "cobblestone",
+          quantity: 3,
+          reservations: { stock: { cobblestone: 3 }, chests: ["depot"] },
+        }),
+      ]),
+    );
+    const first = board.claimTask(alpha, { taskId: "retrieve-blocked" })!;
+    board.recordChestCheckpoint(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestBefore: 3,
+      carriedBefore: 0,
+    });
+    const partial = board.verifyChestTransfer(first, {
+      chestId: "depot",
+      item: "cobblestone",
+      itemType: 4,
+      itemMetadata: null,
+      chestNow: 2,
+      carriedNow: 1,
+    });
+    assert.equal(partial.remaining, 2);
+    assert.equal(board.blockTask(first, "worker crashed after first chunk"), true);
+    const resumed = board.resumeChestTask(alpha, { taskId: "retrieve-blocked" })!;
+    assert.ok(resumed);
+    assert.throws(
+      () =>
+        board.verifyChestTransfer(resumed, {
+          chestId: "depot",
+          item: "cobblestone",
+          itemType: 4,
+          itemMetadata: null,
+          chestNow: 2,
+          carriedNow: 0,
+        }),
+      /disagree/,
+    );
+    assert.equal(
+      board.blockTask(
+        resumed,
+        "chest checkpoint deltas disagree: chest 1, carried 0",
+      ),
+      true,
+    );
+    const view = board.status().tasks.find((t) => t.id === "retrieve-blocked")!;
+    assert.equal(view.status, "review");
+    assert.ok(view.checkpointBlocked, "inconsistent remainder is marked for review");
+    assert.equal(view.checkpoint?.verifiedMoved, 1);
+    assert.equal(board.status().holds.cobblestone, 3);
+    assert.equal(board.status().stock.cobblestone, 3);
+    assert.equal(
+      board.resumeChestTask(alpha, { taskId: "retrieve-blocked" }),
+      undefined,
+      "automatic resume must not loop on an inconsistent remainder",
+    );
+    assert.equal(board.resumeChestTask(alpha), undefined);
+    assert.equal(board.resumeChestTask(beta, { taskId: "retrieve-blocked" }), undefined);
+    assert.equal(board.status().holds.cobblestone, 3);
+    assert.ok(
+      board.history(50).some((event) => event.kind === "task-checkpoint-blocked"),
+    );
+  } finally {
+    board.close();
+  }
+});
