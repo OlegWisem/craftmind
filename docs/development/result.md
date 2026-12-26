@@ -212,3 +212,18 @@ Focused fixes:
 - Verified `npm run check`; focused tests `test/bed-recovery.test.ts`, `test/natural-check.test.ts`, `test/natural-strict.test.ts`, `test/climb-down.test.ts`: 22/22 passed (`climbDown` loaded/permitted landing coverage included).
 
 Remaining: rerun fresh seed-1567 strict with restart and verify cabin+door+bed+respawn+probe+scaffold plus same-plan resume.
+
+### A3 follow-up — mixed-species natural canopy and tall-tree partial harvest
+
+Third strict restart run on seed 1567 selected the other seeded natural candidate `[24,71,123]` (`jungle` wood, 9 survey trunks) and observed:
+
+- `HOME_STEP_FAILED Error: no isolated reachable tree in reviewed forest` repeated until timeout at `0/143`, with `TREE_SKIP ... plan` for almost every nearby `jungle_log` root. Independent world inspection showed natural 26.1 trees whose trunks are `jungle_log` with non-persistent `oak_leaves` canopies; `naturalTrunk()` required the same-species leaf block name and rejected them. A tall jungle tree attempt also hit `trunk too far` when the crown log exceeded reach from the available stand.
+- Controlled restart checkpoint is already verified on this path in the previous run (same site/plan/progress 35→36); no strict completion.
+
+Focused fixes:
+
+- `src/homestead.ts` `naturalTrunk()` now accepts any non-persistent `*_leaves` canopy (still rejecting player-placed persistent leaves) and retains the crown-shape check.
+- `timberInner()` now skips an individual `trunk too far` crown log with `TREE_LOG_SKIP`, harvests reachable logs in the same connected tree with bottom/remaining order tolerance, reports `TREE_PARTIAL` when the harvest is partial, and verifies the actual dropped-log receipt count instead of requiring the unreachable top; fully reachable trees still report `TREE_COMPLETE` and existing drop-mismatch failure semantics are unchanged.
+- Added `test/collection.test.ts` regression: mixed-species grown canopy accepted, persistent placed leaves rejected.
+
+Verified: `npm run check` passed; `node --test --test-isolation=none test/collection.test.ts` 9/9 passed. Remaining: fresh strict restart rerun to complete all five criteria and strict marker.

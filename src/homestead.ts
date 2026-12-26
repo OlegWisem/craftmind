@@ -783,12 +783,14 @@ export class HomesteadBot {
     let top = p;
     for (let i = 0; i < 32 && this.read(top.offset(0, 1, 0)) === name; i++)
       top = top.offset(0, 1, 0);
-    const leaves = name.replace("_log", "_leaves");
     const leaf = (x: number, y: number, z: number) => {
       const at = top.offset(x, y, z);
-      return this.read(at) === leaves && grown(this.bot, at);
+      const block = this.read(at) ?? "";
+      return block.endsWith("_leaves") && grown(this.bot, at);
     };
-    // Its own crown, not that of a tree nearby: a log pillar has none.
+    // Natural 26.1 worlds can place a mixed-species leaf canopy over a log
+    // species. Any non-persistent leaf canopy counts; player-placed leaves do
+    // not. Its own crown, not a bare log pillar.
     return leaf(0, 1, 0) &&
       [leaf(1, 0, 0), leaf(-1, 0, 0), leaf(0, 0, 1), leaf(0, 0, -1)].filter(Boolean).length >= 2;
   }
@@ -1330,132 +1332,149 @@ export class HomesteadBot {
           () => b.equip(tool, "hand"),
           { cleanup: "use" },
         );
+      const cut: Vec3[] = [];
+      let partial = false;
       for (const v of column) {
         sk.check();
-        const log = b.blockAt(v);
-        if (!log || log.name !== name || !canLog(v))
-          throw Error("tree changed");
-        const above = this.read(v.offset(0, 1, 0));
-        if (
-          !air(above) &&
-          !above?.endsWith("_leaves") &&
-          above !== "vine" &&
-          v.y !== column[0].y
-        )
-          throw Error("tree changed");
-        const center = v.offset(0.5, 0.5, 0.5);
-        let eye = b.entity.position.offset(0, 1.62, 0);
-        if (eye.distanceTo(center) > 4.4) {
-          try {
-            await sk.go(
-              new goals.GoalNear(
-                v.x + 0.5,
-                b.entity.position.y,
-                v.z + 0.5,
-                1.2,
-              ),
-              6000,
-              1000,
-            );
-            sk.check();
-          } catch (error) {
-            if (/outside zone|stopped/.test(String(error))) throw error;
-            sk.check();
-          }
-          eye = b.entity.position.offset(0, 1.62, 0);
-        }
-        if (eye.distanceTo(center) > 4.4 && !(await repositionFor(v)))
-          throw Error("trunk too far");
-        const aim = (targetPos: Vec3) => {
-          const eyeNow = b.entity.position.offset(0, 1.62, 0);
-          const centerNow = targetPos.offset(0.5, 0.5, 0.5);
-          const dx = eyeNow.x - centerNow.x,
-            dz = eyeNow.z - centerNow.z;
-          return Math.abs(dx) > Math.abs(dz)
-            ? centerNow.offset(Math.sign(dx) * 0.49, 0, 0)
-            : centerNow.offset(0, 0, Math.sign(dz) * 0.49);
-        };
-        let target = log;
-        let aimed = false;
-        for (let attempt = 0; attempt < 6; attempt++) {
+        try {
           sk.check();
+          const log = b.blockAt(v);
+          if (!log || log.name !== name || !canLog(v))
+            throw Error("tree changed");
+          const above = this.read(v.offset(0, 1, 0));
           if (
-            b.entity.position
-              .offset(0, 1.62, 0)
-              .distanceTo(center) > 4.4 &&
-            !(await repositionFor(v))
+            !air(above) &&
+            !above?.endsWith("_leaves") &&
+            above !== "vine" &&
+            v.y !== column[0].y &&
+            !(partial && above === name)
           )
-            throw Error("trunk too far");
-          await b.lookAt(aim(v), true);
-          await delay(120);
-          sk.check();
-          const hit = b.blockAtCursor(4.5);
-          if (hit?.position.equals(v)) {
-            aimed = true;
-            break;
+            throw Error("tree changed");
+          const center = v.offset(0.5, 0.5, 0.5);
+          let eye = b.entity.position.offset(0, 1.62, 0);
+          if (eye.distanceTo(center) > 4.4) {
+            try {
+              await sk.go(
+                new goals.GoalNear(
+                  v.x + 0.5,
+                  b.entity.position.y,
+                  v.z + 0.5,
+                  1.2,
+                ),
+                6000,
+                1000,
+              );
+              sk.check();
+            } catch (error) {
+              if (/outside zone|stopped/.test(String(error))) throw error;
+              sk.check();
+            }
+            eye = b.entity.position.offset(0, 1.62, 0);
           }
-          if (
-            hit &&
-            (hit.name.endsWith("_leaves") || hit.name === "vine") &&
-            canLog(hit.position) &&
-            b.canDigBlock(hit)
-          ) {
+          if (eye.distanceTo(center) > 4.4 && !(await repositionFor(v)))
+            throw Error("trunk too far");
+          const aim = (targetPos: Vec3) => {
+            const eyeNow = b.entity.position.offset(0, 1.62, 0);
+            const centerNow = targetPos.offset(0.5, 0.5, 0.5);
+            const dx = eyeNow.x - centerNow.x,
+              dz = eyeNow.z - centerNow.z;
+            return Math.abs(dx) > Math.abs(dz)
+              ? centerNow.offset(Math.sign(dx) * 0.49, 0, 0)
+              : centerNow.offset(0, 0, Math.sign(dz) * 0.49);
+          };
+          let target = log;
+          let aimed = false;
+          for (let attempt = 0; attempt < 6; attempt++) {
+            sk.check();
+            if (
+              b.entity.position
+                .offset(0, 1.62, 0)
+                .distanceTo(center) > 4.4 &&
+              !(await repositionFor(v))
+            )
+              throw Error("trunk too far");
+            await b.lookAt(aim(v), true);
+            await delay(120);
+            sk.check();
+            const hit = b.blockAtCursor(4.5);
+            if (hit?.position.equals(v)) {
+              aimed = true;
+              break;
+            }
+            if (
+              hit &&
+              (hit.name.endsWith("_leaves") || hit.name === "vine") &&
+              canLog(hit.position) &&
+              b.canDigBlock(hit)
+            ) {
+              await runWithControlLease(
+                this.bot,
+                lease,
+                () => b.dig(hit, true, "raycast"),
+                { cleanup: "dig" },
+              );
+              await delay(180);
+              sk.check();
+              target = b.blockAt(v) ?? target;
+              continue;
+            }
+            if (hit) throw Error("trunk obscured");
+            await delay(80);
+          }
+          if (!aimed) throw Error("trunk obscured");
+          const current = b.blockAt(v) ?? target;
+          if (!current || current.name !== name || !b.canDigBlock(current))
+            throw Error("whole tree not reachable");
+          sk.check();
+          try {
             await runWithControlLease(
               this.bot,
               lease,
-              () => b.dig(hit, true, "raycast"),
+              () => b.dig(current, true, "raycast"),
               { cleanup: "dig" },
             );
-            await delay(180);
+          } catch (error) {
+            if (
+              error instanceof ControlStaleError ||
+              !/Block not in view/.test(String(error)) ||
+              this.read(v) !== name
+            )
+              throw error;
+            await runWithControlLease(
+              this.bot,
+              lease,
+              () => b.lookAt(center, true),
+              { cleanup: "control" },
+            );
+            await delay(120);
             sk.check();
-            target = b.blockAt(v) ?? target;
+            await runWithControlLease(
+              this.bot,
+              lease,
+              () => b.dig(current, true),
+              { cleanup: "dig" },
+            );
+          }
+          for (let wait = 0; wait < 6 && this.read(v) === name; wait++)
+            await delay(50);
+          if (!air(this.read(v))) throw Error("tree cut rejected " + xyz(v));
+          dug++;
+        } catch (error) {
+          if (/trunk too far/.test(String(error))) {
+            partial = true;
+            console.log("TREE_LOG_SKIP", xyz(v), "trunk too far");
             continue;
           }
-          if (hit) throw Error("trunk obscured");
-          await delay(80);
+          throw error;
         }
-        if (!aimed) throw Error("trunk obscured");
-        const current = b.blockAt(v) ?? target;
-        if (!current || current.name !== name || !b.canDigBlock(current))
-          throw Error("whole tree not reachable");
-        sk.check();
-        try {
-          await runWithControlLease(
-            this.bot,
-            lease,
-            () => b.dig(current, true, "raycast"),
-            { cleanup: "dig" },
-          );
-        } catch (error) {
-          if (
-            error instanceof ControlStaleError ||
-            !/Block not in view/.test(String(error)) ||
-            this.read(v) !== name
-          )
-            throw error;
-          await runWithControlLease(
-            this.bot,
-            lease,
-            () => b.lookAt(center, true),
-            { cleanup: "control" },
-          );
-          await delay(120);
-          sk.check();
-          await runWithControlLease(
-            this.bot,
-            lease,
-            () => b.dig(current, true),
-            { cleanup: "dig" },
-          );
-        }
-        for (let wait = 0; wait < 6 && this.read(v) === name; wait++)
-          await delay(50);
-        if (!air(this.read(v))) throw Error("tree cut rejected " + xyz(v));
-        dug++;
       }
+      if (!dug) throw Error("trunk too far");
       cutDone = true;
-      console.log("TREE_COMPLETE", xyz(root), column.length);
-      await pickupDrops(column.length, column);
+      if (dug === column.length)
+        console.log("TREE_COMPLETE", xyz(root), column.length);
+      else
+        console.log("TREE_PARTIAL", xyz(root), dug, column.length);
+      await pickupDrops(dug, cut);
     } catch (e) {
       sk.check();
       if (dug > 0 && !cutDone) {

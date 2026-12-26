@@ -590,3 +590,29 @@ test("timber skips an unreachable log drop but does not report partial success",
     rig.cleanup();
   }
 });
+
+test("naturalTrunk accepts a grown mixed-species canopy but not placed leaves", () => {
+  const blocks = new Map<string, { name: string; persistent: string }>();
+  const put = (x: number, y: number, z: number, name: string, persistent = "false") =>
+    blocks.set([x, y, z].join(), { name, persistent });
+  for (let y = 64; y <= 66; y++) put(0, y, 0, "jungle_log");
+  put(0, 67, 0, "oak_leaves");
+  put(1, 66, 0, "oak_leaves");
+  put(-1, 66, 0, "oak_leaves");
+  const bot = {
+    blockAt: (p: Vec3) => {
+      const entry = blocks.get(p.floored().toArray().join(","));
+      if (!entry) return null;
+      return {
+        name: entry.name,
+        position: p,
+        getProperties: () => ({ persistent: entry.persistent }),
+      };
+    },
+  } as unknown as Bot;
+  const home = new HomesteadBot(bot, () => true);
+  home.read = (p: Vec3) => blocks.get(p.floored().toArray().join(","))?.name;
+  assert.equal(home.naturalTrunk(new Vec3(0, 64, 0), "jungle_log"), true);
+  put(0, 67, 0, "oak_leaves", "true");
+  assert.equal(home.naturalTrunk(new Vec3(0, 64, 0), "jungle_log"), false);
+});
