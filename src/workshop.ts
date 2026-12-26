@@ -96,6 +96,21 @@ import {
   needsDiamondRestock,
   type Target,
 } from "./progression.ts";
+export function cabinCellKeys(
+  state: {
+    site?: { base?: Point };
+    job?: { plan?: Parameters<typeof house>[1] };
+    timber?: boolean;
+  },
+  key = (p: Point) => p.join(","),
+) {
+  const keys = new Set<string>();
+  if (!state?.site?.base || !state?.job?.plan) return keys;
+  for (const cell of house(state.site.base, state.job.plan, !!state.timber))
+    keys.add(key(cell.at));
+  return keys;
+}
+
 export { gear } from "./progression.ts";
 import {
   denied,
@@ -2873,15 +2888,20 @@ export async function workshop(
   ): Promise<void> {
     if (insideRoom()) await leaveRoom();
     const skipped = s.skipped;
+    const protectedCells = cabinCellKeys(state);
+    const isProtectedCell = (p: Vec3) =>
+      protectedCells.has(`${p.x},${p.y},${p.z}`);
     const roots: { root: Vec3; species: string }[] = [];
     for (const species of preferred ? [preferred] : woodSpecies) {
       const logId = b.registry.blocksByName[species + "_log"]?.id;
       if (logId == null) continue;
       const allowedRoot = (p: Vec3) =>
-        wild
-          ? wildNatural(p) &&
-            Math.abs(p.y - b.entity.position.y) <= 24
-          : inside(s.z.travel, p) && permitted(zones, p, "forest");
+        !isProtectedCell(p) && (
+          wild
+            ? wildNatural(p) &&
+              Math.abs(p.y - b.entity.position.y) <= 24
+            : inside(s.z.travel, p) && permitted(zones, p, "forest")
+        );
       const searchPoint = b.entity.position;
       const searchRadius = wild ? 32 : 64;
       const found = b.findBlocks({
@@ -2955,6 +2975,12 @@ export async function workshop(
       const compKey = [...comp].map((p) => p.toString()).sort().join("|");
       if (tried.has(compKey)) continue;
       tried.add(compKey);
+      if (comp.some(isProtectedCell)) {
+        for (const v of comp)
+          skipped.set(v.toString(), Date.now() + 600000);
+        console.log("TREE_SKIP", xyz(root), "cabin");
+        continue;
+      }
       const baseLog = comp.reduce((a, c) =>
         c.y < a.y || (c.y === a.y && c.x < a.x) ? c : a,
       );

@@ -259,3 +259,15 @@ Focused fixes:
 - Added `test/bed-recovery.test.ts` regression for a sealed completed cabin opening the recorded door before inside placement/binding; 6/6 bed-recovery tests pass.
 
 Verified: `npm run check` passed; focused tests `bed-recovery`, `skills-craft`, `collection`: 23/23 passed. Remaining: strict restart rerun to complete bed binding, controlled respawn probe, strict marker.
+
+### A3 follow-up — persist bed record, scope baseline to claimed site, protect cabin logs
+
+Sixth strict restart run on seed 1567 completed the key gameplay path:
+
+- `BED_CRAFT white_bed` -> `BED_DOOR_OPEN [67,72,117] true` -> `BED_PLACED [67,72,121]` -> `RESPAWN_CONFIRMED Respawn point set` on site `[65,71,117]`; **143/143 permanent blocks**, door and 10-cell scaffold cleanup observed; strict scanner initially showed 143/143 then regressions caused by later campaign work.
+- Three observer/state defects surfaced after completion:
+  1. `home.run()` saved a stale local `home` after `bed()` persisted `bed`/`respawn`, so `home.json` ended with `respawn:true` but no `bed`, causing `bed-record-missing`. Fixed by `syncHomeAfterBed()` after every bed call before any later `save(home)`.
+  2. The observer captured a scaffold baseline for a site that was subsequently abandoned (`SITE_GIVEN_UP` after failed preparation), so the final site `[65,71,117]` reported `scaffold-baseline-missing:10`. Fixed `updateStrictObserver()` to wait for `claimed === true`, key the baseline by site base + plan + timber, and recapture/reset evidence when the site identity changes.
+  3. Post-respawn `workshop` campaign `timber` treated the completed cabin's corner `oak_log` pillars as a natural tree (`TREE_TRY [65,72,123] 3`), harvesting 3 permanent cells. Fixed `harvestTreeOnLease()` with `cabinCellKeys(state)` to exclude/forbid all current starter-cabin cells (and reject connected components touching them); added `test/workshop.test.ts` regression.
+
+Verified: `npm run check` passed; focused tests `bed-recovery`, `workshop`, `natural-check`, `natural-strict`: 25/25 passed. Remaining: rerun strict restart and observe controlled respawn probe + `NATURAL_STRICT_OK`.

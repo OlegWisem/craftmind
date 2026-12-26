@@ -674,6 +674,7 @@ let pollError: unknown;
 let strictEvidence: StrictEvidence | undefined;
 let scaffoldBaseline: ScaffoldBaseline = {};
 let baselineCaptured = false;
+let observerBaselineKey = "";
 let observerNavKey = "";
 let observerNavAt = 0;
 let probeResult: RespawnProbe | undefined;
@@ -713,13 +714,27 @@ function staticStrictReady(evidence: StrictEvidence, home: StrictHome) {
 }
 
 async function updateStrictObserver(home: StrictHome, survey: StrictSurvey) {
-  if (!observerReady || !observer || !home) return;
+  if (!observerReady || !observer || !home || home.claimed !== true) return;
   const base = Array.isArray(home.job?.base) ? home.job!.base : undefined;
   if (
     base &&
     base.length === 3 &&
     base.every((n) => Number.isSafeInteger(n))
   ) {
+    const geometry = starterGeometry(home);
+    const baselineKey = JSON.stringify([
+      geometry.base,
+      home.job?.plan,
+      !!home.timber,
+    ]);
+    if (geometry.ok && observerBaselineKey !== baselineKey) {
+      observerBaselineKey = baselineKey;
+      baselineCaptured = false;
+      scaffoldBaseline = {};
+      strictEvidence = undefined;
+      probeStarted = false;
+      probeResult = undefined;
+    }
     const navKey = base.join(",");
     if (observerNavKey !== navKey) {
       observerNavKey = navKey;
@@ -728,7 +743,6 @@ async function updateStrictObserver(home: StrictHome, survey: StrictSurvey) {
         `tp ${observerUsername} ${base[0] + 0.5} ${base[1] + 8} ${base[2] + 0.5}`,
       );
     }
-    const geometry = starterGeometry(home);
     if (
       geometry.ok &&
       !baselineCaptured &&

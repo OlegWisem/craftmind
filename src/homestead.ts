@@ -2110,11 +2110,15 @@ export class HomesteadBot {
               await this.bed();
             } catch (error) {
               if (!(await this.retryBedSource(error, home, sk))) throw error;
+            } finally {
+              this.syncHomeAfterBed(home);
             }
           }
           const latest = this.load();
-          if (latest.respawn) home.respawn = true;
-          else {
+          if (latest.respawn) {
+            home.respawn = true;
+            this.syncHomeAfterBed(home);
+          } else {
             await delay(500);
             continue;
           }
@@ -2227,11 +2231,10 @@ export class HomesteadBot {
                 throw error;
               // The walls need not wait for a sheep or wool trip.
               continue;
+            } finally {
+              this.syncHomeAfterBed(home);
             }
-            if (this.load().respawn) {
-              home.respawn = true;
-              return;
-            }
+            if (home.respawn) return;
             if (diff(cells, this.read).todo.length) continue;
             await delay(500);
             return;
@@ -2917,6 +2920,16 @@ export class HomesteadBot {
     const remaining = Object.values(b.entities).filter(nearby).length;
     console.log("GRAVE_DROPS", JSON.stringify({ gained, remaining }));
     return { gained, remaining };
+  }
+
+  private syncHomeAfterBed(home: Home) {
+    try {
+      const latest = this.load();
+      if (latest.bed) home.bed = latest.bed;
+      if (latest.pendingBed) home.pendingBed = latest.pendingBed;
+      else delete home.pendingBed;
+      if (latest.respawn) home.respawn = true;
+    } catch {}
   }
 
   private async ensureBedAccess(home: Home, sk: Skills, target: Vec3) {
