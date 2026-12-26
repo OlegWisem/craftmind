@@ -271,3 +271,17 @@ Sixth strict restart run on seed 1567 completed the key gameplay path:
   3. Post-respawn `workshop` campaign `timber` treated the completed cabin's corner `oak_log` pillars as a natural tree (`TREE_TRY [65,72,123] 3`), harvesting 3 permanent cells. Fixed `harvestTreeOnLease()` with `cabinCellKeys(state)` to exclude/forbid all current starter-cabin cells (and reject connected components touching them); added `test/workshop.test.ts` regression.
 
 Verified: `npm run check` passed; focused tests `bed-recovery`, `workshop`, `natural-check`, `natural-strict`: 25/25 passed. Remaining: rerun strict restart and observe controlled respawn probe + `NATURAL_STRICT_OK`.
+
+### D1 — Gate CraftMind's own reuse benchmark cases
+
+Implementation:
+
+- `test/reuse-result.ts` now types required (`craft.collect.logs.short`, `craft.collect.logs.tall`, `craft.collect.ore`, `craft.defense.zombie`, `craft.walk.step`), comparison (`collectblock.*`, `pvp.zombie`) and optional (`baritone.walk.step`) cases and produces the bounded `SUMMARY` with `requiredPassed`, `requiredFailed`, `requiredMissing`, `timeouts`, `skipped`, `comparisonIssues`, per-case `ms` diagnostics and `exitCode`.
+- `test/reuse-lab.ts` classifies each result line, keeps every comparison running after a failure, waits for client `end` cleanup before printing the summary, appends missing required labels as `missing`, and sets `process.exitCode` from the summary.
+- `lab/reuse-check` traps `EXIT`/`INT`/`TERM`, terminates and waits for the child timeout/lab clients, stops the loopback server cleanly, still prints summary on failure, and propagates the child exit status.
+
+Verified:
+
+- `npm run check` passed.
+- `node --test --test-isolation=none test/reuse-result.test.ts`: 5/5 passed (all-required pass, missing required, own required failure, upstream timeout visibility, optional skip/comparison failure).
+- `bash lab/reuse-check` (fresh loopback flat 26.1 world, exit code 0): required 5/5 passed — `craft.collect.logs.short` 5608ms, `craft.collect.logs.tall` 8311ms, `craft.collect.ore` 16753ms, `craft.defense.zombie` 4716ms, `craft.walk.step` 2859ms. Comparison 3 passed/1 timeout (`collectblock.logs.short` 10852ms `Timeout: Took to long to decide path to goal!`) and optional `baritone.walk.step` skipped (package not installed); summary reported `requiredPassed:5`, `requiredFailed:[]`, `requiredMissing:[]`, `comparisonIssues:["collectblock.logs.short:timeout"]`, `skipped:["baritone.walk.step"]`, `exitCode:0`. Required cases gated the exit; upstream timeout stayed visible without masking them.

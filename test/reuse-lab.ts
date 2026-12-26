@@ -8,6 +8,12 @@ import { guard } from "../src/defense.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
+import {
+  isTimeoutError,
+  reuseCaseKind,
+  summarizeReuseResults,
+  type ReuseRawResult,
+} from "./reuse-result.ts";
 
 const dir = process.argv[2];
 assert.match(dir, /^\/tmp\/reuse-lab\.[a-zA-Z0-9]+$/);
@@ -84,20 +90,31 @@ const settled = async (name: string) => {
   for (let i = 0; i < 20 && b.blockAt(new Vec3(5, -60, 0))?.name !== name; i++)
     await delay(50);
 };
-const results: Record<string, unknown>[] = [];
+const results: ReuseRawResult[] = [];
 const timed = async (label: string, fn: () => Promise<void>) => {
   const started = Date.now();
   try {
     await fn();
-    const result = { label, ok: true, ms: Date.now() - started };
+    const result = {
+      label,
+      kind: reuseCaseKind(label),
+      ok: true,
+      outcome: "passed",
+      ms: Date.now() - started,
+    };
     results.push(result);
     console.log("RESULT", JSON.stringify(result));
   } catch (error) {
+    const message = String(error);
+    const timedOut = isTimeoutError(error);
     const result = {
       label,
+      kind: reuseCaseKind(label),
       ok: false,
+      outcome: timedOut ? "timeout" : "failed",
+      timedOut,
       ms: Date.now() - started,
-      error: String(error).slice(0, 200),
+      error: message.slice(0, 200),
     };
     results.push(result);
     console.log("RESULT", JSON.stringify(result));
@@ -325,22 +342,28 @@ if (baritoneLibrary) {
     assert.equal(result?.status, "success");
     assert.equal(Math.floor(pathBot.entity.position.x), 10);
   });
-  pathBot.quit();
+  await new Promise<void>((resolve) => {
+    pathBot.once("end", () => resolve());
+    pathBot.quit();
+    setTimeout(resolve, 3000);
+  });
 } else {
-  console.log(
-    "RESULT",
-    JSON.stringify({
-      label: "baritone.walk.step",
-      skipped: "optional package not installed",
-    }),
-  );
-  b.quit();
+  const skipped = {
+    label: "baritone.walk.step",
+    kind: reuseCaseKind("baritone.walk.step"),
+    outcome: "skipped",
+    skipped: "optional package not installed",
+  };
+  results.push(skipped);
+  console.log("RESULT", JSON.stringify(skipped));
+  await new Promise<void>((resolve) => {
+    b.once("end", () => resolve());
+    b.quit();
+    setTimeout(resolve, 3000);
+  });
 }
-
-const summary = {
-  version: b.version,
-  passed: results.filter((r) => r.ok).length,
-  failed: results.filter((r) => !r.ok).length,
-  results,
-};
+// Finish client cleanup before printing the summary or setting the exit code.
+await delay(200);
+const summary = summarizeReuseResults(results, b.version);
 console.log("SUMMARY", JSON.stringify(summary));
+process.exitCode = summary.exitCode;

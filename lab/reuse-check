@@ -16,13 +16,37 @@ exec 4>"$project/state/reuse-$port.lock"
 flock -w 300 4
 mkfifo -m 600 console
 exec 3<>console
+server=""
+child=""
+cleanup(){
+  local code=$?
+  trap - EXIT INT TERM
+  set +e
+  if [[ -n "$child" ]] && kill -0 "$child" 2>/dev/null; then
+    kill -TERM "$child" 2>/dev/null
+    for _ in {1..50}; do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$child" 2>/dev/null; then kill -KILL "$child" 2>/dev/null; fi
+  fi
+  [[ -n "$child" ]] && wait "$child" 2>/dev/null
+  if [[ -n "$server" ]] && kill -0 "$server" 2>/dev/null; then
+    printf 'stop\n' >&3 2>/dev/null
+    for _ in {1..100}; do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$server" 2>/dev/null; then
+      kill -TERM "$server" 2>/dev/null
+      for _ in {1..50}; do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
+    fi
+    if kill -0 "$server" 2>/dev/null; then kill -KILL "$server" 2>/dev/null; fi
+    wait "$server" 2>/dev/null
+  fi
+  exec 3>&- 2>/dev/null
+  exec 4>&- 2>/dev/null
+  exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 /usr/bin/java -Xms384M -Xmx1400M -jar server.jar nogui <&3 >test.log 2>&1 &
 server=$!
-finish_lab(){
- if kill -0 "$server" 2>/dev/null; then printf 'stop\n' >&3; fi
- wait "$server"
-}
-trap finish_lab EXIT
 for attempt in {1..120}; do
  kill -0 "$server" || { tail -30 test.log; exit 1; }
  if grep -Fq 'Done (' test.log; then break; fi
@@ -36,4 +60,11 @@ for attempt in {1..30}; do
 done
 grep -Fq 'Test passed' test.log || { echo "Lab server did not get ready"; tail -25 test.log; exit 1; }
 cd "$project"
-timeout "${REUSE_TIMEOUT:-300}" node test/reuse-lab.ts "$d"
+timeout "${REUSE_TIMEOUT:-300}" node test/reuse-lab.ts "$d" &
+child=$!
+set +e
+wait "$child"
+status=$?
+set -e
+child=""
+exit "$status"
