@@ -8987,6 +8987,7 @@ export async function workshop(
           if (!below || !/^(grass_block|dirt|stone|cobblestone|coarse_dirt|podzol|moss_block)$/.test(below.name)) continue;
           if (insideRoomAt(p)) continue;
           if (state.bed && p.x === state.bed[0] && p.z === state.bed[2]) continue;
+          if (p.distanceTo(b.entity.position.floored()) < 2) continue;
           if (farm.has(p.x + "," + p.z)) continue;
           spots.push(p);
         }
@@ -9094,14 +9095,29 @@ export async function workshop(
             s.check();
           }
           const countBefore = s.count(item.name);
+          const levelBefore = Number(b.blockAt(comp)?.getProperties()?.level ?? 0);
           await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-          await delay(130);
-          if (s.count(item.name) >= countBefore) {
-            await delay(180);
-            if (s.count(item.name) >= countBefore) {
-              rejected.add(item.name);
-              console.log("COMPOST_REJECT", item.name);
-            }
+          await delay(220);
+          let consumed = s.count(item.name) < countBefore;
+          let leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
+          if (!consumed && !leveled) {
+            await delay(220);
+            consumed = s.count(item.name) < countBefore;
+            leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
+          }
+          if (!consumed && !leveled) {
+            // A missed click can happen while the player slides out of reach.
+            // Re-approach and try again before marking the item unusable.
+            await farmSkills.approach(comp, 3.5);
+            s.check();
+            await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
+            await delay(260);
+            consumed = s.count(item.name) < countBefore;
+            leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
+          }
+          if (!consumed && !leveled) {
+            rejected.add(item.name);
+            console.log("COMPOST_REJECT", item.name);
           }
         }
       }
@@ -9234,25 +9250,6 @@ export async function workshop(
           }
           return false;
         }
-        const immature = growing.filter((p) => !mature(p));
-        if (immature.length && kitReady("compost")) {
-          try {
-            const made = await makeCompostMeals(Math.min(8, immature.length * 2 + 2));
-            if (made > 0) {
-              record("farm", "compost-meal", made);
-              return true;
-            }
-            kitDelay("compost", 60000);
-            console.log("COMPOST_EMPTY");
-            return false;
-          } catch (error) {
-            if (error instanceof ControlStaleError) throw error;
-            s.check();
-            kitDelay("compost", 120000);
-            console.log("COMPOST_SKIP", String(error).slice(0, 140));
-            return false;
-          }
-        }
       }
       // Only forage seeds to start or minimally expand the field. Searching
       // endlessly for a full eight seeds while several crops already grow
@@ -9282,6 +9279,26 @@ export async function workshop(
           await pickup(seedSkills, "wheat_seeds", grass);
           record("farm", "gather-seeds", s.count("wheat_seeds"));
           return true;
+        }
+      }
+      const immature = growing.filter((p) => !mature(p));
+      if (immature.length && !hasSeed() && !dusk(b.time.timeOfDay) &&
+          !s.threat() && kitReady("compost")) {
+        try {
+          const made = await makeCompostMeals(Math.min(8, immature.length * 2 + 2));
+          if (made > 0) {
+            record("farm", "compost-meal", made);
+            return true;
+          }
+          kitDelay("compost", 60000);
+          console.log("COMPOST_EMPTY");
+          return false;
+        } catch (error) {
+          if (error instanceof ControlStaleError) throw error;
+          s.check();
+          kitDelay("compost", 120000);
+          console.log("COMPOST_SKIP", String(error).slice(0, 140));
+          return false;
         }
       }
       return false;
