@@ -231,6 +231,8 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
   };
   if (!inTree()) return false;
   const check = () => { if (!ready()) throw Error("climb down stopped"); };
+  // Fall damage leaves at least ~5 health even from the maximum planned drop.
+  const safeFall = () => Math.max(3, Math.min(18, b.health - 2));
   const descendLeaves = async (maxDrop: number) => {
     for (let round = 0; round < 12; round++) {
       check();
@@ -284,7 +286,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
   // survivable fall, then execute it; if edge support changes the landing,
   // re-plan from the actual supporting leaf/log instead of sleeping on air.
   const descendColumn = async () => {
-    const maxFall = Math.max(3, Math.min(12, b.health - 5));
+    const maxFall = safeFall();
     const cuttable = (block: NonNullable<ReturnType<Bot["blockAt"]>>) => {
       if (!allowed(block.position) || !b.canDigBlock(block)) return false;
       if (grown(b, block.position)) return true;
@@ -379,7 +381,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
   // adapts after every landing, so an unexpected side landing or offset
   // support cannot invalidate a long precomputed column plan.
   const digDownSupport = async () => {
-    const maxFall = Math.max(3, Math.min(12, b.health - 5));
+    const maxFall = safeFall();
     const cuttableOne = (block: NonNullable<ReturnType<Bot["blockAt"]>>) => {
       if (!allowed(block.position) || !b.canDigBlock(block)) return false;
       if (grown(b, block.position)) return true;
@@ -411,16 +413,20 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
       if (!allowed(feet) || !allowed(feet.offset(0, 1, 0))) return false;
       const before = b.entity.position.y;
       await b.dig(support, true);
-      for (let n = 0; n < 60; n++) {
+      let landed = false;
+      for (let n = 0; n < 90; n++) {
         await delay(100);
         check();
         if (b.health <= 0) throw Error("canopy fall fatal");
-        if (!inTree()) {
-          console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
-          return true;
+        if (b.entity.onGround && b.entity.position.y < before - 0.1) {
+          landed = true;
+          break;
         }
-        if (b.entity.onGround && b.entity.position.y < before - 0.1) break;
-        if (n === 59) return false;
+      }
+      if (!landed) return false;
+      if (!inTree()) {
+        console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+        return true;
       }
     }
     return !inTree();
@@ -453,7 +459,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
       // Separate treetops may have no route between them. A short fall onto
       // a known leaf/ground block is preferable to an unbounded retry here.
       if (!inTree()) return true;
-      if (b.health >= 18 && await descendLeaves(5)) return true;
+      if (await descendLeaves(safeFall())) return true;
       if (!inTree()) return true;
       if (await descendColumn()) return true;
       if (await digDownSupport()) return true;
@@ -461,7 +467,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
     }
   } else {
     if (!inTree()) return true;
-    if (b.health >= 18 && await descendLeaves(5)) return true;
+    if (await descendLeaves(safeFall())) return true;
     if (!inTree()) return true;
     if (await descendColumn()) return true;
     if (await digDownSupport()) return true;
