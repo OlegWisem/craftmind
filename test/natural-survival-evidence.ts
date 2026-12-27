@@ -2,6 +2,8 @@
 // independent from the live runner allows short regressions to reject false
 // success (crafting conversions, unrelated inventory changes, short timers)
 // before spending an hour on the full Java lab.
+import type { StrictHome, StrictSurvey } from "./natural-strict.ts";
+import type { CompletionRecord } from "../src/completion.ts";
 
 export type ConsumedEvent = {
   item?: unknown;
@@ -73,6 +75,7 @@ export type SurvivalWindowEvidence = {
   sameRunnerProcess?: boolean;
   sameConnection?: boolean;
   healthFinal?: number;
+  warpReasons?: readonly string[];
 };
 
 export type StrictHomeLike = {
@@ -101,6 +104,70 @@ export type HomeEvidence = {
   strict?: StrictHomeLike;
   gameplayConsoleCommands?: string[];
 };
+
+export function initialSiteOutcome(
+  home: StrictHome | undefined,
+  survey: StrictSurvey | undefined,
+  position: number[] | undefined,
+) {
+  const site = home?.site;
+  const chosen = survey?.chosen;
+  const isPoint = (value: number[] | undefined): value is number[] =>
+    Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+  const matches = (a: number[] | undefined, b: number[] | undefined) =>
+    isPoint(a) && isPoint(b) && a.every((value, i) => value === b[i]);
+  const blockers: string[] = [];
+  if (chosen?.reachable !== true) blockers.push("survey-route");
+  if (!site || !chosen || !site.wood || site.wood !== chosen.wood ||
+      !matches(site.base, chosen.base) || !matches(site.marker, chosen.marker))
+    blockers.push("survey-site");
+  if (home?.claimed !== true || home.dimension !== "overworld")
+    blockers.push("claim");
+  const base = site?.base;
+  if (!isPoint(position) || !isPoint(base) ||
+      Math.hypot(...position.map((value, i) => value - base[i])) > 8)
+    blockers.push("arrived");
+  return { ok: blockers.length === 0, blockers };
+}
+
+export type IronStock = {
+  raw: number;
+  ingot: number;
+  storedRaw: number;
+  storedIngot: number;
+};
+
+export function ironStockChange(before: IronStock, after: IronStock) {
+  const raw = after.raw - before.raw + after.storedRaw - before.storedRaw;
+  const ingot = after.ingot - before.ingot + after.storedIngot - before.storedIngot;
+  return {
+    picked: Math.max(0, raw),
+    converted: Math.max(0, ingot),
+    stored: Math.max(0, after.storedRaw - before.storedRaw + after.storedIngot - before.storedIngot),
+    totalEquivalent: Math.max(0, raw + ingot),
+  };
+}
+
+export function ironOrderCompleted(
+  receipt: CompletionRecord,
+  goal: string,
+  target: number,
+) {
+  const progress = progressValue(receipt.progress);
+  return receipt.action === "collect" && receipt.goal === goal &&
+    receipt.result.startsWith("Verified completion:") && receipt.taskStatus === "done" &&
+    receipt.plan?.action === "collect" && receipt.plan.item === "raw_iron" &&
+    receipt.plan.count === 3 && receipt.target === target &&
+    progress?.target === target && progress.current >= target &&
+    receipt.progress?.endsWith(" raw_iron") === true;
+}
+
+export function backAtHome(position: number[] | undefined, marker: number[] | undefined) {
+  return Array.isArray(position) && position.length === 3 &&
+    Array.isArray(marker) && marker.length === 3 &&
+    Math.hypot(position[0] - marker[0], position[2] - marker[2]) <= 12 &&
+    Math.abs(position[1] - marker[1]) <= 4;
+}
 
 export function parseFoodConsumedLine(line: string) {
   const trimmed = line.trim();
@@ -203,13 +270,14 @@ export function evaluatePostReplyProgress(
       (action): action is string => typeof action === "string" && !!action,
     ),
   );
+  const farmCounts = lastHistory?.result.match(/Harvested (\d+), replanted (\d+), baked (\d+)/i)?.slice(1);
+  const hasVerifiedResult = farmCounts
+    ? farmCounts.some((value) => Number(value) > 0)
+    : !!lastHistory?.result.startsWith("Verified completion:");
   const newHistoryResult =
     !!lastHistory &&
     lastKey !== (baseline.historyLastKey ?? "") &&
-    expectedActions.has(lastHistory.action) &&
-    (/^Verified completion:/.test(lastHistory.result) ||
-      (baseline.workAction === "farm" &&
-        /^Harvested \d+, replanted \d+, baked \d+/i.test(lastHistory.result)));
+    expectedActions.has(lastHistory.action) && hasVerifiedResult;
   const taskProgressBefore = progressValue(baseline.taskProgress);
   const taskProgressAfter = progressValue(sample.task?.progress);
   const taskProgressAdvanced =
@@ -259,9 +327,7 @@ export function resumeOutcome(resume: ResumeEvidence) {
   if (!resume.chatMessageSent) blockers.push("chat-not-sent");
   if ((resume.replies ?? 0) !== 1) blockers.push("replies");
   if (!resume.sameTaskOrWorkAfterChat) blockers.push("same-task-or-work");
-  if (
-    !(resume.progressAfterChat && resume.newResultAfterReply !== false)
-  )
+  if (resume.progressAfterChat !== true || resume.newResultAfterReply !== true)
     blockers.push("new-result-after-reply");
   return { ok: blockers.length === 0, blockers };
 }
@@ -275,10 +341,12 @@ export function windowOutcome(
       ? survival.connectedMs
       : (survival.connectedSeconds ?? 0) * 1000;
   const blockers: string[] = [];
-  if (connectedMs < targetSeconds * 1000) blockers.push("connected-window");
-  if (survival.sameRunnerProcess === false) blockers.push("runner-restarted");
-  if (survival.sameConnection === false) blockers.push("connection-restarted");
+  if (!Number.isFinite(connectedMs) || connectedMs < targetSeconds * 1000)
+    blockers.push("connected-window");
+  if (survival.sameRunnerProcess !== true) blockers.push("runner-restarted");
+  if (survival.sameConnection !== true) blockers.push("connection-restarted");
   if (!((survival.healthFinal ?? 0) > 0)) blockers.push("health");
+  if (survival.warpReasons?.length) blockers.push("warp");
   return {
     ok: blockers.length === 0,
     blockers,

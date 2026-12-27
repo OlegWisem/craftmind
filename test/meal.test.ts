@@ -184,6 +184,32 @@ test("previous hotbar slot is restored after eating when possible", async () => 
   assert.equal(bot.food, 20);
 });
 
+test("hunger before the inventory packet still produces an observed meal receipt", async (context) => {
+  const { bot, stacks, counts } = mealBot({
+    consume: async () => { bot.food = 20; },
+  });
+  const log = context.mock.method(console, "log", () => {});
+  const client = bot as unknown as Bot;
+  const meal = eatOnce(client, bot.inventory.items()[0] as Item);
+  await delay(0);
+  assert.equal(counts().consumes, 1);
+  assert.equal(eating(client), true);
+  assert.equal(log.mock.callCount(), 0);
+  stacks[0].count--;
+  assert.equal(await meal, true);
+  assert.equal(eating(client), false);
+  const [event, data] = log.mock.calls[0].arguments;
+  assert.equal(event, "FOOD_CONSUMED");
+  assert.deepEqual(JSON.parse(data as string), {
+    item: "bread",
+    foodBefore: 17,
+    foodAfter: 20,
+    countBefore: 3,
+    countAfter: 2,
+    confirmedBy: "food",
+  });
+});
+
 test("a resolved consume without food increase or stack consumption is rejected", async () => {
   const noChange = mealBot({ consume: () => Promise.resolve() });
   assert.equal(

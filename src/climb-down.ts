@@ -35,6 +35,35 @@ const pocketDirs: ReadonlyArray<readonly [number, number]> = [
 ];
 
 type PocketPlan = { cuts: Vec3[]; dir: Vec3; exit: Vec3 };
+type PocketBlock = NonNullable<ReturnType<Bot["blockAt"]>>;
+const pocketHazard = /^(water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column)$/;
+const pocketAir = (block: PocketBlock) =>
+  block.boundingBox === "empty" && !pocketHazard.test(block.name);
+
+function pocketCuttable(b: Bot, block: PocketBlock): boolean {
+  const at = block.position;
+  if (grown(b, at)) return true;
+  if (!/_log$/.test(block.name)) return false;
+
+  // Logs lack leaves' persistent flag. Require a rooted trunk and grown
+  // crown, and reject signs of construction in the surrounding column.
+  const read = (p: Vec3) => b.blockAt(p, false)?.name;
+  let root = at;
+  while (at.y - root.y < 24 && read(root.offset(0, -1, 0)) === block.name)
+    root = root.offset(0, -1, 0);
+  if (!soil.test(read(root.offset(0, -1, 0)) ?? "")) return false;
+  let top = at;
+  while (top.y - root.y < 24 && read(top.offset(0, 1, 0)) === block.name)
+    top = top.offset(0, 1, 0);
+  const height = top.y - root.y;
+  if (height < 2 || builtNear(read, root, height)) return false;
+  for (let dy = -2; dy <= 2; dy++) {
+    if (grown(b, top.offset(0, dy, 0))) return true;
+    for (const [dx, dz] of pocketDirs)
+      if (grown(b, top.offset(dx, dy, dz))) return true;
+  }
+  return false;
+}
 
 /** A fresh natural spawn can land on ground inside a leaf pocket with no
  * standable exit. Search local ground (including one-block terrain steps)
@@ -50,18 +79,25 @@ export function leafPocketPlan(
     return (
       !!block &&
       block.boundingBox === "block" &&
-      !/^(water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column)$/.test(
-        block.name,
-      )
+      !pocketHazard.test(block.name)
     );
   };
-  const clearCell = (p: Vec3): { ok: boolean; cut: boolean } => {
+  const checked = new Map<string, { ok: boolean; cut: boolean }>();
+  const inspectCell = (p: Vec3): { ok: boolean; cut: boolean } => {
     const block = b.blockAt(p, false);
     if (!block) return { ok: false, cut: false };
-    if (block.boundingBox === "empty") return { ok: true, cut: false };
-    if (allowed(p) && (grown(b, p) || /_log$/.test(block.name)))
+    if (pocketAir(block)) return { ok: true, cut: false };
+    if (allowed(p) && pocketCuttable(b, block))
       return { ok: true, cut: true };
     return { ok: false, cut: false };
+  };
+  const clearCell = (p: Vec3) => {
+    const key = p.toString();
+    const known = checked.get(key);
+    if (known) return known;
+    const cell = inspectCell(p);
+    checked.set(key, cell);
+    return cell;
   };
   // A standing cell has two clear body blocks and solid ground below.
   const standable = (p: Vec3) => {
@@ -77,10 +113,10 @@ export function leafPocketPlan(
   // means the source head level above the landing column must be clear.
   const enter = (from: Vec3, to: Vec3) => {
     const cells = from.y < to.y
-      ? [from.offset(0, 2, 0), to, to.offset(0, 1, 0)]
+      ? [from.offset(0, 2, 0), to.offset(0, 1, 0), to]
       : from.y > to.y
-        ? [to, to.offset(0, 1, 0), to.offset(0, 2, 0)]
-        : [to, to.offset(0, 1, 0)];
+        ? [to.offset(0, 2, 0), to.offset(0, 1, 0), to]
+        : [to.offset(0, 1, 0), to];
     if (!solid(to.offset(0, -1, 0))) return;
     const cuts: Vec3[] = [];
     for (const cell of cells) {
@@ -138,7 +174,7 @@ export function leafPocketPlan(
   return { cuts: best.cuts, dir, exit: best.at };
 }
 
-/** Open a natural-leaf pocket around the feet, bounded and guarded. */
+/** Open a natural foliage or trunk pocket around the feet. */
 export async function clearLeafPocket(
   b: Bot,
   ready: () => boolean,
@@ -149,22 +185,31 @@ export async function clearLeafPocket(
   const check = () => {
     if (!ready() || b.health <= 0) throw Error("leaf escape stopped");
   };
-  while (cuts < maxCuts) {
+  for (let attempt = 0; attempt < maxCuts && cuts < maxCuts; attempt++) {
     check();
     const plan = leafPocketPlan(b, b.entity.position.floored(), allowed);
     if (!plan?.cuts.length) return cuts;
-    // Dig the head cell first so the feet cell stays reachable.
-    for (const at of plan.cuts) {
-      check();
-      if (!grown(b, at) || !allowed(at)) throw Error("leaf escape changed");
+    // Validate the full trunk before any of our own cuts disconnect it from
+    // its crown. Check each block again immediately before digging.
+    const planned = plan.cuts.map((at) => {
       const block = b.blockAt(at, false);
-      if (!block) throw Error("leaf escape unloaded");
+      return { at, expected: block && pocketCuttable(b, block) ? block : null };
+    });
+    // Dig the head cell first so the feet cell stays reachable.
+    for (const { at, expected } of planned) {
+      check();
+      if (cuts === maxCuts) return cuts;
+      let block = b.blockAt(at, false);
+      if (block && pocketAir(block)) continue;
+      if (!block || !expected || !allowed(at) ||
+        block.name !== expected.name || block.stateId !== expected.stateId) break;
       await b.dig(block, true);
-      for (let n = 0; n < 20 && grown(b, at); n++) {
+      for (let n = 0; n < 20 && (!block || !pocketAir(block)); n++) {
         await delay(50);
         check();
+        block = b.blockAt(at, false);
       }
-      if (grown(b, at)) throw Error("leaf escape unconfirmed");
+      if (!block || !pocketAir(block)) throw Error("leaf escape unconfirmed");
       console.log("LEAF_ESCAPE", at.toString());
       cuts++;
     }

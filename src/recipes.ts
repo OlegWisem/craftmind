@@ -6,6 +6,38 @@ import recipeLoader from "prismarine-recipe";
  * table was verified against. */
 export const CURRENT_VERSION = "26.1";
 
+type CraftingCell = { id: number };
+
+/** Registry variants flatten vanilla's wooden-slabs tag into a separate
+ * homogeneous recipe for each species. Each composter slot accepts any tag
+ * member, so fill the registered shape with the wooden slabs actually held. */
+export function composterShape(
+  recipes: readonly { inShape?: CraftingCell[][] | null }[],
+  inventory: readonly { type: number; count: number }[],
+) {
+  const template = recipes.find((recipe) => recipe.inShape)?.inShape;
+  if (!template) return;
+  const required = template.flat().filter((cell) => cell.id >= 0).length;
+  if (required !== 7) return;
+
+  const slabIds = new Set(
+    recipes.flatMap(({ inShape }) =>
+      (inShape ?? []).flat().filter((cell) => cell.id >= 0).map((cell) => cell.id),
+    ),
+  );
+  const materials: CraftingCell[] = [];
+  for (const item of inventory) {
+    if (!slabIds.has(item.type)) continue;
+    const needed = Math.min(item.count, required - materials.length);
+    for (let i = 0; i < needed; i++) materials.push({ id: item.type });
+    if (materials.length === required) break;
+  }
+  if (materials.length !== required) return;
+
+  let slot = 0;
+  return template.map((row) => row.map((cell) => cell.id < 0 ? cell : materials[slot++]));
+}
+
 export type RecipeErrorCode =
   | "unsupported_version"
   | "invalid_count"

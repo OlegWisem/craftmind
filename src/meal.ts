@@ -1,5 +1,6 @@
 import type { Bot } from "mineflayer";
 import type { Item } from "prismarine-item";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   runWithControlLease,
   supervisorForBot,
@@ -43,13 +44,6 @@ function foodCount(bot: Bot, name: string) {
   } catch {
     return 0;
   }
-}
-
-function consumed(bot: Bot, food: Item, foodBefore: number, countBefore: number) {
-  if (typeof bot.food === "number" && bot.food > foodBefore) return true;
-  // Some consumables (golden apples at full hunger, milk, chorus fruit) do
-  // not raise the hunger bar. They are still confirmed by the stack shrinking.
-  return foodCount(bot, food.name) < countBefore;
 }
 
 function startMeal(bot: Bot, food: Item, ready: () => boolean) {
@@ -123,10 +117,24 @@ function startMeal(bot: Bot, food: Item, ready: () => boolean) {
       }
       using = false;
       if (cancelled) return;
-      ok = consumed(bot, food, foodBefore, countBefore);
-      if (ok && !cancelled) {
-        const foodAfter = typeof bot.food === "number" ? bot.food : foodBefore;
-        const countAfter = foodCount(bot, food.name);
+      let foodAfter = typeof bot.food === "number" ? bot.food : foodBefore;
+      let countAfter = foodCount(bot, food.name);
+      // Mineflayer can settle consume on an entity event before the hunger
+      // and inventory packets both arrive. Keep the use lease for the receipt.
+      for (
+        let attempt = 0;
+        attempt < 10 && !cancelled &&
+          (foodAfter <= foodBefore || (countBefore > 0 && countAfter >= countBefore));
+        attempt++
+      ) {
+        await delay(50);
+        foodAfter = typeof bot.food === "number" ? bot.food : foodBefore;
+        countAfter = foodCount(bot, food.name);
+      }
+      if (cancelled) return;
+      // Some consumables only show a stack change.
+      ok = foodAfter > foodBefore || countAfter < countBefore;
+      if (ok) {
         console.log(
           "FOOD_CONSUMED",
           JSON.stringify({

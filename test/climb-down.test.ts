@@ -121,6 +121,49 @@ test("leaf pocket escape clears the drop clearance at the source head level", as
   assert.equal(plan.exit.equals(new Vec3(-1, 97, 0)), true);
 });
 
+test("leaf pocket execution clears a rooted trunk while leaving placed logs alone", async () => {
+  const { clearLeafPocket, leafPocketPlan } = await import("../src/climb-down.ts");
+  const blocks = new Map<string, { name: string; persistent: boolean }>();
+  const key = (p: Vec3) => p.floored().toArray().join(",");
+  const put = (x: number, y: number, z: number, name: string, persistent = false) =>
+    blocks.set([x, y, z].join(","), { name, persistent });
+  for (let x = -2; x <= 2; x++)
+    for (let z = -2; z <= 2; z++) put(x, 70, z, "grass_block");
+  for (const [x, z] of [[-1, 0], [1, 0], [0, 1]]) {
+    for (let y = 71; y <= 73; y++) put(x, y, z, "stone");
+  }
+  for (let y = 71; y <= 77; y++) put(0, y, -1, "dark_oak_log");
+  put(0, 78, -1, "dark_oak_leaves", true);
+  const dug: string[] = [];
+  const feet = new Vec3(0, 71, 0);
+  const bot = {
+    entity: { position: feet },
+    health: 20,
+    blockAt: (p: Vec3) => {
+      const value = blocks.get(key(p)) ?? { name: "air", persistent: false };
+      return { ...value, position: p.floored(),
+        boundingBox: value.name === "air" ? "empty" : "block",
+        getProperties: () => ({ persistent: value.persistent }) };
+    },
+    dig: async (block: { position: Vec3 }) => {
+      const at = key(block.position);
+      dug.push(at);
+      blocks.delete(at);
+    },
+  } as unknown as Bot;
+
+  assert.equal(leafPocketPlan(bot, feet, () => true), undefined);
+  put(0, 78, -1, "dark_oak_leaves");
+  put(1, 71, -2, "oak_planks");
+  assert.equal(leafPocketPlan(bot, feet, () => true), undefined);
+  blocks.delete("1,71,-2");
+  assert.equal(leafPocketPlan(bot, feet, (p) => p.y !== 72), undefined);
+  assert.deepEqual(leafPocketPlan(bot, feet, () => true)?.cuts.map(key), ["0,72,-1", "0,71,-1"]);
+  assert.equal(await clearLeafPocket(bot, () => true, () => true), 2);
+  assert.deepEqual(dug, ["0,72,-1", "0,71,-1"]);
+  assert.equal(blocks.get("0,73,-1")?.name, "dark_oak_log");
+});
+
 
 test("canopy descent handles a deep air drop and natural branch log one block at a time", async () => {
   const { climbDown } = await import("../src/climb-down.ts");

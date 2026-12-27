@@ -4,6 +4,7 @@ import {
   miningOrder,
   observeOrder,
   orderFailure,
+  shortIronOreDetour,
 } from "../src/mining-order.ts";
 import { localPlan } from "../src/brain.ts";
 import type { Job } from "../src/store.ts";
@@ -23,6 +24,15 @@ test("only the oldest unfinished task can own a mining expedition", () => {
   assert.equal(miningOrder([first, second]), undefined);
   first.status = "done";
   assert.equal(miningOrder([first, second])?.item, "diamond");
+});
+
+test("a short iron order stops detouring for coal once it has enough fuel", () => {
+  assert.equal(shortIronOreDetour("coal_ore", 3), true);
+  assert.equal(shortIronOreDetour("deepslate_coal_ore", 4), false);
+  assert.equal(shortIronOreDetour("iron_ore", 18), true);
+  assert.equal(shortIronOreDetour("deepslate_iron_ore", 18), true);
+  assert.equal(shortIronOreDetour("gold_ore", 0), false);
+  assert.equal(shortIronOreDetour("diamond_ore", 0), false);
 });
 
 test("a resumed order verifies additional stock and persists its original baseline", () => {

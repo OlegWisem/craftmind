@@ -12,6 +12,7 @@ import { Store } from "../src/store.ts";
 const directory = process.argv[2];
 const nightBlockers = process.argv.includes("--night-blockers");
 const plannerRecovery = process.argv.includes("--planner-recovery");
+const mixedComposter = process.argv.includes("--mixed-composter");
 assert.match(directory, /^\/tmp\/atlas\.[a-zA-Z0-9]+$/);
 const entry = resolve("src/main.ts");
 const profile = "dispatch";
@@ -119,7 +120,7 @@ command(
   "fill 0 -42 0 4 -42 6 jungle_planks",
   "fill -8 -42 -1 -3 -42 5 stone",
   "fill -7 -42 0 -4 -42 4 farmland[moisture=7]",
-  ...plots.map((p, index) => "setblock " + p.join(" ") +
+  ...(mixedComposter ? [] : plots).map((p, index) => "setblock " + p.join(" ") +
     (nightBlockers && index >= 3 ? " wheat[age=0]" : " wheat[age=7]")),
   "setblock 2 -41 0 jungle_door[half=lower]",
   "setblock 2 -40 0 jungle_door[half=upper]",
@@ -548,6 +549,35 @@ async function verifyDispatch() {
   console.log("GRAVE_RECOVERY_OK", afterDeath.inventory.raw_iron, afterDeath.inventory.gold_ingot);
 }
 
+async function verifyMixedComposter() {
+  start();
+  await until(() => output.includes("READY "), "composter runner ready");
+  command(
+    "gamerule random_tick_speed 0",
+    "tp DispatchBot 2.5 -41 2.5",
+    "gamemode spectator LabFarmer",
+    "tp LabFarmer -3.5 -41 -1.5",
+    "give DispatchBot oak_slab 6",
+    "give DispatchBot birch_slab 6",
+    "give DispatchBot stone_slab 7",
+    "setblock -7 -41 0 wheat[age=0]",
+  );
+  const placed = await until(() => {
+    const saved = JSON.parse(readFileSync(homeFile, "utf8")) as {
+      composter?: [number, number, number];
+    };
+    return saved.composter &&
+      player.blockAt(new Vec3(...saved.composter))?.name === "composter" &&
+      saved.composter;
+  }, "a real composter placed from mixed wooden slabs");
+  const reply = await sendLive(control, "__state", 5000);
+  assert.ok(reply.ok);
+  const inventory = (reply.state as { inventory: Record<string, number> }).inventory;
+  assert.equal((inventory.oak_slab ?? 0) + (inventory.birch_slab ?? 0), 5);
+  assert.equal(inventory.stone_slab, 7);
+  console.log("MIXED_COMPOSTER_OK", placed.join(","), "seven wooden slabs consumed");
+}
+
 async function verifyNightBlockers() {
   const status = async () => {
     const reply = await sendLive(control, "__state", 5000);
@@ -626,6 +656,7 @@ try {
   });
   if (plannerRecovery) await verifyPlannerRecovery();
   else if (nightBlockers) await verifyNightBlockers();
+  else if (mixedComposter) await verifyMixedComposter();
   else await verifyDispatch();
 } catch (error) {
   console.error(output.slice(-14000));

@@ -90,6 +90,13 @@ test("survival protects limited pick durability and checks food and supplies", (
     "tool",
   );
   assert.equal(shortfall({ ...x, meals: 1 }), "food");
+  const shortOrder = { ...x, deep: false, torches: 0 };
+  assert.equal(shortfall(shortOrder), "light");
+  assert.equal(shortfall({ ...shortOrder, minimumTorches: 0 }), null);
+  assert.equal(
+    shortfall({ ...shortOrder, minimumTorches: 0, picks: [] }),
+    "tool",
+  );
   const available = [
     { name: "rotten_flesh", foodPoints: 20, saturation: 20 },
     { name: "bread", foodPoints: 5, saturation: 6 },

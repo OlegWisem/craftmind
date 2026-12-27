@@ -46,11 +46,34 @@ const fs = require("node:fs");
 const log = fs.existsSync(process.env.CASE_LOG) ? fs.readFileSync(process.env.CASE_LOG, "utf8") : "";
 const lines = log.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 const wanted = lines.filter((line) =>
-  /^(NATURAL_RESULT|NATURAL_OK|NATURAL_STRICT_OK|NATURAL_SURVIVAL_OK|OPEN_PASSAGE_OK|LADDER_OK|FARM_|WORK_DISPATCH_OK|GRAVE_RECOVERY_OK|PLANNER_|STATION_OK|SUMMARY|RESULT |MISSING_PREREQUISITE|Error:)/.test(line),
+  /^(NATURAL_RESULT|NATURAL_OK|NATURAL_STRICT_OK|NATURAL_SURVIVAL_OK|NATURAL_SITE_OK|OPEN_PASSAGE_OK|LADDER_OK|FARM_|WORK_DISPATCH_OK|GRAVE_RECOVERY_OK|PLANNER_|STATION_OK|SUMMARY|RESULT |MULTIBOT_OK|MISSING_PREREQUISITE|Error:)/.test(line),
 );
 const selected = (wanted.length ? wanted : lines).slice(-10).map((line) =>
   line.length > 700 ? line.slice(0, 700) + "..." : line,
 );
+const naturalLine = lines.findLast((line) => line.startsWith("NATURAL_RESULT "));
+let natural;
+if (naturalLine) {
+  try {
+    const { scenario, mode, seed, stopReason, outstanding, elapsedSeconds, connectedSeconds,
+      home, food, mining, resume, survival } = JSON.parse(naturalLine.slice("NATURAL_RESULT ".length));
+    natural = {
+      scenario, mode, seed, stopReason, outstanding, elapsedSeconds, connectedSeconds,
+      claimed: home?.claimed,
+      progress: home?.progress,
+      harvest: food?.harvested,
+      replanted: food?.replanted,
+      baked: food?.baked,
+      ironEquivalent: mining?.totalEquivalent,
+      safeReturn: mining?.safeReturn,
+      chatResumed: resume?.progressAfterChat,
+      deaths: survival?.deaths,
+      healthFinal: survival?.healthFinal,
+    };
+  } catch {
+    natural = { error: "incomplete NATURAL_RESULT" };
+  }
+}
 const status = Number(process.env.CASE_STATUS);
 const result = {
   name: process.env.CASE_NAME,
@@ -59,6 +82,7 @@ const result = {
   exitCode: status,
   passed: status === 0,
   reason: status === 0 ? undefined : status === 124 ? "timeout" : `exit ${status}`,
+  natural,
   results: selected,
 };
 fs.appendFileSync(process.env.RESULTS_FILE, JSON.stringify(result) + "\n");
@@ -82,12 +106,15 @@ run_case() {
 if [[ "$mode" == "short" ]]; then
   run_case house-navigation 360 bash lab/workshop-check --only --house-navigation
   run_case work-dispatch 360 bash lab/workshop-check --only --work-dispatch
-  run_case natural-smoke 480 env NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
+  run_case natural-smoke 480 env NATURAL_SCENARIO=assisted NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
   run_case planner-recovery 480 env LAB_TIMEOUT=360 bash lab/workshop-check --only --planner-recovery
   run_case owned-benchmark 480 bash lab/reuse-check
 elif [[ "$mode" == "long" ]]; then
-  run_case strict-cabin 2100 env NATURAL_RESTART_AT=scaffold NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
-  run_case natural-hour 5700 env NATURAL_SCENARIO=survival NATURAL_TIMEOUT=5400 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+  second_seed=42
+  if [[ "${NATURAL_SEED:-1567}" == "$second_seed" ]]; then second_seed=1567; fi
+  run_case strict-cabin 2100 env NATURAL_SCENARIO=assisted NATURAL_RESTART_AT=scaffold NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+  run_case natural-hour 5700 env NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=0 NATURAL_TIMEOUT=5400 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+  run_case natural-second-seed 660 env NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=1 NATURAL_SEED="$second_seed" NATURAL_TIMEOUT=420 bash lab/natural-check
 else
   run_case team-failover 600 bash lab/multi-bot-check
 fi

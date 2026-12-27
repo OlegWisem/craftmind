@@ -3,12 +3,13 @@
 // acceleration or damage injection is used in the hour window.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import mf from "mineflayer";
 import { Vec3 } from "vec3";
+import type { CompletionRecord } from "../src/completion.ts";
 import { sendLive } from "../src/live-control.ts";
 import type { Point } from "../src/world.ts";
 import {
@@ -18,13 +19,18 @@ import {
   type StrictSurvey,
 } from "./natural-strict.ts";
 import {
+  backAtHome,
   evaluatePostReplyProgress,
   foodOutcome,
+  initialSiteOutcome,
+  ironOrderCompleted,
+  ironStockChange,
   parseFoodConsumedLine,
   replyBaseline as captureReplyBaseline,
   resumeOutcome,
   strictHomeOutcome,
   windowOutcome,
+  type IronStock,
   type ReplyProgressBaseline,
 } from "./natural-survival-evidence.ts";
 
@@ -79,7 +85,7 @@ type LiveState = {
   position?: number[];
   health?: number;
   food?: number;
-  history?: { action: string; result: string }[];
+  history?: CompletionRecord[];
   inventory?: Record<string, number>;
   stored?: Record<string, number>;
   homesteadWork?: {
@@ -104,7 +110,6 @@ type LiveState = {
 
 const foodNames = new Set([
   "bread",
-  "wheat",
   "carrot",
   "potato",
   "beetroot",
@@ -139,6 +144,14 @@ function parseHome(file: string): HomeState | undefined {
   }
 }
 
+function parseSurvey(file: string): StrictSurvey | undefined {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as StrictSurvey;
+  } catch {
+    return undefined;
+  }
+}
+
 function point(value: unknown): Point | undefined {
   return Array.isArray(value) &&
     value.length === 3 &&
@@ -167,10 +180,9 @@ export async function runNaturalSurvival(
     10,
     Number(process.env.NATURAL_TIMEOUT ?? 5400) || 5400,
   );
-  const targetSeconds = Math.max(
-    1,
-    Number(process.env.NATURAL_TARGET_SECONDS ?? 3600) || 3600,
-  );
+  const siteOnly = process.env.NATURAL_SITE_ONLY === "1";
+  const scenario = siteOnly ? "survival-site" : "survival";
+  const targetSeconds = 3600;
   const metricsInterval = Math.max(
     5,
     Number(process.env.NATURAL_METRICS_INTERVAL ?? 60) || 60,
@@ -323,9 +335,9 @@ export default async ({ prompt, signal }) => {
     exitSignal = signal;
   });
   for (const stream of [child.stdout, child.stderr])
-    stream?.on("data", (chunk) => {
-      output += String(chunk);
-      writeFileSync(outputLog, output);
+    stream?.setEncoding("utf8").on("data", (chunk: string) => {
+      output += chunk;
+      appendFileSync(outputLog, chunk);
     });
 
   const waitUntil = async (
@@ -436,10 +448,6 @@ export default async ({ prompt, signal }) => {
   let currentState: LiveState | undefined;
   let lastInventory: Record<string, number> = {};
   let lastStored: Record<string, number> = {};
-  let prevFoodTotal = 0;
-  let prevBread = 0;
-  let prevStoredBread = 0;
-  let prevHealth = 20;
   let currentZeroHealth = false;
   let farmHarvestedMax = 0;
   let farmReplantedMax = 0;
@@ -455,34 +463,17 @@ export default async ({ prompt, signal }) => {
         end?: number;
       }
     | undefined;
-  let miningStart: {
-    raw: number;
-    ingot: number;
-    storedRaw: number;
-    storedIngot: number;
-    bread: number;
-    storedBread: number;
-    food: number;
-    time?: number;
-  } | undefined;
-  let miningTaskId: number | undefined;
+  let miningStart: IronStock | undefined;
+  let miningGoal: string | undefined;
   let miningTarget: number | undefined;
-  let miningReceiptAt = 0;
   let chatPlayer: mf.Bot | undefined;
   let chatSentAt = 0;
-  let chatBaseline:
-    | {
-        goal?: string;
-        taskId?: number;
-        workAction?: string;
-      }
-    | undefined;
+  let chatBaseline: ReplyProgressBaseline | undefined;
   let replyProgressBaseline: ReplyProgressBaseline | undefined;
   let chatReplyCountBase = 0;
   let connectedMs = 0;
   let lastConnectionMark: bigint = connectedAt;
   let sameConnection = true;
-  let running = true;
   let pollError = "";
   let stopReason = "deadline";
   let earlyExit = false;
@@ -493,21 +484,15 @@ export default async ({ prompt, signal }) => {
     return reply.state as LiveState;
   };
 
-  const transport = () => {
-    const inv = currentState?.inventory ?? {};
-    return {
-      raw_iron: inv.raw_iron ?? 0,
-      iron_ingot: inv.iron_ingot ?? 0,
-      stored_raw_iron: currentState?.stored?.raw_iron ?? 0,
-      stored_iron_ingot: currentState?.stored?.iron_ingot ?? 0,
-    };
-  };
-
-  const totalFood = (state: LiveState) =>
-    foodCount(state.inventory, foodNames) + foodCount(state.stored, foodNames);
+  const ironStock = (inventory: Record<string, number>, stored: Record<string, number>): IronStock => ({
+    raw: inventory.raw_iron ?? 0,
+    ingot: inventory.iron_ingot ?? 0,
+    storedRaw: stored.raw_iron ?? 0,
+    storedIngot: stored.iron_ingot ?? 0,
+  });
 
   try {
-    while (running) {
+    while (true) {
       const elapsedMs = Number(process.hrtime.bigint() - connectedAt) / 1_000_000;
       if (elapsedMs > overallDeadlineMs) {
         stopReason = "deadline";
@@ -522,29 +507,27 @@ export default async ({ prompt, signal }) => {
       try {
         state = await sampleState();
       } catch (error) {
-        pollError = String(error).slice(0, 160);
+        evidence.survival.lastPollError = String(error).slice(0, 160);
       }
       const sampleEndNs = process.hrtime.bigint();
-      if (state && state.connected !== false && !exited) {
+      if (state?.connected === true && !exited) {
         connectedMs += Number(sampleEndNs - lastConnectionMark) / 1_000_000;
       }
       lastConnectionMark = sampleEndNs;
-      if (!state) {
-        // Do not count an unverified poll interval as connected gameplay.
-      } else if (state.connected === false) {
-        sameConnection = false;
-      }
+      if (!state) evidence.survival.missedPolls = (evidence.survival.missedPolls ?? 0) + 1;
+      if (state?.connected === false) sameConnection = false;
       evidence.survival.connectedMs = connectedMs;
       evidence.survival.sameConnection = sameConnection;
       if (state) {
         currentState = state;
         const liveHome = parseHome(homeFile);
-        const homeBase = point(liveHome?.site?.base);
+        const homeMarker = point(liveHome?.site?.marker);
         const inv = state.inventory ?? {};
         const stored = state.stored ?? {};
         // Bounded runner diagnostics from output appended since the last poll.
-        const newOutput = output.slice(outputScanOffset);
-        outputScanOffset = output.length;
+        const completeOutputEnd = output.lastIndexOf("\n") + 1;
+        const newOutput = output.slice(outputScanOffset, completeOutputEnd);
+        outputScanOffset = completeOutputEnd;
         evidence.survival.failedPaths =
           (evidence.survival.failedPaths ?? 0) +
           (newOutput.match(/path (?:noPath|timeout)|walk stuck/gi) ?? []).length;
@@ -577,7 +560,6 @@ export default async ({ prompt, signal }) => {
           currentZeroHealth = true;
           evidence.survival.deaths++;
         } else if (healthNow > 0) currentZeroHealth = false;
-        prevHealth = healthNow;
         evidence.survival.healthLow = Math.min(
           evidence.survival.healthLow,
           typeof state.health === "number" ? state.health : 20,
@@ -626,124 +608,81 @@ export default async ({ prompt, signal }) => {
           if (homeWork.baked && homeWork.baked > 0)
             evidence.food.bakeObserved = true;
           const last = evidence.food.farmPasses.at(-1);
-          const snapshot = JSON.stringify(homeWork);
-          if (snapshot !== last) evidence.food.farmPasses.push(homeWork);
+          if (JSON.stringify(homeWork) !== JSON.stringify(last))
+            evidence.food.farmPasses.push(homeWork);
         }
-        const breadNow = (inv.bread ?? 0) + (stored.bread ?? 0);
-        if (breadNow > 0 && evidence.food.farmPasses.length)
-          evidence.food.bakeObserved = evidence.food.bakeObserved || false;
-
         // Actual inventory deltas are kept for reserve/surplus accounting.
         // Meals are counted only from confirmed FOOD_CONSUMED diagnostics;
         // baking 3 wheat into 1 bread is not consumption.
         const carriedFoodNow = foodCount(inv, foodNames);
         const storedFoodNow = foodCount(stored, foodNames);
         const foodNow = carriedFoodNow + storedFoodNow;
-        if ((stored.bread ?? 0) > 0 || (inv.bread ?? 0) > 0) {
-          evidence.food.surplus = {
-            ...(evidence.food.surplus ?? {}),
-            breadCarried: inv.bread ?? 0,
-            breadStored: stored.bread ?? 0,
-            totalFood: foodNow,
-          };
-          if ((stored.bread ?? 0) > 0 && (evidence.food.bakeObserved || farmBakedMax > 0))
-            evidence.food.bakeObserved = true;
-        }
+        evidence.food.surplus = {
+          breadCarried: inv.bread ?? 0,
+          breadStored: stored.bread ?? 0,
+          totalFood: foodNow,
+        };
 
         // Quantified mining task tracking.
         const task = state.task;
         if (
           task &&
           task.plan?.action === "collect" &&
-          task.plan.item === "raw_iron"
+          task.plan.item === "raw_iron" &&
+          task.plan.count === 3 &&
+          !evidence.mining.receiptObserved
         ) {
-          if (!evidence.mining.taskObserved) {
+          if (!miningStart) {
             evidence.mining.taskObserved = true;
-            miningTaskId = task.id;
-            miningTarget = task.target ?? task.plan.count ?? 3;
-            evidence.mining.targetAdditional = miningTarget ?? 3;
-            evidence.mining.targetObserved = task.target ?? null;
-            const t = transport();
-            const start = {
-              raw: t.raw_iron,
-              ingot: t.iron_ingot,
-              storedRaw: t.stored_raw_iron,
-              storedIngot: t.stored_iron_ingot,
-              bread: inv.bread ?? 0,
-              storedBread: stored.bread ?? 0,
-              food: state.food ?? 20,
-              time: Date.now(),
-            };
-            if (!miningStart) miningStart = start;
+            miningGoal = state.goal;
+            miningStart = ironStock(lastInventory, lastStored);
+            evidence.mining.initialStock = miningStart;
             foodTripReserve = {
-              bread: (inv.bread ?? 0) + (stored.bread ?? 0),
-              totalFood: foodNow,
-              stored: stored,
-              minDuringTrip: foodNow,
-            };
-            evidence.food.reserveThroughTrip = { ...foodTripReserve };
-          } else if (!miningStart) {
-            const t = transport();
-            miningStart = {
-              raw: t.raw_iron,
-              ingot: t.iron_ingot,
-              storedRaw: t.stored_raw_iron,
-              storedIngot: t.stored_iron_ingot,
               bread: inv.bread ?? 0,
-              storedBread: stored.bread ?? 0,
-              food: state.food ?? 20,
-              time: Date.now(),
+              totalFood: carriedFoodNow,
+              stored: stored,
+              minDuringTrip: carriedFoodNow,
             };
           }
-          const t = transport();
-          const equivalent =
-            t.raw_iron + t.iron_ingot + t.stored_raw_iron + t.stored_iron_ingot;
-          evidence.mining.observedEquivalent = Math.max(
-            evidence.mining.observedEquivalent ?? 0,
-            equivalent,
-          );
+          if (miningGoal === state.goal) miningTarget ??= task.target;
+          evidence.mining.taskId = task.id;
           evidence.mining.progress = task.progress;
-          evidence.mining.target = task.target ?? miningTarget;
-          if (foodTripReserve) {
-            foodTripReserve.minDuringTrip = Math.min(
-              foodTripReserve.minDuringTrip ?? foodTripReserve.totalFood ?? foodNow,
-              foodNow,
-            );
-            foodTripReserve.end = foodNow;
-            evidence.food.reserveThroughTrip = { ...foodTripReserve };
-          }
+          evidence.mining.target = miningTarget;
         }
-        const miningDone = (state.history ?? []).some(
-          (entry) =>
-            entry.action === "collect" &&
-            /^Verified completion:/.test(entry.result),
-        );
-        if (miningDone) {
-          if (!evidence.mining.receiptObserved) {
-            evidence.mining.receiptObserved = true;
-            miningReceiptAt = Date.now();
-            evidence.mining.endReason = "verified collect receipt";
-          }
-        }
-        if (miningStart && (miningDone || miningReceiptAt)) {
-          const t = transport();
-          const rawDelta =
-            t.raw_iron - miningStart.raw;
-          const ingotDelta =
-            t.iron_ingot - miningStart.ingot;
-          const storedRawDelta =
-            t.stored_raw_iron - miningStart.storedRaw;
-          const storedIngotDelta =
-            t.stored_iron_ingot - miningStart.storedIngot;
-          evidence.mining.picked = Math.max(0, rawDelta + storedRawDelta);
-          evidence.mining.converted = Math.max(0, ingotDelta + storedIngotDelta);
-          evidence.mining.stored = Math.max(
-            0,
-            t.stored_raw_iron + t.stored_iron_ingot,
+        const orderGoal = miningGoal;
+        const orderTarget = miningTarget;
+        if (orderGoal !== undefined && orderTarget !== undefined &&
+            !evidence.mining.receiptObserved) {
+          const receipt = state.history?.find((entry) =>
+            ironOrderCompleted(entry, orderGoal, orderTarget),
           );
-          const total = rawDelta + ingotDelta + storedRawDelta + storedIngotDelta;
-          evidence.mining.totalEquivalent = Math.max(0, total);
+          if (receipt) {
+            evidence.mining.receiptObserved = true;
+            evidence.mining.endReason = receipt.result;
+          }
         }
+        if (foodTripReserve && !evidence.mining.safeReturn) {
+          foodTripReserve.minDuringTrip = Math.min(
+            foodTripReserve.minDuringTrip ?? carriedFoodNow,
+            carriedFoodNow,
+          );
+          foodTripReserve.end = carriedFoodNow;
+          evidence.food.reserveThroughTrip = { ...foodTripReserve };
+        }
+        if (miningStart && !evidence.mining.safeReturn) {
+          const stock = ironStock(inv, stored);
+          const change = ironStockChange(miningStart, stock);
+          if (change.totalEquivalent >= evidence.mining.totalEquivalent) {
+            Object.assign(evidence.mining, change, { measuredStock: stock });
+          }
+          if (evidence.mining.receiptObserved && evidence.mining.totalEquivalent >= 3 &&
+              state.connected === true && (state.health ?? 0) > 0 && backAtHome(state.position, homeMarker)) {
+            evidence.mining.safeReturn = true;
+            evidence.mining.returnPosition = state.position;
+          }
+        }
+        lastInventory = inv;
+        lastStored = stored;
 
         // A safe checkpoint is one with the runner active, healthy, fed and
         // doing work for a stable same task/work identity.
@@ -773,11 +712,7 @@ export default async ({ prompt, signal }) => {
           evidence.resume.chatMessageSent = true;
           evidence.resume.goal = state.goal ?? "";
           evidence.resume.taskOrWork = activeIdentity;
-          chatBaseline = {
-            goal: state.goal,
-            taskId: task?.id,
-            workAction: state.work?.action,
-          };
+          chatBaseline = captureReplyBaseline(state, "");
           chatReplyCountBase = (output.match(/CHAT_REPLY/g) ?? []).length;
           chatSentAt = Date.now();
           try {
@@ -810,55 +745,11 @@ export default async ({ prompt, signal }) => {
         if (chatBaseline) {
           const repliesNow = (output.match(/CHAT_REPLY/g) ?? []).length;
           evidence.resume.replies = Math.max(0, repliesNow - chatReplyCountBase);
-          if (evidence.resume.replies > 0 && !replyProgressBaseline) {
-            replyProgressBaseline = captureReplyBaseline(
-              {
-                goal: state.goal,
-                task: task
-                  ? {
-                      id: task.id,
-                      target: task.target,
-                      progress: task.progress,
-                      plan: task.plan,
-                    }
-                  : undefined,
-                work: state.work
-                  ? {
-                      action: state.work.action,
-                      startedAt: state.work.startedAt,
-                      lastProgressAt: state.work.lastProgressAt,
-                      lastResult: state.work.lastResult,
-                    }
-                  : undefined,
-                history: state.history,
-                inventory: inv,
-                stored,
-              },
-              "",
-            );
+          if (evidence.resume.replies > 0 && !replyProgressBaseline &&
+              evaluatePostReplyProgress(chatBaseline, state).sameIdentity) {
+            replyProgressBaseline = captureReplyBaseline(state, "");
           } else if (replyProgressBaseline && evidence.resume.replies > 0) {
-            const progress = evaluatePostReplyProgress(replyProgressBaseline, {
-              goal: state.goal,
-              task: task
-                ? {
-                    id: task.id,
-                    target: task.target,
-                    progress: task.progress,
-                    plan: task.plan,
-                  }
-                : undefined,
-              work: state.work
-                ? {
-                    action: state.work.action,
-                    startedAt: state.work.startedAt,
-                    lastProgressAt: state.work.lastProgressAt,
-                    lastResult: state.work.lastResult,
-                  }
-                : undefined,
-              history: state.history,
-              inventory: inv,
-              stored,
-            });
+            const progress = evaluatePostReplyProgress(replyProgressBaseline, state);
             if (progress.sameIdentity)
               evidence.resume.sameTaskOrWorkAfterChat = true;
             if (progress.sameIdentity && progress.newResult) {
@@ -878,20 +769,6 @@ export default async ({ prompt, signal }) => {
             } catch {}
             chatPlayer = undefined;
           }
-        }
-
-        // Safe-return evidence for the quantified mining task.
-        if (state.position && homeBase) {
-          const [px, , pz] = state.position;
-          evidence.mining.safeReturn =
-            Math.hypot(px - homeBase[0], pz - homeBase[2]) <= 24;
-        }
-        if (
-          evidence.mining.receiptObserved &&
-          miningStart &&
-          !evidence.mining.endReason
-        ) {
-          evidence.mining.endReason = "verified collect receipt";
         }
 
         // Goal-specific progress signature for no-progress metrics.
@@ -943,7 +820,7 @@ export default async ({ prompt, signal }) => {
         console.log(
           "NATURAL_METRIC",
           JSON.stringify({
-            scenario: "survival",
+            scenario,
             elapsedSeconds: Math.round(connectedSeconds()),
             connectedSeconds: Math.floor(connectedMs / 1000),
             sameConnection,
@@ -996,19 +873,22 @@ export default async ({ prompt, signal }) => {
       evidence.home.respawnAck = output.includes("RESPAWN_CONFIRMED");
       evidence.home.bedRecorded = Array.isArray(home?.bed);
       evidence.home.site = home?.site;
-      const survey = (() => {
-        try {
-          return JSON.parse(readFileSync(surveyFile, "utf8")) as {
-            chosen?: { base?: number[]; reachable?: boolean };
-          };
-        } catch {
-          return undefined;
-        }
-      })();
+      const survey = parseSurvey(surveyFile);
       evidence.home.surveyChosen = survey?.chosen;
       evidence.food.harvested = farmHarvestedMax;
       evidence.food.replanted = farmReplantedMax;
       evidence.food.baked = farmBakedMax;
+
+      if (!sameConnection || state?.status === "blocked") {
+        stopReason = !sameConnection ? "connection-interrupted" : "runner-blocked";
+        break;
+      }
+
+      if (siteOnly && state?.connected === true && sameConnection &&
+          initialSiteOutcome(home as StrictHome | undefined, survey, state.position).ok) {
+        stopReason = "verified-site";
+        break;
+      }
 
       const homeReady =
         evidence.home.claimed &&
@@ -1034,7 +914,7 @@ export default async ({ prompt, signal }) => {
         currentState?.health ?? evidence.survival.healthFinal;
       const windowResult = windowOutcome(evidence.survival, targetSeconds);
       if (
-        windowResult.ok &&
+        !siteOnly && windowResult.ok &&
         homeReady &&
         foodResult.ok &&
         miningReady &&
@@ -1086,6 +966,27 @@ export default async ({ prompt, signal }) => {
   );
   const finalHome = parseHome(homeFile);
   const savedHome = finalHome;
+  if (siteOnly) {
+    const survey = parseSurvey(surveyFile);
+    const site = initialSiteOutcome(savedHome as StrictHome | undefined, survey, currentState?.position);
+    const outstanding = [...site.blockers];
+    if (stopReason !== "verified-site") outstanding.push("stop:" + stopReason);
+    if (consoleCommands.length) outstanding.push("console-commands");
+    console.log("NATURAL_RESULT", JSON.stringify({
+      scenario,
+      seed,
+      connectedSeconds: connectedSecondsFinal,
+      stopReason,
+      outstanding,
+      spawnPosition,
+      chosen: survey?.chosen,
+      claimed: savedHome?.claimed === true,
+      dimension: savedHome?.dimension,
+    }));
+    assert.equal(outstanding.length, 0, "natural site incomplete: " + outstanding.join(", "));
+    console.log("NATURAL_SITE_OK");
+    return;
+  }
 
   // Independent read-only observer scan of the house, access, bed, farm and
   // chest at the end of the window. It only moves itself and never edits.
@@ -1171,13 +1072,7 @@ export default async ({ prompt, signal }) => {
             }
           }
       }
-      const savedSurvey = (() => {
-        try {
-          return JSON.parse(readFileSync(surveyFile, "utf8")) as StrictSurvey;
-        } catch {
-          return undefined;
-        }
-      })();
+      const savedSurvey = parseSurvey(surveyFile);
       const geometry = starterGeometry(savedHome as StrictHome);
       const baseline: Record<string, string> = {};
       for (const cell of geometry.scaffoldCells)
@@ -1190,9 +1085,7 @@ export default async ({ prompt, signal }) => {
         dimension: observer.game.dimension,
         respawnAck: readRespawnAck(output),
       });
-      const accessRemaining = geometry.scaffoldCells.filter(
-        (cell) => readBlock(cell.at)?.name !== "air",
-      ).length;
+      const accessRemaining = strict.scaffold.remaining + strict.scaffold.foreign + strict.scaffold.unloaded;
       const missing = geometry.cells
         .filter((cell) => readBlock(cell.at)?.name !== cell.name)
         .map((cell) => {
@@ -1266,14 +1159,6 @@ export default async ({ prompt, signal }) => {
     }
   }
 
-  // Verify the mining trip's return position from the final sampled position.
-  if (currentState?.position && savedHome?.site?.base) {
-    const [x, y, z] = currentState.position as number[];
-    const [bx, by, bz] = savedHome.site.base as number[];
-    evidence.mining.safeReturn =
-      Math.hypot(x - bx, z - bz) <= 24 && Math.abs(y - by) <= 12;
-    evidence.mining.returnPosition = currentState.position;
-  }
   if (
     evidence.mining.receiptObserved &&
     miningStart &&

@@ -20,6 +20,11 @@ if ! [[ "$seed" =~ ^-?[0-9]+$ ]]; then
   echo "NATURAL_SEED must be an integer" >&2
   exit 2
 fi
+port="${NATURAL_PORT-25682}"
+if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+  echo "NATURAL_PORT must be an integer from 1 to 65535" >&2
+  exit 2
+fi
 total_seconds=$((timeout_seconds + grace_seconds))
 if [[ "${NATURAL_CHECK_DRY_RUN:-0}" == "1" ]]; then
   echo "NATURAL_TIMEOUT_OK $timeout_seconds $total_seconds scenario=$scenario seed=$seed difficulty=$difficulty"
@@ -32,12 +37,12 @@ cp state/server/{eula.txt,server.properties} "$d/"
 ln -s "$project"/state/server/{server.jar,versions,libraries} "$d/"
 cd "$d"
 grep -q '^eula=true' eula.txt
-sed -i "s/^server-port=.*/server-port=25682/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=$difficulty/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=natural/;s/^level-type=.*/level-type=minecraft\\\\:normal/;s/^level-seed=.*/level-seed=$seed/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/;s/^view-distance=.*/view-distance=6/" server.properties
+sed -i "s/^server-port=.*/server-port=$port/;s/^server-ip=.*/server-ip=127.0.0.1/;s/^difficulty=.*/difficulty=$difficulty/;s/^enable-rcon=.*/enable-rcon=false/;s/^enable-query=.*/enable-query=false/;s/^level-name=.*/level-name=natural/;s/^level-type=.*/level-type=minecraft\\\\:normal/;s/^level-seed=.*/level-seed=$seed/;s/^pause-when-empty-seconds=.*/pause-when-empty-seconds=0/;s/^view-distance=.*/view-distance=6/" server.properties
+grep -qx "server-port=$port" server.properties
 grep -qx 'server-ip=127.0.0.1' server.properties
 grep -qx 'level-type=minecraft\\:normal' server.properties
 grep -qx "difficulty=$difficulty" server.properties
 grep -qx "level-seed=$seed" server.properties
-port=$(sed -n "s/^server-port=//p" server.properties)
 exec 4>"$project/state/natural-$port.lock"
 flock -w 300 4
 mkfifo -m 600 console

@@ -118,7 +118,7 @@ test("natural shell timeout expansion default, explicit values and validation", 
   const run = (env: Record<string, string | undefined>) => {
     const clean: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env))
-      if (k !== "NATURAL_TIMEOUT" && v !== undefined) clean[k] = v;
+      if (!k.startsWith("NATURAL_") && v !== undefined) clean[k] = v;
     for (const [k, v] of Object.entries(env))
       if (v !== undefined) clean[k] = v;
     return spawnSync("bash", [script], {
@@ -155,6 +155,16 @@ test("natural shell timeout expansion default, explicit values and validation", 
   });
   assert.equal(seeded.status, 0, seeded.stderr);
   assert.match(seeded.stdout, /scenario=survival seed=-42 difficulty=normal/);
+  const alternatePort = run({
+    NATURAL_CHECK_DRY_RUN: "1",
+    NATURAL_PORT: "44922",
+  });
+  assert.equal(alternatePort.status, 0, alternatePort.stderr);
+  for (const value of ["0", "65536", "1.5", "abc", ""]) {
+    const invalid = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_PORT: value });
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stderr, /integer from 1 to 65535/);
+  }
   for (const value of ["0", "-5", "1.5", "abc", ""]) {
     const invalid = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_TIMEOUT: value });
     assert.notEqual(invalid.status, 0, `expected invalid timeout ${value}`);

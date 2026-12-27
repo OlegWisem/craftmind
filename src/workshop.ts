@@ -6,7 +6,7 @@ import {
 import { depletedMarks, noteDepleted } from "./survey-store.ts";
 import { collectOre, observeLatePickups, orePath } from "./ore-pickup.ts";
 import { routeOre, RouteOre, oreForPick } from "./route-ore.ts";
-import { miningOrder, observeOrder, orderFailure } from "./mining-order.ts";
+import { miningOrder, observeOrder, orderFailure, shortIronOreDetour } from "./mining-order.ts";
 import type { Job } from "./store.ts";
 import { fieldMeals, pantryMeals, tripStock, observeTrip, type WorkResult } from "./work-plan.ts";
 import {
@@ -19,6 +19,7 @@ import {
   storageCapacity,
 } from "./expedition.ts";
 import { chestTransferDeltas, countChestItems } from "./chest-transfer.ts";
+import { composterShape } from "./recipes.ts";
 import { works, classic, simple, palette, smithy, trestles } from "./smithy.ts";
 import { estate, cottage, bill, chooseEntry, cottageStyle } from "./estate.ts";
 import {
@@ -249,6 +250,7 @@ export async function workshop(
   const order = args[0] === "auto"
     ? miningOrder(options?.job ? [options.job] : state.tasks)
     : undefined;
+  const shortRawOrder = order?.item === "raw_iron" && order.amount <= 3;
   const saveOrder = () => options?.job ? options.save?.() : home.save(state);
   const report = (status: WorkResult["status"], detail: string) =>
     options?.report?.({ status, detail });
@@ -1236,6 +1238,11 @@ export async function workshop(
       craftInnerOnLease(name, lease),
     );
   }
+  function carriedComposterShape() {
+    const id = b.registry.itemsByName.composter?.id;
+    if (id == null) return;
+    return composterShape(b.recipesAll(id, null, true), b.inventory.items());
+  }
   async function craftInnerOnLease(name: string, lease?: ControlLease) {
     refreshStations();
     const indoor = !rebuilding && hasBench();
@@ -1250,9 +1257,11 @@ export async function workshop(
     const bench = indoor
       ? b.blockAt(benchSite)
       : s.workbench && b.blockAt(s.workbench);
-    const recipe =
-      bench && b.recipesFor(b.registry.itemsByName[name].id, null, 1, bench)[0];
-    if (!bench || !recipe?.inShape)
+    const shape = bench && (
+      b.recipesFor(b.registry.itemsByName[name].id, null, 1, bench)[0]?.inShape ??
+      (name === "composter" ? carriedComposterShape() : undefined)
+    );
+    if (!bench || !shape)
       throw Error("missing shaped recipe " + name);
     const before = s.count(name);
     s.check();
@@ -1268,7 +1277,7 @@ export async function workshop(
     try {
       await delay(350);
       const groups = new Map<number, number[]>();
-      for (const [y, row] of recipe.inShape.entries())
+      for (const [y, row] of shape.entries())
         for (const [x, ingredient] of row.entries()) {
           if (ingredient.id < 0) continue;
           const slots = groups.get(ingredient.id) ?? [];
@@ -3666,20 +3675,24 @@ export async function workshop(
     home.save(state);
   }
   const roofMine = () => mode==="auto" && inConstruction(houseProject) && !order ? journey.roof?.stone : undefined;
-  const desirable = (p: Vec3) =>
-    mineBounds(p) &&
-    !protectedSupport(p) &&
-    ((roofMine()!=null && home.read(p)===roofMine()) ||
-      /^(deepslate_)?(iron|diamond|coal|gold|lapis|redstone|emerald)_ore$/.test(home.read(p)??"")) &&
-    clearArea(areaRead, p, zones) &&
-    (isDiamond(p)
-      ? diamondPick() || !state.diamondOre
-      : b.inventory.items().some(
-          (i) =>
-            i.name.endsWith("_pickaxe") &&
-            durable(i) &&
-            b.blockAt(p)?.canHarvest(i.type),
-        ));
+  const oreDetourAllowed = (name: string) => !shortRawOrder ||
+    shortIronOreDetour(name, s.count("coal") + s.count("charcoal"));
+  const desirable = (p: Vec3) => {
+    const name = home.read(p) ?? "";
+    return oreDetourAllowed(name) && mineBounds(p) &&
+      !protectedSupport(p) &&
+      (name === roofMine() ||
+        /^(deepslate_)?(iron|diamond|coal|gold|lapis|redstone|emerald)_ore$/.test(name)) &&
+      clearArea(areaRead, p, zones) &&
+      (isDiamond(p)
+        ? diamondPick() || !state.diamondOre
+        : b.inventory.items().some(
+            (i) =>
+              i.name.endsWith("_pickaxe") &&
+              durable(i) &&
+              b.blockAt(p)?.canHarvest(i.type),
+          ));
+  };
   let exitProof: { at: Vec3; until: number } | undefined;
   const atMineDepth = () => b.entity.position.y < base.y - 7;
   const blockedMineArea = (p: Vec3) => (state.blockedMineAreas ?? []).some(
@@ -3812,6 +3825,10 @@ export async function workshop(
       air(home.read(p)) ||
       ["short_grass", "fern", "torch", "wall_torch"].includes(
         home.read(p) ?? "",
+      );
+    const openFace = (p: Vec3) =>
+      [new Vec3(0, 1, 0), new Vec3(0, -1, 0), ...directions].some((d) =>
+        air(home.read(p.plus(d))),
       );
     const floorSolid = (p: Vec3) => b.blockAt(p)?.boundingBox === "block";
     const hasVisibleFace = (block: { position: Vec3 }) => {
@@ -4100,12 +4117,9 @@ export async function workshop(
         behind && air(home.read(behind)) && floorSolid(behind.offset(0, -1, 0))
           ? behind
           : stand;
-      const shortRawOrder = order?.item === "raw_iron" &&
-        (order.amount ?? 0) <= 3;
-      if (!shortRawOrder) {
-        await torchCheck(torchSpot, [v]);
-        if (darkSteps > 4 && !s.count("torch")) throw Error("replenish torches");
-      }
+      await torchCheck(torchSpot, [v]);
+      if (!shortRawOrder && darkSteps > 4 && !s.count("torch"))
+        throw Error("replenish torches");
       const soft = ["dirt", "gravel", "grass_block"].includes(block.name);
       const tool = soft
         ? b.pathfinder.bestHarvestTool(block)
@@ -4523,12 +4537,8 @@ export async function workshop(
       // Anti-xray hides blocks that do not touch an open cell. Dig the
       // exposed part of a diagonal step first so the server sends the real
       // block before the hidden part is targeted.
-      const visible = (c: Vec3) =>
-        [new Vec3(0, 1, 0), new Vec3(0, -1, 0), ...directions].some((d) =>
-          air(home.read(c.plus(d))),
-        );
       const pending = cells.filter((c) => !pass(c));
-      let v = pending.find(visible);
+      let v = pending.find(openFace);
       if (!v) {
         if (allowSkip) {
           console.log("MINE_SKIP", xyz(p), "unexposed cell");
@@ -4592,7 +4602,7 @@ export async function workshop(
             const oreScore = isDiamond(v) ? -1000
               : collectingStone && name === "stone" ? -100
               : name.endsWith(tier + "_ore") ? -50
-              : /^(deepslate_)?(coal|gold)_ore$/.test(name) ? -10
+              : /^(deepslate_)?(coal|gold)_ore$/.test(name) && oreDetourAllowed(name) ? -10
               : name.endsWith("_ore") ? 40 : 0;
             candidates.push({ stand, v, score: oreScore + v.distanceTo(origin) + stand.distanceTo(origin) });
           }
@@ -4792,9 +4802,7 @@ export async function workshop(
             // air cell (or a passable cell). processStep checks the pending
             // (solid) cells of route[1], so mirror that exact rule here.
             const startPending = route[1] ? mineCells(route[1]).filter((p) => !pass(p)) : [];
-            const startExposed = startPending.length === 0 || startPending.some((p) =>
-              [new Vec3(0, 1, 0), new Vec3(0, -1, 0), ...directions].some((d) =>
-                air(home.read(p.plus(d)) ?? "")));
+            const startExposed = startPending.length === 0 || startPending.some(openFace);
             const why = route.length < 5 ? "short" :
               route.some(blockedMineArea) ? "blocked-exit" :
               (skippedBranches.get(keyOf(route)) ?? 0) > Date.now() ? "skipped" :
@@ -4808,8 +4816,19 @@ export async function workshop(
             if (why) { rejectStats[why] = (rejectStats[why] ?? 0) + 1; continue; }
             options.push(route);
           }
-          options.sort((a, c) => c.length - a.length);
           if (!options.length) continue;
+          const nearbyIron = shortRawOrder && !collectingStone && !surface
+            ? exposedScans.get("iron")?.targets.filter((ore) =>
+                ore.distanceTo(stand) <= 20 && desirable(ore) &&
+                openFace(ore) && !mineFaceHazard(home.read, ore),
+              ) ?? []
+            : [];
+          const oreDistance = (route: Vec3[]) => Math.min(...nearbyIron.flatMap((ore) =>
+            route.slice(1).map((cell) => cell.distanceTo(ore)),
+          ));
+          options.sort((a, c) =>
+            (nearbyIron.length ? oreDistance(a) - oreDistance(c) : 0) || c.length - a.length,
+          );
           attempts++;
           try {
             if (!stand.equals(here)) await walkWithSupervisor(new pf.goals.GoalBlock(...xyz(stand)), inspectRoute,
@@ -4861,6 +4880,7 @@ export async function workshop(
     const atPos = b.entity.position.floored();
     if (
       gallery && hub &&
+      (!shortRawOrder || !atMineDepth()) &&
       (!mineBounds(atPos) ||
         !inMiningDistrict(atPos) ||
         atPos.y > hub.y + 1) &&
@@ -5002,12 +5022,13 @@ export async function workshop(
       (await frontierDig())
     )
       return false;
-    if (
-      !collectingStone &&
-      tier === "iron" &&
-      mineBounds(here) &&
-      (await mineExposedOre("iron"))
-    ) return false;
+    if (!collectingStone && tier === "iron" && mineBounds(here)) {
+      if (await mineExposedOre("iron")) return false;
+      // Extend the current dry descent before revisiting unrelated galleries
+      // or starting level cuts above the depth of the iron search.
+      if (shortRawOrder && atMineDepth() && here.y > miningLevel(tier, base.y, floor) &&
+          await freshWork()) return false;
+    }
     if (mineBounds(here) && (await lightAround())) return false;
     const inspectOpening = caveProbe && !preferBranches && !collectingStone;
     if (inspectOpening && (await surveyMines())) return false;
@@ -8955,22 +8976,13 @@ export async function workshop(
         }
       }
       if (!s.count("composter")) {
-        if (!(await ensurePlanks(6))) {
-          if (dusk(b.time.timeOfDay) || s.threat()) return undefined;
-          await supply("timber");
-        }
-        if (!(await ensurePlanks(6))) throw Error("no wood for composter");
-        const slabCount = () =>
-          b.inventory.items()
-            .filter((item) => item.name.endsWith("_slab"))
-            .reduce((sum, item) => sum + item.count, 0);
-        for (let attempt = 0; attempt < 8 && slabCount() < 7; attempt++) {
+        for (let attempt = 0; attempt < 8 && !carriedComposterShape(); attempt++) {
           let sp = woodSpecies.find((w) => s.count(w + "_planks") >= 3);
           if (!sp) {
             let logs = woodSpecies.find((w) => s.count(w + "_log") > 0);
             if (!logs) {
-              const gathered = await supply("timber").then(() => true, () => false);
-              if (!gathered) return undefined;
+              if (dusk(b.time.timeOfDay) || s.threat()) return undefined;
+              await supply("timber");
               logs = woodSpecies.find((w) => s.count(w + "_log") > 0);
             }
             if (!logs) return undefined;
@@ -8981,6 +8993,7 @@ export async function workshop(
           s.wood = sp;
           await craft(sp + "_slab");
         }
+        if (!carriedComposterShape()) return undefined;
         await craft("composter");
       }
       if (!s.count("composter")) throw Error("composter craft unconfirmed");
@@ -10719,10 +10732,11 @@ export async function workshop(
             await huntAnimals(2, true, emergencyHuntHealth());
             continue;
           }
-          if (mode === "farm" && !deep && !s.threat() &&
-              (b.entity.position.distanceTo(base) > 18 ||
+          if (mode === "farm" && !s.threat() &&
+              (deep || b.entity.position.distanceTo(base) > 18 ||
                 b.entity.position.y > base.y + 4)) {
-            await home.returnHome(state);
+            action = home.activity = "farm-return";
+            await home.returnHome(state, "return to requested farm work");
             continue;
           }
           if (mode === "farm" && atBase && !state.farmPass &&
@@ -11021,7 +11035,7 @@ export async function workshop(
         }
         if (mode === "auto" && !deep && !equipFirst && !urgentGear &&
             b.entity.position.distanceTo(base) <= 16 && !s.threat() &&
-            (state.farmPass || (packedMeals() < fieldMeals &&
+            (state.farmPass || (packedMeals() < (shortRawOrder ? 1 : fieldMeals) &&
               (bank.bread ?? 0) < pantryMeals) || b.food < 16) &&
             Date.now() >= farmAfter) {
           action = home.activity = "farm";
@@ -11988,8 +12002,6 @@ export async function workshop(
           }
         }
         if (!collectingStone && !deep && (action === "mine" || action === "deep")) {
-          const shortOrder = order?.item === "raw_iron" &&
-            (order.amount ?? 0) <= 3;
           const deficit = shortfall({
             health: b.health,
             food: b.food,
@@ -11997,7 +12009,8 @@ export async function workshop(
             // the old requirement for two portions caused extra hunts at home.
             meals: mealCount() > 0 ? 2 : 0,
             allowRisk: mode === "auto" && (!selectFood(b) || b.food >= 18),
-            torches: shortOrder ? 4 : s.count("torch"),
+            torches: s.count("torch"),
+            minimumTorches: shortRawOrder ? 0 : undefined,
             slots: b.inventory.emptySlotCount(),
             picks: b.inventory.items(),
             deep: action === "deep",

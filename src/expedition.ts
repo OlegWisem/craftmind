@@ -94,6 +94,7 @@ export type Provisions = {
   food: number;
   meals: number;
   torches: number;
+  minimumTorches?: number;
   slots: number;
   picks: Pick[];
   deep: boolean;
@@ -110,7 +111,7 @@ export function shortfall(x: Provisions) {
   if (!x.allowRisk && x.health < 16) return "recover";
   if (!x.allowRisk && (x.food < 14 || x.meals < 2)) return "food";
   if (x.slots < 4) return "storage";
-  if (x.torches < (x.deep ? 8 : 4)) return "light";
+  if (x.torches < (x.minimumTorches ?? (x.deep ? 8 : 4))) return "light";
   if (!x.picks.some((i) => expeditionPick(i, x.deep))) return "tool";
   return null;
 }

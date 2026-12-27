@@ -19,6 +19,11 @@ export function miningOrder(tasks?: Job[]) {
 
 export type MiningOrder = NonNullable<ReturnType<typeof miningOrder>>;
 
+export function shortIronOreDetour(block: string, fuel: number) {
+  const ore = block.replace(/^deepslate_/, "");
+  return ore === "iron_ore" || (ore === "coal_ore" && fuel < 4);
+}
+
 // Persist the initial baseline before the first action. A login or a change
 // of route must not add another requested batch to the target.
 export function observeOrder(

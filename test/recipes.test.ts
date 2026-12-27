@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import mcData from "minecraft-data";
+import recipeLoader from "prismarine-recipe";
 import {
   CURRENT_VERSION,
   RecipeError,
+  composterShape,
   isKnownItem,
   planAcquisition,
   recipeQuery,
@@ -22,6 +25,33 @@ import {
 } from "../src/house-production.ts";
 import type { BuildPlan } from "../src/house-build.ts";
 import type { CompiledCell, HouseLayout } from "../src/house.ts";
+
+test("composter uses mixed wooden slabs and rejects non-wooden slabs", () => {
+  const registry = mcData(CURRENT_VERSION);
+  const loadRecipes = recipeLoader as unknown as (value: typeof registry) => {
+    Recipe: typeof import("prismarine-recipe").Recipe;
+  };
+  const { Recipe } = loadRecipes(registry);
+  const recipes = Recipe.find(registry.itemsByName.composter.id, null);
+  const oak = registry.itemsByName.oak_slab.id;
+  const birch = registry.itemsByName.birch_slab.id;
+  const stone = registry.itemsByName.stone_slab.id;
+
+  const shape = composterShape(recipes, [
+    { type: oak, count: 6 },
+    { type: stone, count: 64 },
+    { type: birch, count: 6 },
+  ]);
+  assert.deepEqual(shape?.map((row) => row.map(({ id }) => id)), [
+    [oak, -1, oak],
+    [oak, -1, oak],
+    [oak, oak, birch],
+  ]);
+  assert.equal(composterShape(recipes, [
+    { type: oak, count: 6 },
+    { type: stone, count: 64 },
+  ]), undefined);
+});
 
 test("recipe query returns compact versioned coverage without dumping the catalog", () => {
   const query = recipeQuery(CURRENT_VERSION);

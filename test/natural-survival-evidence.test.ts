@@ -1,14 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  backAtHome,
   evaluatePostReplyProgress,
   foodOutcome,
+  initialSiteOutcome,
+  ironOrderCompleted,
+  ironStockChange,
   parseFoodConsumedLine,
   replyBaseline,
   resumeOutcome,
   strictHomeOutcome,
   windowOutcome,
 } from "./natural-survival-evidence.ts";
+import { localPlan } from "../src/brain.ts";
 
 test("wheat-to-bread conversion is not a confirmed meal", () => {
   assert.equal(
@@ -125,6 +130,13 @@ test("unrelated inventory changes after chat are not task progress", () => {
     },
   );
   assert.equal(farmProgress.newResult, true);
+  const emptyFarmResult = evaluatePostReplyProgress(baseline, {
+    ...initial,
+    history: [
+      { action: "farm", result: "Verified completion: Harvested 0, replanted 0, baked 0" },
+    ],
+  });
+  assert.equal(emptyFarmResult.newResult, false);
   assert.equal(
     resumeOutcome({
       chatMessageSent: true,
@@ -166,10 +178,54 @@ test("the survival window needs 3600 actual connected seconds in one process/con
     windowOutcome({ ...base, connectedMs: 3_600_000, sameConnection: false }, 3600).ok,
     false,
   );
+  assert.equal(windowOutcome({ ...base, sameConnection: undefined }, 3600).ok, false);
+  assert.equal(windowOutcome({ ...base, connectedMs: Infinity }, 3600).ok, false);
+  assert.equal(windowOutcome({ ...base, warpReasons: ["HOME_TELEPORT"] }, 3600).ok, false);
   assert.equal(
     windowOutcome({ ...base, connectedMs: 3_600_000, healthFinal: 0 }, 3600).ok,
     false,
   );
+});
+
+test("second-seed survey needs a matching route, claim and observed arrival", () => {
+  const site = { base: [2, 70, 5], marker: [3, 70, 6], wood: "spruce" };
+  const home = { claimed: true, dimension: "overworld", site };
+  const survey = { chosen: { ...site, reachable: true } };
+  assert.equal(initialSiteOutcome(home, survey, [4, 70, 7]).ok, true);
+  assert.deepEqual(initialSiteOutcome(home, survey, [4, 30, 7]).blockers, ["arrived"]);
+  assert.deepEqual(initialSiteOutcome({ ...home, claimed: false }, survey, [4, 70, 7]).blockers, ["claim"]);
+  assert.deepEqual(initialSiteOutcome(home, { chosen: { ...survey.chosen, reachable: false } }, [4, 70, 7]).blockers, ["survey-route"]);
+  assert.deepEqual(initialSiteOutcome(home, { chosen: { ...survey.chosen, marker: [5, 70, 6] } }, [4, 70, 7]).blockers, ["survey-site"]);
+});
+
+test("iron acceptance requires the quantified goal receipt and avoids double-counting moved iron", () => {
+  const goal = "Mine three raw iron";
+  const plan = localPlan("добудь 3 железной руды");
+  assert.equal(plan?.item, "raw_iron");
+  const entry = {
+    action: "collect",
+    result: "Verified completion: 4/4 raw_iron",
+    goal,
+    plan,
+    taskStatus: "done" as const,
+    progress: "4/4 raw_iron",
+    target: 4,
+  };
+  assert.equal(ironOrderCompleted(entry, goal, 4), true);
+  assert.equal(ironOrderCompleted(entry, "Other goal", 4), false);
+  assert.equal(ironOrderCompleted(entry, goal, 3), false);
+  assert.equal(ironOrderCompleted({ ...entry, progress: "2/4 raw_iron" }, goal, 4), false);
+  assert.equal(ironOrderCompleted({ ...entry, progress: "4/4 diamond" }, goal, 4), false);
+
+  const baseline = { raw: 1, ingot: 0, storedRaw: 2, storedIngot: 0 };
+  const storedOrConverted = { raw: 0, ingot: 1, storedRaw: 0, storedIngot: 2 };
+  assert.equal(ironStockChange(baseline, storedOrConverted).totalEquivalent, 0);
+  const earned = { ...storedOrConverted, storedIngot: 5 };
+  assert.equal(ironStockChange(baseline, earned).totalEquivalent, 3);
+  assert.equal(backAtHome([0, 24, 0], [0, 70, 0]), false);
+  assert.equal(backAtHome([0, 63, 0], [0, 70, 0]), false);
+  assert.equal(backAtHome([0, 70, 25], [0, 70, 0]), false);
+  assert.equal(backAtHome([2, 71, 3], [0, 70, 0]), true);
 });
 
 test("strict home evidence requires verified static home and binding without a survival respawn probe", () => {

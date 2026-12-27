@@ -821,6 +821,55 @@ try {
     assert.equal(b.blockAt(new Vec3(1, 33, 8))?.name, "copper_ore");
     assert.equal(home.life.cuts, 4);
     console.log("ROUTE_OK", minX, home.life.cuts);
+  } else if (process.argv.includes("--order-bootstrap")) {
+    const { localPlan } = await import("../src/brain.ts");
+    const state = home.load();
+    state.site.base = [0, -30, 0];
+    state.site.marker = [-2, -30, 2];
+    state.site.wood = "oak";
+    const descent = Array.from({ length: 12 }, (_, index): [number, number, number] =>
+      [10 + index, -29 - index, -3]);
+    state.freshMine = { tier: "iron", path: [...descent, [22, -40, -3]] };
+    const goal = "добудь 3 железной руды";
+    state.tasks = [
+      { id: 2, goal, plan: localPlan(goal), failures: 0, status: "queued" },
+    ];
+    home.save(state);
+    home.load = HomesteadBot.prototype.load.bind(home);
+    await cmd([
+      "time set noon",
+      "fill -10 -44 -9 29 -30 11 stone",
+      "fill -10 -29 -9 29 -24 11 air",
+      "setblock 1 -29 2 crafting_table",
+      "setblock 2 -29 0 oak_door[half=lower] strict",
+      "setblock 2 -28 0 oak_door[half=upper] strict",
+      // Reuse a known dry descent into a gallery with exposed stone and ore.
+      ...descent.map(([x, y]) => `fill ${x} ${y} -3 ${x} ${y + 3} -2 air`),
+      "fill 22 -40 -3 27 -38 -2 air",
+      "fill 24 -40 -1 26 -40 -1 iron_ore",
+      "clear LabAtlas",
+      "give LabAtlas oak_planks 16",
+      "give LabAtlas bread 3",
+      "tp LabAtlas 2.5 -29 2.5",
+    ].join("\n"));
+    assert.ok(!b.inventory.items().some((i) => /pickaxe|torch|raw_iron|cobblestone/.test(i.name)));
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const task = home.load().tasks?.[0];
+      if (task?.status === "done" || task?.status === "blocked") break;
+      await workshop(home, ["auto", "40"]);
+    }
+    const task = home.load().tasks?.[0];
+    assert.equal(task?.target, 3);
+    assert.equal(task?.status, "done", JSON.stringify(task));
+    assert.equal(b.inventory.items().find((i) => i.name === "raw_iron")?.count, 3);
+    assert.ok(b.inventory.items().some((i) => i.name === "stone_pickaxe"));
+    for (let x = 24; x <= 26; x++) assert.equal(home.read(new Vec3(x, -40, -1)), "air");
+    console.log("ORDER_BOOTSTRAP_OK", task.progress);
+    assert.ok(b.entity.position.y < state.site.base[1] - 7, "expected the receipt underground");
+    await workshop(home, ["farm", "20"]);
+    assert.ok(b.entity.position.distanceTo(new Vec3(...state.site.base)) <= 12, "farm work did not return to the homestead");
+    assert.equal(b.inventory.items().find((i) => i.name === "raw_iron")?.count, 3);
+    console.log("ORDER_RETURN_OK");
   } else if (process.argv.includes("--order")) {
     const { localPlan } = await import("../src/brain.ts");
     const old = home.load();

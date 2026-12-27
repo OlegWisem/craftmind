@@ -69,6 +69,8 @@ if [[ " ${only[*]} " == *" --night-blockers "* ]]; then
  timeout "${LAB_TIMEOUT:-240}" node test/work-dispatch-lab.ts "$d" --night-blockers
 elif [[ " ${only[*]} " == *" --planner-recovery "* ]]; then
  timeout "${LAB_TIMEOUT:-260}" node test/work-dispatch-lab.ts "$d" --planner-recovery
+elif [[ " ${only[*]} " == *" --mixed-composter "* ]]; then
+ timeout "${LAB_TIMEOUT:-100}" node test/work-dispatch-lab.ts "$d" --mixed-composter
 elif [[ " ${only[*]} " == *" --work-dispatch "* ]]; then
  timeout "${LAB_TIMEOUT:-180}" node test/work-dispatch-lab.ts "$d"
 fi
@@ -87,6 +89,9 @@ for scenario in --provisions --route --field-smelt --iron --diamond --field --ca
   fi
  timeout "${LAB_TIMEOUT:-165}" node test/workshop-lab.ts "$d" "$scenario"
 done
+if [[ " ${only[*]} " == *" --order-bootstrap "* ]]; then
+  timeout "${LAB_TIMEOUT:-240}" node test/workshop-lab.ts "$d" --order-bootstrap
+fi
 if [[ " ${only[*]} " == *" --house-navigation "* ]]; then
   timeout "${LAB_TIMEOUT:-165}" node test/workshop-lab.ts "$d" --house-navigation
 fi
