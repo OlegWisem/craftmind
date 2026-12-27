@@ -148,9 +148,11 @@ export function response(
           : "work";
   if (t.name === "spider" && !t.attacker && t.distance >= 3)
     return t.distance <= 5 ? "defend" : "work";
+  // A starter sword without armor loses a ranged exchange. Break line of
+  // sight when a shooter is visible, including a confirmed attacker.
+  if (shooter && (armor < 6 || health < 16)) return "escape";
   if (shooter && !t.attacker && t.distance >= 6) return "escape";
   if (t.distance < 3) return "defend";
-  if (shooter && !t.attacker && armor < 6) return "escape";
   // Only engage nearby threats or confirmed attackers; never chase distant
   // mobs through dark caves just because armor is worn.
   if (t.distance > 5 && t.attacker) return "escape";
