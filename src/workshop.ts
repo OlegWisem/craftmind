@@ -9038,18 +9038,21 @@ export async function workshop(
         mealCount() < 6 &&
         !dusk(b.time.timeOfDay)
       ) {
+        const seedZone = zones.bounds?.build ?? zones.estate?.[0] ?? farmSkills.z.build;
+        const seedSkills = Object.create(farmSkills) as typeof farmSkills;
+        seedSkills.z = { ...farmSkills.z, build: seedZone };
         const grass = b.findBlocks({
           matching: ["short_grass", "tall_grass"].map((n) => b.registry.blocksByName[n]?.id).filter((id) => id != null),
-          point: pos(state.site.marker), maxDistance: 14, count: 40,
-          useExtraInfo: (block) => inside(s.z.build, block.position) &&
+          point: pos(state.site.marker), maxDistance: 32, count: 64,
+          useExtraInfo: (block) => inside(seedZone, block.position) &&
             permitted(zones, block.position, "home") &&
             home.read(block.position.offset(0, -1, 0)) === "grass_block",
         }).find((p) => kitReady("seed:" + p));
         if (grass) {
           kitDelay("seed:" + grass, 120000);
           if (insideRoom()) await leaveRoom();
-          await home.removePlant(grass, s);
-          await pickup(s, "wheat_seeds", grass);
+          await home.removePlant(grass, seedSkills);
+          await pickup(seedSkills, "wheat_seeds", grass);
           record("farm", "gather-seeds", s.count("wheat_seeds"));
           return true;
         }
