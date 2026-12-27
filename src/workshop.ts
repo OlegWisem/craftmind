@@ -8980,6 +8980,7 @@ export async function workshop(
           const tended = await tendCrop(farmSkills, [task], {
             crop: "mixed",
             edible: s.count("bread"),
+            reserve: 0,
             clearPlant: (p) => home.removePlant(p, farmSkills),
             log: (k, v) => record("farm", k, v),
             bake: false,
