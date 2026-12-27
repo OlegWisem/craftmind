@@ -45,7 +45,7 @@ export function checkBuilder(s: Skills, halted?: () => boolean,minFood=14) {
   s.check();
   currentControlLease(s.b)?.check();
   if (halted?.()) throw Error("house stopped");
-  if (s.b.health < 16 || s.b.food < minFood || s.threat())
+  if (s.b.health < 13 || s.b.food < minFood || s.threat())
     throw Error("unsafe house work");
   if ((s.b.entity as {isInWater?: boolean}).isInWater)
     throw Error("house work in water");
