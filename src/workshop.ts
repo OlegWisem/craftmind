@@ -9051,14 +9051,24 @@ export async function workshop(
       let comp = await ensureComposter();
       if (!comp) return 0;
       const rejected = new Set<string>();
-      const collect = async () => {
+      const nearComp = (reach = 4) =>
+        b.entity.position.distanceTo(comp!.offset(0.5, 0.5, 0.5)) <= reach;
+      const moveNearComp = async () => {
         if (insideRoom()) await leaveRoom();
-        await farmSkills.approach(comp!, 3.5);
+        if (nearComp(4)) return;
+        try {
+          await farmSkills.go(new pf.goals.GoalNear(comp!.x + 0.5, comp!.y, comp!.z + 0.5, 2.5), 15000, 3000);
+        } catch {
+          await farmSkills.approach(comp!, 3.5);
+        }
+      };
+      const collect = async () => {
+        await moveNearComp();
         s.check();
         await emptyHand();
         const before = s.count("bone_meal");
         await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-        await delay(280);
+        await delay(320);
         if (s.count("bone_meal") <= before)
           await pickup(farmSkills, "bone_meal", comp!.offset(0, 1, 0));
         return s.count("bone_meal") > before;
@@ -9081,8 +9091,7 @@ export async function workshop(
           if (!(await gatherLeafLitter(64))) break;
           continue;
         }
-        if (insideRoom()) await leaveRoom();
-        await farmSkills.approach(comp, 3.5);
+        await moveNearComp();
         s.check();
         for (let click = 0; click < 96 && s.count("bone_meal") - start < wanted; click++) {
           const item = available();
@@ -9106,9 +9115,10 @@ export async function workshop(
             leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
           }
           if (!consumed && !leveled) {
+            if (Number(b.blockAt(comp)?.getProperties()?.level ?? 0) >= 8) break;
             // A missed click can happen while the player slides out of reach.
             // Re-approach and try again before marking the item unusable.
-            await farmSkills.approach(comp, 3.5);
+            await moveNearComp();
             s.check();
             await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
             await delay(260);
@@ -9116,6 +9126,7 @@ export async function workshop(
             leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
           }
           if (!consumed && !leveled) {
+            if (Number(b.blockAt(comp)?.getProperties()?.level ?? 0) >= 8) break;
             rejected.add(item.name);
             console.log("COMPOST_REJECT", item.name);
           }
