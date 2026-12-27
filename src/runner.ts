@@ -36,6 +36,7 @@ import { Advisor } from "./advisor.ts";
 import { localPlan } from "./brain.ts";
 import { completionEvidence, type CompletionRecord } from "./completion.ts";
 import { HomeReturnError, HomesteadBot } from "./homestead.ts";
+import { clearLeafPocket, climbDown } from "./climb-down.ts";
 import { ChatMemory } from "./chat-memory.ts";
 import { Courtesy } from "./courtesy.ts";
 import { guard } from "./defense.ts";
@@ -1097,6 +1098,23 @@ export async function runProfile(profile: Profile) {
           if (!active()) throw Error("Respawn unavailable");
           home.halted = false;
           skills = makeSkills();
+          const descendReady = () =>
+            active() && !paused && death === attempted;
+          const descendAllowed = (p: Vec3) =>
+            inside(zone.build, p) &&
+            !permissions.protected.some((box) => inside(box, p));
+          try {
+            await climbDown(b, descendReady, descendAllowed);
+          } catch (descendError) {
+            if (!active() || paused) throw descendError;
+            record("recovery", failureDetail(descendError));
+          }
+          try {
+            await clearLeafPocket(b, descendReady, descendAllowed);
+          } catch (pocketError) {
+            if (!active() || paused) throw pocketError;
+            record("recovery", failureDetail(pocketError));
+          }
           if (attempted) recoveryBefore = inventory(b);
           if (attempted && Date.now() >= (attempted.retryAt ?? 0) &&
               Date.now() - attempted.at < DEATH_WINDOW_MS && allowed(pos(attempted.position))) {

@@ -2122,7 +2122,6 @@ export class HomesteadBot {
     const deadline = Date.now() + seconds * 1000;
     let failures = 0;
     b.on("death", this.onDeath);
-    let retreat = false;
     const watch = defend(
       b,
       () => !this.halted && this.ready(),
@@ -2137,10 +2136,12 @@ export class HomesteadBot {
     );
     const guard = sk.guard;
     sk.guard = () => guard() && watch.ok();
-    const surface = () => {
-      if (!watch.ok()) retreat = true;
+    const waitGuard = async () => {
+      if (watch.ok()) return true;
+      await watch.resolve();
+      if (!watch.ok()) await delay(250);
+      return watch.ok();
     };
-    b.on("physicsTick", surface);
     let resets = 0;
     const corrected = () => {
       resets++;
@@ -2151,15 +2152,55 @@ export class HomesteadBot {
       resets = 0;
     }, 15000);
     try {
-      while (Date.now() < deadline && !this.halted && !retreat) {
+      while (Date.now() < deadline && !this.halted) {
         if (!this.ready() || b.health <= 6) throw Error("survival stop");
+        if (!watch.ok()) {
+          await waitGuard();
+          continue;
+        }
         if (b.currentWindow) throw Error("close open menu before work");
+        if (
+          b.game.difficulty !== "peaceful" &&
+          !this.hasMeleeWeapon() &&
+          !sk.threat() &&
+          b.time.timeOfDay < 12000 &&
+          Date.now() >= this.weaponRetry
+        ) {
+          this.weaponRetry = Date.now() + 15000;
+          try {
+            const weapon = await this.ensureStarterWeapon(sk);
+            if (weapon) {
+              console.log("STARTER_WEAPON", weapon, xyz(b.entity.position), b.time.timeOfDay);
+              this.weaponRetry = 0;
+            }
+          } catch (error) {
+            console.log("STARTER_WEAPON_SKIP", String(error).slice(0, 140));
+          }
+        }
         if (((b.health < 18 && b.food < 19) || b.food < 16) && (await sk.eat()))
           continue;
         this.activity = "build";
         if (!sk.threat()) await this.greet?.();
         sk.check();
         if (b.food < 9) throw Error("food reserve depleted");
+        if (
+          !home.respawn &&
+          home.claimed &&
+          this.ready() &&
+          !this.halted &&
+          b.entity.position.distanceTo(pos(home.site.base)) > 32 &&
+          b.time.timeOfDay < 12000 &&
+          !sk.threat()
+        ) {
+          console.log("SITE_RETURN", xyz(b.entity.position));
+          await this.walk(
+            sk,
+            new goals.GoalNear(home.site.base[0] + 2, home.site.base[1], home.site.base[2] + 4, 4),
+            90000,
+            6000,
+          );
+          continue;
+        }
         if (home.job.status === "done" && !home.respawn) {
           // The cabin and door are complete; finish verified bed binding
           // without spinning the runner or starving the game connection.
@@ -2169,6 +2210,7 @@ export class HomesteadBot {
             try {
               await this.bed();
             } catch (error) {
+              if (!watch.ok()) throw error;
               if (!(await this.retryBedSource(error, home, sk))) throw error;
             } finally {
               this.syncHomeAfterBed(home);
@@ -2228,7 +2270,11 @@ export class HomesteadBot {
                 continue;
               }
             } catch (error) {
-              if (retreat || this.halted) break;
+              if (this.halted) break;
+              if (!watch.ok()) {
+                await waitGuard();
+                continue;
+              }
               this.farmRetry = Date.now() + 120000;
               console.log("FARM_DELAY", String(error));
             }
@@ -2246,13 +2292,21 @@ export class HomesteadBot {
                   ? 0
                   : (task.unchanged ?? 0) + 1;
               if (task.unchanged >= 8) throw Error("no task progress");
-              if (retreat || this.halted) break;
+              if (this.halted) break;
+              if (!watch.ok()) {
+                await waitGuard();
+                continue;
+              }
               if (done) task.status = "done";
               task.failures = 0;
               delete task.error;
               console.log("TASK", task.id, task.progress, task.status);
             } catch (error) {
-              if (this.halted || retreat) break;
+              if (this.halted) break;
+              if (!watch.ok()) {
+                await waitGuard();
+                continue;
+              }
               task.error = String(error);
               if (++task.failures >= 4) task.status = "blocked";
               console.log("TASK_ERROR", task.id, task.error);
@@ -2283,8 +2337,8 @@ export class HomesteadBot {
             try {
               await this.bed();
             } catch (error) {
+              if (!watch.ok()) throw error;
               if (
-                retreat ||
                 this.halted ||
                 !(await this.retryBedSource(error, home, sk, false))
               )
@@ -2379,19 +2433,23 @@ export class HomesteadBot {
             return;
           }
         } catch (e) {
-          if (this.halted || retreat) break;
+          if (this.halted) break;
+          if (!watch.ok()) {
+            await waitGuard();
+            continue;
+          }
           console.log("HOME_STEP_FAILED", String(e));
           const failureMessage = String(e);
           if (
             /path (noPath|timeout)|walk stuck|walk stalled/.test(failureMessage) &&
             !this.halted &&
-            !retreat
+            watch.ok()
           ) {
             try {
               const zones = land();
               const descended = await climbDown(
                 b,
-                () => this.ready() && !this.halted && !retreat,
+                () => this.ready() && !this.halted && watch.ok(),
                 (p) =>
                   inside(sk.z.travel, p) &&
                   !zones.protected.some((box) => inside(box, p)) &&
@@ -2411,7 +2469,11 @@ export class HomesteadBot {
                 continue;
               }
             } catch (recoverError) {
-              if (!this.ready() || this.halted || retreat) break;
+              if (!this.ready() || this.halted) break;
+              if (!watch.ok()) {
+                await waitGuard();
+                continue;
+              }
               console.log(
                 "BUILD_STAND_RECOVERY_FAILED",
                 String(recoverError).slice(0, 140),
@@ -2448,7 +2510,6 @@ export class HomesteadBot {
         await delay(100);
       }
     } finally {
-      b.off("physicsTick", surface);
       clearInterval(monitor);
       b.off("forcedMove", corrected);
       b.off("death", this.onDeath);
@@ -2466,7 +2527,38 @@ export class HomesteadBot {
   }
 
   bedRetry = 0;
+  weaponRetry = 0;
   woodScout = 0;
+  private hasMeleeWeapon() {
+    return this.bot.inventory
+      .items()
+      .some((item) => /_(?:sword|axe)$/.test(item.name));
+  }
+  private async ensureStarterWeapon(sk: Skills) {
+    if (this.hasMeleeWeapon()) return "carried";
+    const species = ["oak", "jungle", "spruce", "birch", "acacia", "dark_oak"]
+      .find((wood) => sk.count(wood + "_log") > 0 || sk.count(wood + "_planks") > 0);
+    if (!species) return;
+    sk.wood = species;
+    const planks = species + "_planks";
+    const ensurePlanks = async (quantity: number) => {
+      while (sk.count(planks) < quantity) {
+        if (sk.count(species + "_log") < 1) throw Error("no logs for " + planks);
+        await sk.craft(planks);
+      }
+    };
+    if (sk.count("stick") < 1) {
+      await ensurePlanks(2);
+      await sk.craft("stick");
+    }
+    if (sk.count("cobblestone") >= 2) {
+      await sk.craft("stone_sword");
+      return "stone_sword";
+    }
+    await ensurePlanks(2);
+    await sk.craft("wooden_sword");
+    return "wooden_sword";
+  }
   private isBedSourceError(error: unknown) {
     return /Bed wool source:|No sheep found|No (?:white )?wool collected|Sheep moved beyond reach|Unsafe wool gathering/.test(
       error instanceof Error ? error.message : String(error),
