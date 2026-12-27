@@ -175,7 +175,28 @@ export async function clearLeafPocket(
 /** A player may appear in a treetop. Prefer a verified sequence of small
  * drops through natural leaves or a reachable, naturally rooted trunk. */
 export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3) => boolean) {
-  const under = () => b.blockAt(b.entity.position.offset(0, -0.5, 0), false);
+  const under = () => {
+    const p = b.entity.position;
+    const y = Math.floor(p.y - 0.01);
+    for (const [dx, dz] of [
+      [0, 0],
+      [0.27, 0],
+      [-0.27, 0],
+      [0, 0.27],
+      [0, -0.27],
+      [0.27, 0.27],
+      [-0.27, 0.27],
+      [0.27, -0.27],
+      [-0.27, -0.27],
+    ]) {
+      const block = b.blockAt(
+        new Vec3(Math.floor(p.x + dx), y, Math.floor(p.z + dz)),
+        false,
+      );
+      if (block && block.boundingBox === "block") return block;
+    }
+    return undefined;
+  };
   const knownTrunks = new Set<string>();
   const rootedLog = (p: Vec3) => {
     const key = p.x+","+p.z;
@@ -211,31 +232,57 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
   if (!inTree()) return false;
   const check = () => { if (!ready()) throw Error("climb down stopped"); };
   const descendLeaves = async (maxDrop: number) => {
-    const block=under();
-    if (!block) return false;
-    const plan = leafDescent(b,block.position,allowed,maxDrop);
-    if (!plan?.length) return false;
-    for (const at of plan) {
+    for (let round = 0; round < 12; round++) {
       check();
-      const block=under();
-      if (!block || !block.position.equals(at) || !grown(b,at) || !allowed(at) || b.health<14)
-        throw Error("canopy descent changed");
-      const before = b.entity.position.y;
-      await b.dig(block,true);
-      for (let n=0;n<30 && (b.entity.position.y>=before || !b.entity.onGround);n++) {
-        await delay(100);
-        check();
+      if (!inTree()) {
+        console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+        return true;
       }
-      if (!b.entity.onGround || b.entity.position.y>=before)
-        throw Error("canopy landing unconfirmed");
+      const block = under();
+      if (!block) return false;
+      const plan = leafDescent(b, block.position, allowed, maxDrop);
+      if (!plan?.length) return false;
+      let replan = false;
+      for (const at of plan) {
+        check();
+        const current = under();
+        if (
+          !current ||
+          !current.position.equals(at) ||
+          !grown(b, at) ||
+          !allowed(at) ||
+          b.health < 14
+        ) {
+          replan = true;
+          break;
+        }
+        const before = b.entity.position.y;
+        await b.dig(current, true);
+        for (
+          let n = 0;
+          n < 30 &&
+          (b.entity.position.y >= before || !b.entity.onGround);
+          n++
+        ) {
+          await delay(100);
+          check();
+        }
+        if (!b.entity.onGround || b.entity.position.y >= before)
+          throw Error("canopy landing unconfirmed");
+      }
+      if (replan) continue;
+      if (!inTree()) {
+        console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+        return true;
+      }
     }
-    console.log("CLIMBED_DOWN",b.entity.position.floored().toString(),under()?.name);
-    return !inTree();
+    return false;
   };
   // A tall natural canopy may have leaf layers separated by air or a branch
   // log, or a drop beyond the gentle leaf chain. Plan the whole sequence of
   // natural support cuts first, landing on a natural block each step within a
-  // survivable fall, then execute it without touching made blocks.
+  // survivable fall, then execute it; if edge support changes the landing,
+  // re-plan from the actual supporting leaf/log instead of sleeping on air.
   const descendColumn = async () => {
     const maxFall = Math.max(3, Math.min(12, b.health - 5));
     const cuttable = (block: NonNullable<ReturnType<Bot["blockAt"]>>) => {
@@ -250,72 +297,83 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
       natural.test(block.name) ||
       grown(b, block.position) ||
       /_log$/.test(block.name);
-    const plan: NonNullable<ReturnType<Bot["blockAt"]>>[] = [];
-    let support = under();
-    let feetY = b.entity.position.y;
-    let landed = false;
-    for (let i = 0; i < 40; i++) {
-      if (!support) return false;
-      const block = b.blockAt(support.position, false);
-      if (!block) return false;
-      if (!grown(b, block.position) && !/_log$/.test(block.name)) return false;
-      if (!cuttable(block)) return false;
-      let landing: NonNullable<ReturnType<Bot["blockAt"]>> | undefined;
-      for (let d = 1; d <= maxFall + 2; d++) {
-        const below = b.blockAt(block.position.offset(0, -d, 0), false);
-        if (!below) return false;
-        if (/water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column/.test(below.name))
-          return false;
-        if (below.boundingBox === "block") {
-          landing = below;
+    for (let round = 0; round < 8; round++) {
+      check();
+      if (!inTree()) return true;
+      const plan: NonNullable<ReturnType<Bot["blockAt"]>>[] = [];
+      let support = under();
+      let feetY = b.entity.position.y;
+      let landed = false;
+      for (let i = 0; i < 40; i++) {
+        if (!support) break;
+        const block = b.blockAt(support.position, false);
+        if (!block) break;
+        if (!grown(b, block.position) && !/_log$/.test(block.name)) break;
+        if (!cuttable(block)) break;
+        let landing: NonNullable<ReturnType<Bot["blockAt"]>> | undefined;
+        for (let d = 1; d <= maxFall + 2; d++) {
+          const below = b.blockAt(block.position.offset(0, -d, 0), false);
+          if (!below) break;
+          if (/water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column/.test(below.name))
+            break;
+          if (below.boundingBox === "block") {
+            landing = below;
+            break;
+          }
+          if (below.boundingBox !== "empty" && below.name !== "vine") break;
+        }
+        if (!landing) break;
+        const drop = feetY - (landing.position.y + 1);
+        if (drop < 0.1 || drop > maxFall) break;
+        if (!supported(landing)) break;
+        const feet = landing.position.offset(0, 1, 0);
+        if (!allowed(feet) || !allowed(feet.offset(0, 1, 0))) break;
+        plan.push(block);
+        if (natural.test(landing.name)) {
+          landed = true;
           break;
         }
-        if (below.boundingBox !== "empty" && below.name !== "vine") return false;
+        support = landing;
+        feetY = landing.position.y + 1;
       }
-      if (!landing) return false;
-      const drop = feetY - (landing.position.y + 1);
-      if (drop < 0.1 || drop > maxFall) return false;
-      if (!supported(landing)) return false;
-      const feet = landing.position.offset(0, 1, 0);
-      if (!allowed(feet) || !allowed(feet.offset(0, 1, 0))) return false;
-      plan.push(block);
-      if (natural.test(landing.name)) {
-        landed = true;
-        break;
-      }
-      support = landing;
-      feetY = landing.position.y + 1;
-    }
-    if (!landed || !plan.length) return false;
-    for (const block of plan) {
-      check();
-      const current = under();
-      const fresh = b.blockAt(block.position, false);
-      if (
-        !current ||
-        !current.position.equals(block.position) ||
-        !fresh ||
-        fresh.name !== block.name ||
-        !cuttable(fresh)
-      )
-        throw Error("canopy descent changed");
-      const before = b.entity.position.y;
-      await b.dig(current, true);
-      for (
-        let n = 0;
-        n < 60 &&
-        (!b.entity.onGround || b.entity.position.y >= before - 0.1);
-        n++
-      ) {
-        await delay(100);
+      if (!landed || !plan.length) return false;
+      let replan = false;
+      for (const block of plan) {
         check();
-        if (b.health <= 0) throw Error("canopy fall fatal");
+        const current = under();
+        const fresh = b.blockAt(block.position, false);
+        if (
+          !current ||
+          !current.position.equals(block.position) ||
+          !fresh ||
+          fresh.name !== block.name ||
+          !cuttable(fresh)
+        ) {
+          replan = true;
+          break;
+        }
+        const before = b.entity.position.y;
+        await b.dig(current, true);
+        for (
+          let n = 0;
+          n < 60 &&
+          (!b.entity.onGround || b.entity.position.y >= before - 0.1);
+          n++
+        ) {
+          await delay(100);
+          check();
+          if (b.health <= 0) throw Error("canopy fall fatal");
+        }
+        if (!b.entity.onGround || b.entity.position.y >= before - 0.1)
+          throw Error("canopy landing unconfirmed");
       }
-      if (!b.entity.onGround || b.entity.position.y >= before - 0.1)
-        throw Error("canopy landing unconfirmed");
+      if (replan) continue;
+      if (!inTree()) {
+        console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+        return true;
+      }
     }
-    console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
-    return !inTree();
+    return false;
   };
   if (await descendLeaves(3)) return true;
   if (!inTree() || await descendColumn()) return true;
