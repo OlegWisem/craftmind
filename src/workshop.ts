@@ -11597,13 +11597,21 @@ export async function workshop(
               : undefined,
           );
           const chosen = action;
-          if (order?.item === "raw_iron" && collectingStone) {
+          if (order?.item === "raw_iron") {
             const anyPick = b.inventory
               .items()
               .some((i) => i.name.endsWith("_pickaxe") && durable(i));
-            action = s.count("cobblestone") >= 3
-              ? "spare"
-              : anyPick ? "mine" : "spare";
+            if (!stonePick) {
+              action = s.count("cobblestone") >= 3
+                ? "spare"
+                : anyPick ? "mine" : "spare";
+            } else if (
+              collectingStone ||
+              (b.health >= 12 && b.food >= 12 && !s.threat() &&
+                b.inventory.emptySlotCount() >= 4 && anyPick)
+            ) {
+              action = "mine";
+            }
           }
           const cooldowns = life.status().cooldowns as Record<string, number>;
           // Never turn a blocked order or an empty tool slot into an
@@ -11949,6 +11957,7 @@ export async function workshop(
         }
         if (
           action === "mine" &&
+          !collectingStone &&
           !deep &&
           Date.now() >= picksAfter &&
           b.entity.position.distanceTo(base) <= 12 &&
@@ -11974,7 +11983,9 @@ export async function workshop(
             }
           }
         }
-        if (!deep && (action === "mine" || action === "deep")) {
+        if (!collectingStone && !deep && (action === "mine" || action === "deep")) {
+          const shortOrder = order?.item === "raw_iron" &&
+            (order.amount ?? 0) <= 3;
           const deficit = shortfall({
             health: b.health,
             food: b.food,
@@ -11982,7 +11993,7 @@ export async function workshop(
             // the old requirement for two portions caused extra hunts at home.
             meals: mealCount() > 0 ? 2 : 0,
             allowRisk: mode === "auto" && (!selectFood(b) || b.food >= 18),
-            torches: s.count("torch"),
+            torches: shortOrder ? 4 : s.count("torch"),
             slots: b.inventory.emptySlotCount(),
             picks: b.inventory.items(),
             deep: action === "deep",
