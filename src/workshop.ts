@@ -8046,10 +8046,15 @@ export async function workshop(
     }
     if (mode === "spare") {
       if (b.entity.position.y < base.y) await home.returnHome(state);
-      if (s.count("cobblestone") < 3 || !(await ensureSticks(2)))
-        throw Error("need stone and sticks");
+      if (!(await ensureSticks(2))) throw Error("need sticks for pickaxe");
+      if (s.count("cobblestone") >= 3) {
+        s.wood = plankSpecies() ?? logSpecies() ?? wood;
+        await craft("stone_pickaxe");
+        return;
+      }
+      if (!(await ensurePlanks(3))) throw Error("need wood for wooden pickaxe");
       s.wood = plankSpecies() ?? logSpecies() ?? wood;
-      await craft("stone_pickaxe");
+      await craft("wooden_pickaxe");
       return;
     }
     throw Error("unknown supply " + mode);
@@ -11436,8 +11441,16 @@ export async function workshop(
           await delay(500);
           continue;
         }
-        collectingStone = order ? !urgentPick && order.item === "cobblestone" :
-          mode === "auto" && originalPlan && !target && life.needsStone(s.count("cobblestone"));
+        const stonePick = b.inventory
+        .items()
+        .some((i) => expeditionPick(i, false));
+      collectingStone = order
+        ? !urgentPick && (
+            order.item === "cobblestone" ||
+            (order.item === "raw_iron" && !stonePick)
+          )
+        : mode === "auto" && originalPlan && !target &&
+          life.needsStone(s.count("cobblestone"));
         if (action !== "hungry" && action !== "store") {
           if (state.diamondOre && diamondPick() && !deep) action = "mine";
           else if (
@@ -11584,6 +11597,14 @@ export async function workshop(
               : undefined,
           );
           const chosen = action;
+          if (order?.item === "raw_iron" && collectingStone) {
+            const anyPick = b.inventory
+              .items()
+              .some((i) => i.name.endsWith("_pickaxe") && durable(i));
+            action = s.count("cobblestone") >= 3
+              ? "spare"
+              : anyPick ? "mine" : "spare";
+          }
           const cooldowns = life.status().cooldowns as Record<string, number>;
           // Never turn a blocked order or an empty tool slot into an
           // unrelated iron expedition. Keep the requested mining tier.
@@ -12447,7 +12468,9 @@ export async function workshop(
           continue;
         }
         if (["mine", "deep"].includes(action) && !/food|pick|torch|fuel/i.test(String(error))) journey.mineFailures++;
-        if (order && orderFailure(order, saveOrder)) return;
+        if (order && ["mine", "deep"].includes(action) &&
+            !/food|pick|torch|fuel/i.test(String(error)) &&
+            orderFailure(order, saveOrder)) return;
         if (action === "hungry") {
           await delay(250);
           continue;

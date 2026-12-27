@@ -267,13 +267,30 @@ export async function runProfile(profile: Profile) {
       result: string,
       meta?: Partial<Pick<CompletionRecord, "plan" | "target" | "progress" | "taskStatus">>,
     ) => {
-      mission!.history.push({
+      const entry = {
         action,
         result: result.slice(0, 500),
         goal: mission!.goal,
         ...(meta ?? {}),
-      });
-      mission!.history = mission!.history.slice(-32);
+      };
+      const lastEntry = mission!.history.at(-1);
+      if (!(
+        action === "defer" &&
+        lastEntry?.action === "defer" &&
+        lastEntry.result === entry.result
+      )) {
+        mission!.history.push(entry);
+      }
+      if (mission!.history.length > 48) {
+        const newest = mission!.history.slice(-48);
+        const pinned = mission!.history
+          .slice(0, -48)
+          .filter((item) =>
+            /^Verified completion:/.test(item.result) &&
+            (item.action === "farm" || item.action === "collect"))
+          .slice(-4);
+        mission!.history = [...pinned, ...newest];
+      }
       save();
       db!.log(action, result);
       if (result.startsWith("Verified completion:"))
