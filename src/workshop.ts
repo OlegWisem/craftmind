@@ -2454,8 +2454,21 @@ export async function workshop(
   async function ensureSticks(need = 2) {
     let guard = 0;
     while (s.count("stick") < need && guard++ < 8) {
-      if (anyPlanks() < 2 && !(await ensurePlanks(2))) break;
-      const sp = plankSpecies() ?? logSpecies() ?? wood;
+      let sp = woodSpecies.find((w) => s.count(w + "_planks") >= 2);
+      if (!sp) {
+        const logs = logSpecies();
+        if (logs) {
+          s.wood = logs;
+          await s.craft(logs + "_planks");
+          sp = woodSpecies.find((w) => s.count(w + "_planks") >= 2);
+        }
+      }
+      if (!sp) {
+        if (anyPlanks() >= 2) break;
+        if (!(await ensurePlanks(2))) break;
+        sp = woodSpecies.find((w) => s.count(w + "_planks") >= 2);
+      }
+      if (!sp) break;
       s.wood = sp;
       await craft("stick");
     }
@@ -8071,14 +8084,21 @@ export async function workshop(
     }
     if (mode === "spare") {
       if (b.entity.position.y < base.y) await home.returnHome(state);
-      if (!(await ensureSticks(2))) {
+      let sticks = false;
+      try {
+        sticks = await ensureSticks(2);
+      } catch (error) {
+        console.log("SPARE_STICKS_SKIP", String(error).slice(0, 120));
+      }
+      if (!sticks) {
         try {
           await supply("timber");
         } catch (error) {
           throw Error("need sticks for pickaxe: " + String(error).slice(0, 80));
         }
+        sticks = await ensureSticks(2);
       }
-      if (!(await ensureSticks(2))) throw Error("need sticks for pickaxe");
+      if (!sticks) throw Error("need sticks for pickaxe");
       if (s.count("cobblestone") >= 3) {
         s.wood = plankSpecies() ?? logSpecies() ?? wood;
         await craft("stone_pickaxe");
