@@ -2198,25 +2198,6 @@ export class HomesteadBot {
         if (!sk.threat()) await this.greet?.();
         sk.check();
         if (b.food < 9) throw Error("food reserve depleted");
-        if (
-          !home.respawn &&
-          home.claimed &&
-          this.ready() &&
-          !this.halted &&
-          b.entity.position.distanceTo(pos(home.site.base)) > 32 &&
-          ((b.time.timeOfDay < 12000 && home.job.status !== "done") ||
-            b.time.timeOfDay >= 12000) &&
-          !sk.threat()
-        ) {
-          console.log("SITE_RETURN", xyz(b.entity.position));
-          await this.walk(
-            sk,
-            new goals.GoalNear(home.site.base[0] + 2, home.site.base[1], home.site.base[2] + 4, 4),
-            90000,
-            6000,
-          );
-          continue;
-        }
         if (home.job.status === "done" && !home.respawn) {
           // The cabin and door are complete; finish verified bed binding
           // without spinning the runner or starving the game connection.
@@ -2356,7 +2337,7 @@ export class HomesteadBot {
               if (!watch.ok()) throw error;
               if (
                 this.halted ||
-                !(await this.retryBedSource(error, home, sk, false))
+                !(await this.retryBedSource(error, home, sk, true))
               )
                 throw error;
               // The walls need not wait for a sheep or wool trip.
@@ -2630,7 +2611,11 @@ export class HomesteadBot {
     // complete retry quickly so a wandering sheep does not cost 15s each.
     const noSheep = /No sheep found/.test(String(error));
     this.bedRetry = Date.now() + (
-      allowSearch ? (noSheep ? 2500 : 1200) : 45000
+      allowSearch
+        ? noSheep
+          ? home.job.status === "done" ? 2500 : 8000
+          : 1200
+        : 45000
     );
     return true;
   }
@@ -2638,6 +2623,13 @@ export class HomesteadBot {
   /** Approach a visible sheep, or scout one direction if none is in range. */
   async seekSheep(home: Home, sk: Skills) {
     const b = this.bot, [x, , z] = home.site.marker;
+    if (b.time.timeOfDay >= 12000 || sk.threat())
+      throw Error("sheep search unsafe");
+    const stopSearch = (stop?: () => boolean) => () => {
+      if (b.time.timeOfDay >= 12000 || sk.threat())
+        throw Error("sheep search unsafe");
+      return stop?.() ?? false;
+    };
     const current = sk.woolSheep();
     if (current) {
       try {
@@ -2651,6 +2643,7 @@ export class HomesteadBot {
             timeoutMs: 20000,
             searchMs: 4000,
             canStep: groundStep(b),
+            stop: stopSearch(),
             lease,
           });
         }, "sheep-approach");
@@ -2695,7 +2688,7 @@ export class HomesteadBot {
         };
         check();
         await walkGoal(b, goal, check,
-          { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: near, lease });
+          { timeoutMs: 45000, searchMs: 6000, canStep: groundStep(b), stop: stopSearch(near), lease });
       }, "sheep");
     } catch (error) {
       if (!this.ready() || this.halted) throw error;
