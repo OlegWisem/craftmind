@@ -10365,6 +10365,7 @@ export async function workshop(
           (b.health < 18 ||
             b.food < 18 ||
             mealCount() < 2) &&
+          kitReady("cook") &&
           !s.threat()
         ) {
           try {
@@ -10373,8 +10374,10 @@ export async function workshop(
               record("supply", "cook:" + cooked);
               continue;
             }
+            kitDelay("cook", 60000);
           } catch (error) {
             if (/stopped|outside zone/.test(String(error))) throw error;
+            kitDelay("cook", 120000);
             console.log("COOK_SKIP", String(error));
           }
         }

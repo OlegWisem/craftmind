@@ -22,7 +22,14 @@ import type { Store } from "./store.ts";
 
 const { goals } = pf;
 const up = new Vec3(0, 1, 0);
-const plants = new Set(["short_grass", "tall_grass", "fern", "large_fern"]);
+const plants = new Set([
+  "short_grass", "tall_grass", "fern", "large_fern",
+  "snow", "leaf_litter", "wildflowers", "pink_petals", "bush", "firefly_bush",
+  "short_dry_grass", "tall_dry_grass", "azure_bluet", "oxeye_daisy", "cornflower",
+  "allium", "blue_orchid", "lily_of_the_valley", "brown_mushroom", "red_mushroom",
+  "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "sunflower", "lilac",
+  "rose_bush", "peony", "dead_bush", "dandelion", "poppy",
+]);
 const soil = new Set(["grass_block", "dirt", "farmland"]);
 export const quarryOreDrops: Record<string, string> = {
   coal_ore: "coal",
