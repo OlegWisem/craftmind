@@ -8966,8 +8966,14 @@ export async function workshop(
           if (!b.inventory.items().some((i) => i.name.endsWith("_hoe") && durable(i))) {
             if (!(await ensureSticks(2))) return false;
             if (s.count("cobblestone") >= 2) await craft("stone_hoe");
-            else if (await ensurePlanks(2)) await craft("wooden_hoe");
-            else return false;
+            else {
+              if (!(await ensurePlanks(2))) {
+                if (dusk(b.time.timeOfDay) || s.threat()) return false;
+                await supply("timber");
+              }
+              if (!(await ensurePlanks(2))) return false;
+              await craft("wooden_hoe");
+            }
             return true;
           }
           // Prefer existing tilled soil and the hydrated plots listed first.
