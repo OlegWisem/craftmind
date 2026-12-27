@@ -9093,7 +9093,8 @@ export async function workshop(
         }
         await moveNearComp();
         s.check();
-        for (let click = 0; click < 96 && s.count("bone_meal") - start < wanted; click++) {
+        let stalls = 0;
+        for (let click = 0; click < 480 && s.count("bone_meal") - start < wanted; click++) {
           const item = available();
           if (!item) break;
           const block = b.blockAt(comp);
@@ -9106,29 +9107,28 @@ export async function workshop(
           const countBefore = s.count(item.name);
           const levelBefore = Number(b.blockAt(comp)?.getProperties()?.level ?? 0);
           await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-          await delay(220);
+          await delay(160);
           let consumed = s.count(item.name) < countBefore;
           let leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
           if (!consumed && !leveled) {
-            await delay(220);
+            await delay(180);
             consumed = s.count(item.name) < countBefore;
             leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
           }
-          if (!consumed && !leveled) {
-            if (Number(b.blockAt(comp)?.getProperties()?.level ?? 0) >= 8) break;
-            // A missed click can happen while the player slides out of reach.
-            // Re-approach and try again before marking the item unusable.
-            await moveNearComp();
-            s.check();
-            await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-            await delay(260);
-            consumed = s.count(item.name) < countBefore;
-            leveled = Number(b.blockAt(comp)?.getProperties()?.level ?? 0) !== levelBefore;
+          if (consumed || leveled) {
+            stalls = 0;
+            continue;
           }
-          if (!consumed && !leveled) {
-            if (Number(b.blockAt(comp)?.getProperties()?.level ?? 0) >= 8) break;
+          if (Number(b.blockAt(comp)?.getProperties()?.level ?? 0) >= 8) break;
+          stalls++;
+          if (stalls % 4 === 0) await moveNearComp();
+          if (stalls >= 16) {
+            // Do not reject a known compostable just because nearby dropped
+            // items can mask its inventory count. Only stop if repeated
+            // interactions make no block-level or inventory progress.
             rejected.add(item.name);
             console.log("COMPOST_REJECT", item.name);
+            stalls = 0;
           }
         }
       }
