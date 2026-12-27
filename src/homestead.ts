@@ -1385,6 +1385,11 @@ export class HomesteadBot {
       let partial = false;
       for (const v of column) {
         sk.check();
+        if (v.y > root.y + 5) {
+          partial = true;
+          console.log("TREE_LOG_SKIP", xyz(v), "too high");
+          continue;
+        }
         try {
           sk.check();
           const log = b.blockAt(v);
