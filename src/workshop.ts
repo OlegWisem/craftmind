@@ -9055,9 +9055,9 @@ export async function workshop(
         b.entity.position.distanceTo(comp!.offset(0.5, 0.5, 0.5)) <= reach;
       const moveNearComp = async () => {
         if (insideRoom()) await leaveRoom();
-        if (nearComp(4)) return;
+        if (nearComp(2.6)) return;
         try {
-          await farmSkills.go(new pf.goals.GoalNear(comp!.x + 0.5, comp!.y, comp!.z + 0.5, 2.5), 15000, 3000);
+          await farmSkills.go(new pf.goals.GoalNear(comp!.x + 0.5, comp!.y, comp!.z + 0.5, 1.8), 10000, 2500);
         } catch {
           await farmSkills.approach(comp!, 3.5);
         }
@@ -9068,9 +9068,27 @@ export async function workshop(
         await emptyHand();
         const before = s.count("bone_meal");
         await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-        await delay(320);
-        if (s.count("bone_meal") <= before)
-          await pickup(farmSkills, "bone_meal", comp!.offset(0, 1, 0));
+        await delay(400);
+        if (s.count("bone_meal") <= before) {
+          const drop = b.nearestEntity(
+            (e) =>
+              e.name === "item" && e.isValid !== false &&
+              e.getDroppedItem?.()?.name === "bone_meal" &&
+              e.position.distanceTo(comp!) < 5,
+          );
+          if (drop) {
+            try {
+              await farmSkills.go(
+                new pf.goals.GoalNear(drop.position.x, comp!.y, drop.position.z, 0.65),
+                8000,
+                2000,
+              );
+            } catch {}
+            await delay(600);
+          } else {
+            await delay(500);
+          }
+        }
         return s.count("bone_meal") > before;
       };
       for (let round = 0; round < 8 && s.count("bone_meal") - start < wanted; round++) {
