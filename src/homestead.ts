@@ -1550,8 +1550,18 @@ export class HomesteadBot {
     const block = b.blockAt(bed);
     if (!block?.name.endsWith("_bed")) return false;
     if (b.entity.position.distanceTo(bed) > 3.5) {
-      await this.returnHome(home);
-      await delay(300);
+      const sk = this.skills(home);
+      try {
+        if (home.job.status === "done")
+          await this.ensureBedAccess(home, sk, bed);
+        if (b.entity.position.distanceTo(bed) > 3.5)
+          await sk.approach(bed, 3.4);
+      } catch (error) {
+        if (!this.ready() || this.halted) throw error;
+        console.log("SLEEP_ACCESS_FAILED", String(error).slice(0, 120));
+        return false;
+      }
+      await delay(250);
     }
     if (
       Math.hypot(b.entity.position.x - bed.x, b.entity.position.z - bed.z) >

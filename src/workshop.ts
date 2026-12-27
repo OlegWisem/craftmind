@@ -2316,9 +2316,13 @@ export async function workshop(
     if (!block || !safeBed(b, spots[0])) return false;
     s.check();
     await runControlAction(b, () => b.activateBlock(block), { cleanup: "use" });
-    for (let i = 0; i < 30 && !b.currentWindow; i++) await delay(100);
+    for (let i = 0; i < 30 && !b.currentWindow && !b.isSleeping; i++) await delay(100);
     const w = b.currentWindow;
-    if (!w) return false;
+    if (!w) {
+      // Vanilla servers put the player to sleep directly without a menu.
+      for (let i = 0; i < 15 && !b.isSleeping; i++) await delay(100);
+      return !!b.isSleeping;
+    }
     try {
       const slot = w.slots.findIndex((item) => item?.name === option);
       if (slot < 0 || !safeBed(b, spots[0], w)) return false;
