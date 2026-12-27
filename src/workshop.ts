@@ -9073,44 +9073,57 @@ export async function workshop(
       let comp = await ensureComposter();
       if (!comp) return 0;
       const rejected = new Set<string>();
+      const compCenter = () => comp!.offset(0.5, 0.5, 0.5);
       const nearComp = (reach = 4) =>
-        b.entity.position.distanceTo(comp!.offset(0.5, 0.5, 0.5)) <= reach;
+        b.entity.position.distanceTo(compCenter()) <= reach;
+      const onCompCell = () => {
+        const f = b.entity.position.floored();
+        return f.x === comp!.x && f.y === comp!.y && f.z === comp!.z;
+      };
+      const compStands = () => {
+        const out: Vec3[] = [];
+        for (let dx = -2; dx <= 2; dx++)
+          for (let dz = -2; dz <= 2; dz++) {
+            if (!dx && !dz) continue;
+            const p = comp!.offset(dx, 0, dz);
+            if (Math.abs(dx) + Math.abs(dz) > 2) continue;
+            if (home.read(p) !== "air" || home.read(p.offset(0, 1, 0)) !== "air") continue;
+            const floor = b.blockAt(p.offset(0, -1, 0));
+            if (!floor || floor.boundingBox !== "block") continue;
+            if (inside(farmSkills.z.travel, p) && permitted(zones, p, "home"))
+              out.push(p);
+          }
+        out.sort((a, c) =>
+          a.distanceTo(b.entity.position.floored()) -
+          c.distanceTo(b.entity.position.floored()));
+        return out;
+      };
       const moveNearComp = async () => {
         if (insideRoom()) await leaveRoom();
-        if (nearComp(2.6)) return;
-        try {
-          await farmSkills.go(new pf.goals.GoalNear(comp!.x + 0.5, comp!.y, comp!.z + 0.5, 1.8), 10000, 2500);
-        } catch {
-          await farmSkills.approach(comp!, 3.5);
+        if (!onCompCell() && nearComp(4.1) && compStands().length) {
+          const here = b.entity.position.floored();
+          if (here.distanceTo(comp!) >= 1) return true;
         }
+        for (const stand of compStands().slice(0, 8)) {
+          try {
+            await farmSkills.go(new pf.goals.GoalBlock(...xyz(stand)), 7000, 2200);
+          } catch (error) {
+            s.check();
+          }
+          await delay(120);
+          if (b.entity.position.floored().equals(stand) && nearComp(4.1))
+            return true;
+        }
+        return !onCompCell() && nearComp(4.1);
       };
       const collect = async () => {
-        await moveNearComp();
+        if (!(await moveNearComp())) throw Error("no composter stand");
         s.check();
         await emptyHand();
         const before = s.count("bone_meal");
         await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-        await delay(400);
-        if (s.count("bone_meal") <= before) {
-          const drop = b.nearestEntity(
-            (e) =>
-              e.name === "item" && e.isValid !== false &&
-              e.getDroppedItem?.()?.name === "bone_meal" &&
-              e.position.distanceTo(comp!) < 5,
-          );
-          if (drop) {
-            try {
-              await farmSkills.go(
-                new pf.goals.GoalNear(drop.position.x, comp!.y, drop.position.z, 0.65),
-                8000,
-                2000,
-              );
-            } catch {}
-            await delay(600);
-          } else {
-            await delay(500);
-          }
-        }
+        for (let i = 0; i < 12 && s.count("bone_meal") <= before; i++)
+          await delay(100);
         return s.count("bone_meal") > before;
       };
       for (let round = 0; round < 8 && s.count("bone_meal") - start < wanted; round++) {
@@ -9131,7 +9144,7 @@ export async function workshop(
           if (!(await gatherLeafLitter(64))) break;
           continue;
         }
-        await moveNearComp();
+        if (!(await moveNearComp())) throw Error("no composter stand");
         s.check();
         let stalls = 0;
         for (let click = 0; click < 480 && s.count("bone_meal") - start < wanted; click++) {
