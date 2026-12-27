@@ -2548,15 +2548,44 @@ export class Skills {
       if (this.read(p) === stairMaterial) {
         // Descend while the staircase is intact. Dismantle each column
         // from the outside so the player never mines the floor below them.
-        const stand = new Vec3(p.x, j.base[1], p.z + 1);
-        if (!inside(this.z.travel, stand))
-          throw Error("no access to scaffolding");
-        if (!b.entity.position.floored().equals(stand)) {
-          await this.go(new goals.GoalBlock(...xyz(stand)));
-          await delay(250);
+        // Pick any open ground cell next to the stair block: the usual
+        // south cell can be occupied by a field crop or terrain.
+        const stands: Vec3[] = [];
+        for (const [dx, dz] of [
+          [0, 1], [1, 1], [-1, 1], [1, 0], [-1, 0],
+          [0, -1], [1, -1], [-1, -1], [0, 2], [2, 1], [-2, 1],
+        ]) {
+          const stand = new Vec3(p.x + dx, j.base[1], p.z + dz);
+          if (!inside(this.z.travel, stand)) continue;
+          if (!air(this.read(stand)) || !air(this.read(stand.offset(0, 1, 0))))
+            continue;
+          const floor = b.blockAt(stand.offset(0, -1, 0));
+          if (!floor || floor.boundingBox !== "block" ||
+              /^(water|lava|fire|magma_block|cactus|sweet_berry_bush|powder_snow)$/.test(floor.name))
+            continue;
+          stands.push(stand);
         }
-        if (!b.entity.position.floored().equals(stand))
-          throw Error("need ground position");
+        stands.sort((a, c) =>
+          (a.z === p.z + 1 ? 0 : 1) - (c.z === p.z + 1 ? 0 : 1) ||
+          a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position));
+        let grounded = false;
+        for (const stand of stands) {
+          if (b.entity.position.floored().equals(stand)) {
+            grounded = true;
+            break;
+          }
+          try {
+            await this.go(new goals.GoalBlock(...xyz(stand)));
+            await delay(200);
+          } catch (error) {
+            if (/outside zone|stopped|control/.test(String(error))) throw error;
+          }
+          if (b.entity.position.floored().equals(stand)) {
+            grounded = true;
+            break;
+          }
+        }
+        if (!grounded) throw Error("need ground position");
         const block = b.blockAt(p);
         if (
           this.canChange?.(p) === false ||
@@ -2573,6 +2602,13 @@ export class Skills {
               () => b.equip(tool, "hand"),
               { cleanup: "use" },
             );
+          this.check();
+          await runControlAction(
+            this.b,
+            () => b.lookAt(block.position.offset(0.5, 0.5, 0.5), true),
+            { cleanup: "control" },
+          );
+          await delay(100);
           this.check();
           await runControlAction(
             this.b,
