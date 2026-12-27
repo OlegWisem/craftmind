@@ -1674,7 +1674,25 @@ export class HomesteadBot {
             )
               throw error;
             const zones = land();
+            const walkFree = (p: Vec3) =>
+              inside(sk.z.travel, p) &&
+              !zones.protected.some((box) => inside(box, p)) &&
+              (permitted(zones, p, "home") ||
+                permitted(zones, p, "forest"));
             let changed = false;
+            try {
+              changed = await climbDown(
+                this.bot,
+                () => {
+                  check();
+                  return true;
+                },
+                walkFree,
+              );
+            } catch (canopyError) {
+              check();
+              console.log("WALK_CANOPY_SKIP", String(canopyError).slice(0, 120));
+            }
             try {
               changed =
                 (await clearLeafPocket(
@@ -1683,12 +1701,8 @@ export class HomesteadBot {
                     check();
                     return true;
                   },
-                  (p) =>
-                    inside(sk.z.travel, p) &&
-                    !zones.protected.some((box) => inside(box, p)) &&
-                    (permitted(zones, p, "home") ||
-                      permitted(zones, p, "forest")),
-                )) > 0;
+                  walkFree,
+                )) > 0 || changed;
             } catch (pocketError) {
               check();
               console.log("WALK_LEAF_SKIP", String(pocketError).slice(0, 120));

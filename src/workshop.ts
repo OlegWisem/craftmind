@@ -9043,8 +9043,9 @@ export async function workshop(
         seedSkills.z = { ...farmSkills.z, build: seedZone };
         const grass = b.findBlocks({
           matching: ["short_grass", "tall_grass"].map((n) => b.registry.blocksByName[n]?.id).filter((id) => id != null),
-          point: pos(state.site.marker), maxDistance: 32, count: 64,
+          point: pos(state.site.marker), maxDistance: 24, count: 64,
           useExtraInfo: (block) => inside(seedZone, block.position) &&
+            Math.abs(block.position.y - base.y) <= 4 &&
             permitted(zones, block.position, "home") &&
             home.read(block.position.offset(0, -1, 0)) === "grass_block",
         }).find((p) => kitReady("seed:" + p));
@@ -10432,7 +10433,8 @@ export async function workshop(
             continue;
           }
           if (mode === "farm" && !deep && !s.threat() &&
-              b.entity.position.distanceTo(base) > 18) {
+              (b.entity.position.distanceTo(base) > 18 ||
+                b.entity.position.y > base.y + 4)) {
             await home.returnHome(state);
             continue;
           }
