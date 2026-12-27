@@ -221,6 +221,8 @@ type Home = {
   composter?: Point;
   mineTried?: string[];
   mineBridges?: Point[];
+  /** Solid floors under finished staircase cells; never undermine them. */
+  mineFloors?: Point[];
   freshMine?: { tier: "iron" | "diamond"; path: Point[]; lights?: Point[] };
 };
 

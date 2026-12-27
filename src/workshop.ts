@@ -3581,6 +3581,19 @@ export async function workshop(
         .map((p) => p.offset(0, -1, 0).toString()),
     ),
   );
+  for (const v of state.mineFloors ?? []) protectedFloor.add(pos(v).toString());
+  const rememberMineFloors = (path: readonly Vec3[]) => {
+    const byKey = new Map<string, Point>(
+      (state.mineFloors ?? []).map((v) => [pos(v).toString(), v] as const),
+    );
+    for (const q of path) {
+      const floor = q.offset(0, -1, 0);
+      const key = floor.toString();
+      byKey.set(key, xyz(floor));
+      protectedFloor.add(key);
+    }
+    state.mineFloors = [...byKey.values()].slice(-2048);
+  };
   const protectedSupport = (p: Vec3) => protectedFloor.has(p.toString()) ||
     !!state.freshMine?.path.some((v) => {
       const q = pos(v);
@@ -4816,8 +4829,15 @@ export async function workshop(
             // (solid) cells of route[1], so mirror that exact rule here.
             const startPending = route[1] ? mineCells(route[1]).filter((p) => !pass(p)) : [];
             const startExposed = startPending.length === 0 || startPending.some(openFace);
+            const routeUndermines = route.slice(1).some((p, i) => {
+              const prev = route[i];
+              const cells = [...mineCells(p)];
+              if (prev && p.y < prev.y) cells.push(p.offset(0, 2, 0));
+              return cells.some((c) => protectedFloor.has(c.toString()) || protectedSupport(c));
+            });
             const why = route.length < 5 ? "short" :
               route.some(blockedMineArea) ? "blocked-exit" :
+              routeUndermines ? "protected" :
               (skippedBranches.get(keyOf(route)) ?? 0) > Date.now() ? "skipped" :
               state.mineTried?.includes(keyOf(route)) ? "tried" :
               !route[1] || routeCells.has(route[1].toString()) ? "routeCells" :
@@ -4852,6 +4872,7 @@ export async function workshop(
             continue;
           }
           path = options[0];
+          rememberMineFloors(path);
           state.freshMine = { tier, path: path.map(xyz) };
           home.save(state);
           record("new-mine", tier, "selected dry staircase");
@@ -5418,6 +5439,7 @@ export async function workshop(
     const compSet = new Set(component.map((p) => p.toString()));
     const candidates: Vec3[] = [];
     for (const p of component) {
+      if (p.equals(origin)) continue;
       if (!air(home.read(p)) || !air(home.read(p.offset(0, 1, 0)))) continue;
       if (!solidFloor(p.offset(0, -1, 0))) continue;
       // A station must not cut a 1-wide gallery in two: removing this cell
@@ -5508,6 +5530,8 @@ export async function workshop(
       }
     }
     if (!bench) {
+      if (!s.count("crafting_table") && !(await ensurePlanks(4)))
+        throw Error("need planks for field bench");
       const blocked = new Set<string>();
       if (fieldData.furnace) blocked.add(pos(fieldData.furnace).toString());
       const cells = pickFieldCells(1, blocked);
