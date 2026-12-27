@@ -23,7 +23,7 @@ export function pocket(start: Node, neighbors: (from: Node) => Node[], limit = 6
 /** The cell beside the wall where the fewest blocks underfoot bring the rim
  * within one jump. */
 export function pitExit(cells: Node[], solid: (p: Vec3) => boolean, clear: (p: Vec3) => boolean) {
-  for (let raise = 1; raise <= 4; raise++)
+  for (let raise = 1; raise <= 8; raise++)
     for (const { x, y, z } of cells) {
       const at = new Vec3(x, y, z);
       if (!solid(at.offset(0, -1, 0)) || !Array.from({ length: raise + 3 }, (_, i) => i).every((i) => clear(at.offset(0, i, 0)))) continue;
@@ -42,13 +42,21 @@ export async function climbOut(b: Bot, check: () => void, can: (p: Vec3) => bool
   const block = (p: Vec3) => b.blockAt(p, false);
   const clear = (p: Vec3) => /^(air|cave_air|short_grass|tall_grass|fern|leaf_litter)$/.test(block(p)?.name ?? "");
   const exit = pitExit(cells.filter((p) => can(new Vec3(p.x, p.y, p.z))), (p) => block(p)?.boundingBox === "block", clear);
-  const dirt = () => b.inventory.items().find((i) => i.name === "dirt");
-  const held = b.inventory.items().reduce((n, i) => n + (i.name === "dirt" ? i.count : 0), 0);
+  const scaffold = (name: string) =>
+    name === "dirt" || name === "cobblestone" || name === "stone" ||
+    name === "cobbled_deepslate" || name === "deepslate" || name === "sand" ||
+    name === "red_sand" || name === "gravel" || name === "andesite" ||
+    name === "diorite" || name === "granite" || name === "tuff" ||
+    name === "netherrack" || /_(?:planks|log|wood)$/.test(name);
+  const dirt = () => b.inventory.items().find((i) => scaffold(i.name));
+  const held = b.inventory.items().reduce((n, i) => n + (scaffold(i.name) ? i.count : 0), 0);
   if (!exit || held < exit.raise) return false;
   await walkGoal(b, new pf.goals.GoalBlock(exit.at.x, exit.at.y, exit.at.z), check, { timeoutMs: 15000 });
+  let placedName = "";
   for (let i = 0; i < exit.raise; i++) {
     const feet = exit.at.offset(0, i, 0), below = block(feet.offset(0, -1, 0)), item = dirt();
     if (!below || !item) return false;
+    placedName = item.name;
     await b.equip(item, "hand");
     b.clearControlStates();
     await b.look(b.entity.yaw, -Math.PI / 2, true);
@@ -65,7 +73,7 @@ export async function climbOut(b: Bot, check: () => void, can: (p: Vec3) => bool
     }
     await delay(600);
     check();
-    if (block(feet)?.name !== "dirt") return false;
+    if (block(feet)?.name !== placedName) return false;
   }
   console.log("PIT_OUT", exit.at.toArray(), exit.raise);
   return true;

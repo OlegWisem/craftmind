@@ -2095,7 +2095,7 @@ export class HomesteadBot {
           await delay(250);
         }
       }
-      await skills.go(new goals.GoalNear(...xyz(marker), 2));
+      await this.walk(skills, new goals.GoalNear(...xyz(marker), 2), 90000, 12000);
     }
     if (!arrived())
       throw Error("home transfer failed");
@@ -3170,7 +3170,7 @@ export class HomesteadBot {
     const marker = pos(home.site.marker);
     if (b.entity.position.distanceTo(marker) > 16) {
       try {
-        await sk.go(new goals.GoalNear(...xyz(marker), 4), 90000, 12000);
+        await this.walk(sk, new goals.GoalNear(...xyz(marker), 4), 90000, 12000);
         console.log("BED_RETURN", xyz(b.entity.position), xyz(marker));
       } catch (error) {
         if (!this.ready() || this.halted) throw error;
