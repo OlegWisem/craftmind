@@ -81,7 +81,7 @@ export function connectedLogs(
   name: string,
   read: (p: Vec3) => string | undefined,
   can: (p: Vec3) => boolean,
-  maxLogs = 48,
+  maxLogs = 96,
 ) {
   if (read(root) !== name || !can(root)) return [];
   const out: Vec3[] = [];
@@ -100,10 +100,10 @@ export function connectedLogs(
           const key = n.toString();
           if (seen.has(key)) continue;
           if (
-            Math.abs(n.x - root.x) > 4 ||
-            Math.abs(n.z - root.z) > 4 ||
+            Math.abs(n.x - root.x) > 6 ||
+            Math.abs(n.z - root.z) > 6 ||
             n.y < root.y - 2 ||
-            n.y > root.y + 24
+            n.y > root.y + 32
           )
             continue;
           if (read(n) !== name) continue;
@@ -1116,11 +1116,11 @@ export class HomesteadBot {
         1.1,
       );
       paths++;
-      if (!(await sk.reachable(goal, true, 2500))) {
+      if (!(await sk.reachable(goal, true, 3500))) {
         let opened = false;
-        if (paths === 1)
+        if (paths <= 6)
           opened = await this.openTreeStand(sk, root, name);
-        if (!opened || !(await sk.reachable(goal, true, 2500))) {
+        if (!opened || !(await sk.reachable(goal, true, 3500))) {
           console.log("TREE_SKIP", xyz(root), "path");
           sk.skipped.set(root.toString(), Date.now() + 120000);
           continue;
@@ -1669,7 +1669,8 @@ export class HomesteadBot {
                   (p) =>
                     inside(sk.z.travel, p) &&
                     !zones.protected.some((box) => inside(box, p)) &&
-                    sk.canChange?.(p) !== false,
+                    (permitted(zones, p, "home") ||
+                      permitted(zones, p, "forest")),
                 )) > 0;
             } catch (pocketError) {
               check();

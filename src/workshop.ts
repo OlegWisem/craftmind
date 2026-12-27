@@ -2945,7 +2945,7 @@ export async function workshop(
       const comp: Vec3[] = [];
       const seen = new Set<string>([root.toString()]);
       const queue: Vec3[] = [root];
-      while (queue.length && comp.length < 40) {
+      while (queue.length && comp.length < 96) {
         const v = queue.shift()!;
         if (home.read(v) !== logName) continue;
         comp.push(v);
@@ -2962,7 +2962,7 @@ export async function workshop(
               }
             }
       }
-      if (!comp.length || comp.length >= 40) {
+      if (!comp.length || comp.length >= 96) {
         for(const v of comp) skipped.set(v.toString(),Date.now()+600000);
         console.log("TREE_SKIP", xyz(root), "component");
         continue;
