@@ -12178,9 +12178,16 @@ export async function workshop(
             return;
           }
         } else {
-          if (deep && action === "spare" && await fieldForge(["stone_pickaxe", 3, null])) {
-            record("supply", "field spare pick");
-            continue;
+          if (deep && action === "spare") {
+            try {
+              if (await fieldForge(["stone_pickaxe", 3, null])) {
+                record("supply", "field spare pick");
+                continue;
+              }
+            } catch (error) {
+              s.check();
+              console.log("FIELD_SPARE_SKIP", failureDetail(error));
+            }
           }
           if (action === "forge" && deep) {
             const trip = state.mineTrip;
