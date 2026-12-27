@@ -2263,7 +2263,10 @@ export class HomesteadBot {
         const allHouseBuilt = cells.every(
           (c) => this.read(pos(c.at)) === c.name,
         );
+        const inShelterNight =
+          b.time.timeOfDay >= 12500 && b.time.timeOfDay < 23000;
         if (
+          !inShelterNight &&
           insideShelter(b.entity.position.floored()) &&
           this.read(frontDoor) === frontDoorName
         ) {
