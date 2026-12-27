@@ -2214,7 +2214,8 @@ export class HomesteadBot {
           this.ready() &&
           !this.halted &&
           b.entity.position.distanceTo(pos(home.site.base)) > 32 &&
-          b.time.timeOfDay < 12000 &&
+          ((b.time.timeOfDay < 12000 && home.job.status !== "done") ||
+            b.time.timeOfDay >= 12000) &&
           !sk.threat()
         ) {
           console.log("SITE_RETURN", xyz(b.entity.position));
@@ -2689,11 +2690,11 @@ export class HomesteadBot {
     ];
     const index = this.sheepSearch++;
     const [dx, dz] = dirs[index % dirs.length];
-    const rings = [48, 80, 112];
+    const rings = [48, 80, 112, 160, 220];
     const radius = rings[Math.floor(index / dirs.length) % rings.length];
     const near = () => {
       const sheep = sk.woolSheep();
-      return !!sheep && sheep.position.distanceTo(b.entity.position) < 16;
+      return !!sheep && sheep.position.distanceTo(b.entity.position) < 30;
     };
     const goal = new goals.GoalNearXZ(x + dx * radius, z + dz * radius, 5);
     try {
