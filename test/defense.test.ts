@@ -396,3 +396,68 @@ test("guard continues defending when armor equip fails", async () => {
   assert.equal(calls.attacks, 1);
   watch.close();
 });
+
+test("an unarmed bot retreats from a close hostile instead of waiting", () => {
+  assert.equal(
+    response(
+      20,
+      20,
+      [{ name: "zombie", attacker: true, distance: 2 }],
+      false,
+      0,
+    ),
+    "escape",
+  );
+  assert.equal(
+    response(
+      20,
+      20,
+      [{ name: "zombie", attacker: false, distance: 3 }],
+      false,
+      0,
+    ),
+    "escape",
+  );
+});
+
+
+test("guard movement completes a multi-slice path instead of treating partial as failure", async () => {
+  const { bot, watch, calls } = encounter("mob", "creeper");
+  let slices = 0;
+  let moved = false;
+  let next = new Vec3(0, 0, 0);
+  Object.assign(bot, {
+    setControlState(name: string, state: boolean) {
+      if (name === "forward" && state) {
+        moved = true;
+        bot.entity.position = next.clone();
+      }
+    },
+    look(yaw: number) {
+      bot.entity.yaw = yaw;
+      return Promise.resolve();
+    },
+    pathfinder: {
+      movements: {},
+      setGoal() {},
+      *getPathFromTo(_movements: unknown, _origin: unknown, goal: { x?: number; y?: number; z?: number }) {
+        slices++;
+        yield { result: { status: "partial", path: [] } };
+        next = new Vec3(goal.x ?? 0, goal.y ?? 0, goal.z ?? 0);
+        yield {
+          result: {
+            status: "success",
+            path: [{ x: next.x, y: next.y, z: next.z, toBreak: [], toPlace: [], parkour: false }],
+          },
+        };
+      },
+    },
+  });
+  watch.tick();
+  assert.equal(watch.ok(), false);
+  await watch.resolve();
+  assert.ok(moved && watch.ok(), "guard should follow a path completed over several slices");
+  assert.ok(slices >= 2);
+  assert.equal(calls.attacks, 0);
+  watch.close();
+});

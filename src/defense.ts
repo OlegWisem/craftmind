@@ -138,7 +138,9 @@ export function response(
     threats.length === 1;
   if (!canFight)
     return t.distance < 4.5
-      ? "wait"
+      ? shooter || t.attacker || isHostile(t.name)
+        ? "escape"
+        : "wait"
       : shooter || t.attacker
         ? "escape"
         : isHostile(t.name)
@@ -384,17 +386,32 @@ export function guard(
     reflexOwner = false;
     reflexReported = undefined;
   }
-  function route(
+  async function route(
     goal: InstanceType<typeof goals.GoalNear>,
     approach: boolean,
     timeout: number,
   ) {
-    const result = b.pathfinder.getPathTo(
-      b.pathfinder.movements,
-      goal,
-      Math.max(1, Math.floor(timeout)),
-    );
-    if (result.status !== "success" || !result.path.length) return;
+    const budget = Math.max(1, Math.floor(timeout));
+    const finder = b.pathfinder;
+    let result: Awaited<ReturnType<typeof finder.getPathTo>> | undefined;
+    if (typeof finder.getPathFromTo === "function") {
+      const deadline = performance.now() + budget;
+      for (const { result: slice } of finder.getPathFromTo(
+        finder.movements,
+        b.entity.position,
+        goal,
+        { timeout: budget, tickTimeout: Math.min(30, budget) },
+      )) {
+        result = slice;
+        if ((slice.status as string) !== "partial") break;
+        if (!active() || escaped || performance.now() >= deadline) break;
+        await delay(1);
+        if (!active() || escaped) return;
+      }
+    } else {
+      result = finder.getPathTo(finder.movements, goal, budget);
+    }
+    if (result?.status !== "success" || !result.path.length) return;
     if (!safePath(result.path, approach)) return;
     const last = result.path.at(-1)!;
     return new Vec3(last.x, last.y, last.z);
@@ -462,7 +479,7 @@ export function guard(
       if (remaining <= 1) break;
       if (!allowed(dest)) continue;
       const candidate = new goals.GoalNear(dest.x, dest.y, dest.z, 1);
-      const landing = route(
+      const landing = await route(
         candidate,
         approach,
         Math.min(perCandidate, remaining),

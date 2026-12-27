@@ -640,9 +640,9 @@ export async function walkGoal(
           original.getNeighbors(from).filter((to) => allowed(from, to));
       }
       let result: pf.PartiallyComputedPath | undefined;
-      if (!opts.urgent && finder.getPathFromTo) {
+      if (finder.getPathFromTo) {
         // getPathTo returns only the first time slice, which can even be
-        // empty. Complete the search for ordinary farm and storage walks too.
+        // empty. Complete the search for urgent escapes and ordinary walks.
         const origin = b.entity.position.clone();
         const until = Math.min(
           deadline,
