@@ -9107,21 +9107,23 @@ export async function workshop(
       };
       const moveNearComp = async () => {
         if (insideRoom()) await leaveRoom();
-        if (!onCompCell() && nearComp(4.1) && compStands().length) {
-          const here = b.entity.position.floored();
-          if (here.distanceTo(comp!) >= 1) return true;
-        }
-        for (const stand of compStands().slice(0, 8)) {
+        const here = b.entity.position.floored();
+        const stands = compStands();
+        if (!onCompCell() && nearComp(3.2) &&
+            (stands.some((stand) => stand.equals(here)) || here.distanceTo(comp!) <= 2.1))
+          return true;
+        for (const stand of stands.slice(0, 8)) {
+          if (b.entity.position.floored().equals(stand)) return true;
           try {
             await farmSkills.go(new pf.goals.GoalBlock(...xyz(stand)), 7000, 2200);
           } catch (error) {
             s.check();
           }
           await delay(120);
-          if (b.entity.position.floored().equals(stand) && nearComp(4.1))
+          if (b.entity.position.floored().equals(stand) && nearComp(3.2))
             return true;
         }
-        return !onCompCell() && nearComp(4.1);
+        return !onCompCell() && nearComp(3.2);
       };
       const collect = async () => {
         if (!(await moveNearComp())) throw Error("no composter stand");
@@ -9129,8 +9131,20 @@ export async function workshop(
         await emptyHand();
         const before = s.count("bone_meal");
         await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
-        for (let i = 0; i < 12 && s.count("bone_meal") <= before; i++)
+        for (let i = 0; i < 25 && s.count("bone_meal") <= before; i++)
           await delay(100);
+        if (s.count("bone_meal") <= before) {
+          // Step to another open side of the composter if the popped item
+          // landed behind a wall or outside pickup range.
+          for (const stand of compStands().slice(0, 4)) {
+            if (b.entity.position.floored().equals(stand)) continue;
+            try {
+              await farmSkills.go(new pf.goals.GoalBlock(...xyz(stand)), 5000, 1800);
+            } catch (error) { s.check(); }
+            await delay(700);
+            if (s.count("bone_meal") > before) break;
+          }
+        }
         return s.count("bone_meal") > before;
       };
       for (let round = 0; round < 8 && s.count("bone_meal") - start < wanted; round++) {
