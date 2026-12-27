@@ -8071,6 +8071,13 @@ export async function workshop(
     }
     if (mode === "spare") {
       if (b.entity.position.y < base.y) await home.returnHome(state);
+      if (!(await ensureSticks(2))) {
+        try {
+          await supply("timber");
+        } catch (error) {
+          throw Error("need sticks for pickaxe: " + String(error).slice(0, 80));
+        }
+      }
       if (!(await ensureSticks(2))) throw Error("need sticks for pickaxe");
       if (s.count("cobblestone") >= 3) {
         s.wood = plankSpecies() ?? logSpecies() ?? wood;
@@ -11277,7 +11284,7 @@ export async function workshop(
         // Prepare supplies and try to sleep once. If sleep is unavailable,
         // the normal production path can go underground during the night.
         if (dusk(b.time.timeOfDay) && !deep && !equipFirst && !urgentGear && !s.threat()) {
-          if(s.count("raw_iron") && (s.count("coal") || s.count("charcoal") || anyPlanks()) && houseReady("night-smelt")) {
+          if(!shortRawOrder && s.count("raw_iron") && (s.count("coal") || s.count("charcoal") || anyPlanks()) && houseReady("night-smelt")) {
             houseDelay("night-smelt",15000);
             await enter();
             s.furnaceSite=homeFurnace();
