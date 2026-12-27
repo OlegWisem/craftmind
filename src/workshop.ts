@@ -8104,6 +8104,13 @@ export async function workshop(
         await craft("stone_pickaxe");
         return;
       }
+      if (!(await ensurePlanks(3))) {
+        try {
+          await supply("timber");
+        } catch (error) {
+          throw Error("need wood for wooden pickaxe: " + String(error).slice(0, 80));
+        }
+      }
       if (!(await ensurePlanks(3))) throw Error("need wood for wooden pickaxe");
       s.wood = plankSpecies() ?? logSpecies() ?? wood;
       await craft("wooden_pickaxe");
