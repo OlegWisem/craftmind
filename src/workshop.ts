@@ -10404,6 +10404,12 @@ export async function workshop(
         const night = isNight(b.time.timeOfDay);
         const deep = b.entity.position.y < base.y - 7;
         if (mode === "farm" || mode === "maintain") {
+          if (isNight(b.time.timeOfDay) && b.time.timeOfDay >= 12500 &&
+              b.time.timeOfDay < 23000 && b.health >= 16 &&
+              b.entity.position.distanceTo(base) <= 24 &&
+              (!s.threat() || sheltered())) {
+            if (await sleepThroughNight()) { record("rest", "sleep"); continue; }
+          }
           const atBase = !deep && b.entity.position.distanceTo(base) <= 18 && !s.threat();
           const urgentFood = mode === "maintain" && !selectFood(b) &&
             (b.food < 16 || b.health < 14 && b.food < 18);
