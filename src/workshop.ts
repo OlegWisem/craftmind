@@ -79,7 +79,7 @@ import {
   runControlAction,
   runWithControlLease,
 } from "./skills.ts";
-import type { ControlLease } from "./supervisor.ts";
+import { ControlStaleError, type ControlLease } from "./supervisor.ts";
 import type { Recovery } from "./brain.ts";
 import { failureCategory, failureDetail } from "./recovery.ts";
 import { air, house, inside, pos, xyz, type Point } from "./world.ts";
@@ -8914,6 +8914,200 @@ export async function workshop(
       return true;
     }
 
+    const compostItem = (name: string) =>
+      name === "leaf_litter" || name === "apple" || name.endsWith("_sapling") ||
+      ["short_grass", "tall_grass", "fern", "dandelion", "poppy", "cornflower",
+        "azure_bluet", "oxeye_daisy", "allium", "blue_orchid", "lily_of_the_valley",
+        "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "sunflower",
+        "lilac", "rose_bush", "peony", "melon_slice", "pumpkin"].includes(name);
+
+    async function ensureComposter(): Promise<Vec3 | undefined> {
+      const compId = b.registry.blocksByName.composter?.id;
+      if (state.composter) {
+        const saved = pos(state.composter);
+        if (home.read(saved) === "composter" && inside(farmSkills.z.build, saved))
+          return saved;
+      }
+      if (compId != null) {
+        const found = b.findBlocks({
+          matching: compId,
+          point: pos(state.site.marker),
+          maxDistance: 16,
+          count: 8,
+          useExtraInfo: (block) =>
+            home.read(block.position) === "composter" &&
+            inside(farmSkills.z.build, block.position) &&
+            permitted(zones, block.position, "home"),
+        });
+        if (found.length) {
+          state.composter = xyz(found[0]);
+          home.save(state);
+          return found[0];
+        }
+      }
+      if (!s.count("composter")) {
+        if (!(await ensurePlanks(6))) {
+          if (dusk(b.time.timeOfDay) || s.threat()) return undefined;
+          await supply("timber");
+        }
+        if (!(await ensurePlanks(6))) throw Error("no wood for composter");
+        const slabCount = () =>
+          b.inventory.items()
+            .filter((item) => item.name.endsWith("_slab"))
+            .reduce((sum, item) => sum + item.count, 0);
+        for (let attempt = 0; attempt < 8 && slabCount() < 7; attempt++) {
+          let sp = woodSpecies.find((w) => s.count(w + "_planks") >= 3);
+          if (!sp) {
+            let logs = woodSpecies.find((w) => s.count(w + "_log") > 0);
+            if (!logs) {
+              const gathered = await supply("timber").then(() => true, () => false);
+              if (!gathered) return undefined;
+              logs = woodSpecies.find((w) => s.count(w + "_log") > 0);
+            }
+            if (!logs) return undefined;
+            s.wood = logs;
+            await s.craft(logs + "_planks");
+            sp = logs;
+          }
+          s.wood = sp;
+          await craft(sp + "_slab");
+        }
+        await craft("composter");
+      }
+      if (!s.count("composter")) throw Error("composter craft unconfirmed");
+      if (insideRoom()) await leaveRoom();
+      const marker = pos(state.site.marker), farm = new Set((state.farm ?? []).map((v) => v[0] + "," + v[2]));
+      const spots: Vec3[] = [];
+      for (let dx = -7; dx <= 7; dx++)
+        for (let dz = -7; dz <= 7; dz++) {
+          const p = marker.offset(dx, 0, dz);
+          if (!inside(farmSkills.z.build, p) || !permitted(zones, p, "home")) continue;
+          if (home.read(p) !== "air" || home.read(p.offset(0, 1, 0)) !== "air") continue;
+          const below = b.blockAt(p.offset(0, -1, 0));
+          if (!below || !/^(grass_block|dirt|stone|cobblestone|coarse_dirt|podzol|moss_block)$/.test(below.name)) continue;
+          if (insideRoomAt(p)) continue;
+          if (state.bed && p.x === state.bed[0] && p.z === state.bed[2]) continue;
+          if (farm.has(p.x + "," + p.z)) continue;
+          spots.push(p);
+        }
+      spots.sort((a, c) => a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position));
+      for (const spot of spots.slice(0, 16)) {
+        try {
+          s.check();
+          await farmSkills.place(spot, "composter");
+          if (home.read(spot) === "composter") {
+            state.composter = xyz(spot);
+            home.save(state);
+            console.log("COMPOSTER_PLACED", xyz(spot));
+            return spot;
+          }
+        } catch (error) {
+          if (error instanceof ControlStaleError) throw error;
+        }
+      }
+      return undefined;
+    }
+
+    async function gatherLeafLitter(target = 64): Promise<number> {
+      if (b.registry.blocksByName.leaf_litter?.id == null) return 0;
+      const gatherSkills = Object.create(farmSkills) as typeof farmSkills;
+      const zone = zones.bounds?.build ?? zones.bounds?.mine ?? farmSkills.z.build;
+      gatherSkills.z = { ...farmSkills.z, build: zone };
+      const before = s.count("leaf_litter");
+      const failed = new Set<string>();
+      const marker = pos(state.site.marker);
+      for (let tries = 0; tries < target * 3 && s.count("leaf_litter") - before < target; tries++) {
+        s.check();
+        if (insideRoom()) await leaveRoom();
+        const found = b.findBlocks({
+          matching: b.registry.blocksByName.leaf_litter.id,
+          point: marker,
+          maxDistance: 24,
+          count: 96,
+          useExtraInfo: (block) =>
+            home.read(block.position) === "leaf_litter" &&
+            inside(gatherSkills.z.build, block.position) &&
+            permitted(zones, block.position, "home") &&
+            !failed.has(block.position.toString()),
+        }).filter((p) => !failed.has(p.toString()));
+        if (!found.length) break;
+        found.sort((a, c) => a.distanceTo(b.entity.position) - c.distanceTo(b.entity.position));
+        const p = found[0];
+        try {
+          await home.removePlant(p, gatherSkills);
+          await pickup(gatherSkills, "leaf_litter", p);
+          if (home.read(p) === "leaf_litter") failed.add(p.toString());
+        } catch (error) {
+          if (error instanceof ControlStaleError) throw error;
+          failed.add(p.toString());
+        }
+      }
+      return s.count("leaf_litter") - before;
+    }
+
+    async function makeCompostMeals(wanted: number): Promise<number> {
+      const start = s.count("bone_meal");
+      let comp = await ensureComposter();
+      if (!comp) return 0;
+      const rejected = new Set<string>();
+      const collect = async () => {
+        if (insideRoom()) await leaveRoom();
+        await farmSkills.approach(comp!, 3.5);
+        s.check();
+        await emptyHand();
+        const before = s.count("bone_meal");
+        await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
+        await delay(280);
+        if (s.count("bone_meal") <= before)
+          await pickup(farmSkills, "bone_meal", comp!.offset(0, 1, 0));
+        return s.count("bone_meal") > before;
+      };
+      for (let round = 0; round < 8 && s.count("bone_meal") - start < wanted; round++) {
+        let cb = b.blockAt(comp);
+        if (!cb || cb.name !== "composter") {
+          comp = await ensureComposter();
+          if (!comp) break;
+          cb = b.blockAt(comp);
+          if (!cb || cb.name !== "composter") break;
+        }
+        if (Number(cb.getProperties()?.level ?? 0) >= 8) {
+          if (!(await collect())) break;
+          continue;
+        }
+        const available = () =>
+          b.inventory.items().find((item) => compostItem(item.name) && !rejected.has(item.name));
+        if (!available()) {
+          if (!(await gatherLeafLitter(64))) break;
+          continue;
+        }
+        if (insideRoom()) await leaveRoom();
+        await farmSkills.approach(comp, 3.5);
+        s.check();
+        for (let click = 0; click < 96 && s.count("bone_meal") - start < wanted; click++) {
+          const item = available();
+          if (!item) break;
+          const block = b.blockAt(comp);
+          if (!block || block.name !== "composter") break;
+          if (Number(block.getProperties()?.level ?? 0) >= 8) break;
+          if (b.heldItem?.name !== item.name) {
+            await runControlAction(b, () => b.equip(item, "hand"), { cleanup: "use" });
+            s.check();
+          }
+          const countBefore = s.count(item.name);
+          await runControlAction(b, () => b.activateBlock(b.blockAt(comp!)!, new Vec3(0, 1, 0)), { cleanup: "use" });
+          await delay(130);
+          if (s.count(item.name) >= countBefore) {
+            await delay(180);
+            if (s.count(item.name) >= countBefore) {
+              rejected.add(item.name);
+              console.log("COMPOST_REJECT", item.name);
+            }
+          }
+        }
+      }
+      return s.count("bone_meal") - start;
+    }
+
     async function farmWork(): Promise<boolean> {
       // Farming and baking need the ground-level plots/workbench. A slice
       // that starts on a roof scaffold should leave farm work to the next
@@ -9022,17 +9216,42 @@ export async function workshop(
         const meal = b.inventory.items().find((i) => i.name === "bone_meal");
         if (meal) {
           if (insideRoom()) await leaveRoom();
-          const p = growing.sort((a, c) => Number(b.blockAt(c)?.getProperties().age) - Number(b.blockAt(a)?.getProperties().age))[0];
+          const immature = growing.filter((p) => !mature(p));
+          if (!immature.length) return false;
+          const p = immature.sort((a, c) => Number(b.blockAt(c)?.getProperties().age) - Number(b.blockAt(a)?.getProperties().age))[0];
           // Wheat has no collision shape. Approach the solid soil below it.
           await s.approach(p.offset(0, -1, 0), 3.8);
           const block = b.blockAt(p);
           if (block?.name !== "wheat" || !b.canSeeBlock(block)) return false;
+          const beforeMeal = s.count("bone_meal");
           await runControlAction(b, () => b.equip(meal, "hand"), { cleanup: "use" });
           s.check();
           await runControlAction(b, () => b.activateBlock(block, new Vec3(0, 1, 0)), { cleanup: "use" });
           await delay(350);
-          record("farm", "fertilize");
-          return true;
+          if (s.count("bone_meal") < beforeMeal) {
+            record("farm", "fertilize");
+            return true;
+          }
+          return false;
+        }
+        const immature = growing.filter((p) => !mature(p));
+        if (immature.length && kitReady("compost")) {
+          try {
+            const made = await makeCompostMeals(Math.min(8, immature.length * 2 + 2));
+            if (made > 0) {
+              record("farm", "compost-meal", made);
+              return true;
+            }
+            kitDelay("compost", 60000);
+            console.log("COMPOST_EMPTY");
+            return false;
+          } catch (error) {
+            if (error instanceof ControlStaleError) throw error;
+            s.check();
+            kitDelay("compost", 120000);
+            console.log("COMPOST_SKIP", String(error).slice(0, 140));
+            return false;
+          }
         }
       }
       // Only forage seeds to start or minimally expand the field. Searching

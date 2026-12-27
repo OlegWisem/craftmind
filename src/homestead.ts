@@ -218,6 +218,7 @@ type Home = {
   kilnAt?: Point;
   storage?: Point[];
   pendingWater?: Point;
+  composter?: Point;
   mineTried?: string[];
   mineBridges?: Point[];
   freshMine?: { tier: "iron" | "diamond"; path: Point[]; lights?: Point[] };
