@@ -27,6 +27,7 @@ import {
   farmSafeStep,
   openPassage,
   walkGoal,
+  pathStartNode,
   type WalkOptions,
 } from "./walk.ts";
 import { unsafeStand } from "./land.ts";
@@ -1253,6 +1254,7 @@ export class Skills {
     goal.isEnd = (node) => !excluded.has(node.toString()) && isEnd(node);
     for (let tries = 0; !ref && tries < 5; tries++) {
       excluded.add(b.entity.position.floored().toString());
+      excluded.add(pathStartNode(b).toString());
       await this.go(goal);
       await delay(180);
       this.check();
