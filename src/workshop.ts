@@ -634,6 +634,24 @@ export async function workshop(
     const p = b.entity.position.floored().minus(base);
     return p.x >= 1 && p.x <= 3 && p.z >= 1 && p.z <= 5 && p.y === 1;
   };
+  // The fixed middle of the tiny room can be occupied by the bed or another
+  // station. Pick the nearest free standable interior cell instead.
+  const walkInside = async (preferred = base.offset(2, 1, 3)) => {
+    let best: Vec3 | undefined, bestDistance = Infinity;
+    for (let x = 1; x <= 3; x++)
+      for (let z = 1; z <= 5; z++) {
+        const p = base.offset(x, 1, z);
+        if (!air(home.read(p)) || !air(home.read(p.offset(0, 1, 0)))) continue;
+        const floor = home.read(p.offset(0, -1, 0));
+        if (!floor || floor === "water" || floor === "lava") continue;
+        const distance = p.distanceTo(preferred);
+        if (distance < bestDistance) {
+          best = p;
+          bestDistance = distance;
+        }
+      }
+    if (best) await walk(best);
+  };
 
   async function readContainerCounts(p: Vec3, reach = 4) {
     return withLease("window", "container-read", (lease) =>
@@ -2473,7 +2491,7 @@ export async function workshop(
     if (!fuel) return 0;
     if (b.entity.position.distanceTo(base) > 10) await home.returnHome(state);
     await enter();
-    if(!rebuilding)await walk(base.offset(2, 1, 3));
+    if(!rebuilding)await walkInside();
     await emptyHand();
     s.furnaceSite = homeFurnace();
     let cooked = 0;
@@ -5245,7 +5263,7 @@ export async function workshop(
         return false;
       }
       await enter();
-      if(!rebuilding)await walk(base.offset(2, 1, 3));
+      if(!rebuilding)await walkInside();
       await emptyHand();
       s.furnaceSite = homeFurnace();
       await s.smelt("iron_ingot", "raw_iron");
@@ -7873,7 +7891,7 @@ export async function workshop(
     while (!home.halted && Date.now() < end && s.count("sand") > 0) {
       if (b.entity.position.distanceTo(base) > 10) await home.returnHome(state);
       await enter();
-      if(!rebuilding)await walk(base.offset(2, 1, 3));
+      if(!rebuilding)await walkInside();
       await emptyHand();
       s.furnaceSite = homeFurnace();
       await s.smelt("glass", "sand");
@@ -7945,7 +7963,7 @@ export async function workshop(
     if (mode === "lights") {
       if (b.entity.position.distanceTo(base) > 10) await home.returnHome(state);
       await enter();
-      if(!rebuilding)await walk(base.offset(2, 1, 3));
+      if(!rebuilding)await walkInside();
       await emptyHand();
       s.furnaceSite = homeFurnace();
       if (!s.count("coal") && !s.count("charcoal")) {
@@ -11486,7 +11504,7 @@ export async function workshop(
               if (b.entity.position.distanceTo(base) > 10)
                 await home.returnHome(state);
               await enter();
-              if(!rebuilding)await walk(base.offset(2, 1, 3));
+              if(!rebuilding)await walkInside();
               s.furnaceSite = homeFurnace();
               await s.smelt("glass", "sand");
             } else {
@@ -11919,7 +11937,7 @@ export async function workshop(
                 if (b.entity.position.distanceTo(base) > 10)
                   await home.returnHome(state);
                 await enter();
-                if(!rebuilding)await walk(base.offset(2, 1, 3));
+                if(!rebuilding)await walkInside();
                 await emptyHand();
                 s.furnaceSite = homeFurnace();
                 await s.smelt("glass", "sand");
@@ -12459,7 +12477,7 @@ export async function workshop(
     if (mode === "copper") {
       if (b.entity.position.y < base.y) await home.returnHome(state);
       await enter();
-      if(!rebuilding)await walk(base.offset(2, 1, 3));
+      if(!rebuilding)await walkInside();
       await emptyHand();
       s.furnaceSite = homeFurnace();
       if (!s.count("raw_copper"))
