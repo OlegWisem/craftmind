@@ -1226,10 +1226,7 @@ export async function workshop(
       await walk(benchSite.offset(1, 0, 0));
     } else {
       if (insideRoom()) await leaveRoom();
-      if (s.workbench) {
-        if(rebuilding)await s.approach(s.workbench,3.4);
-        else await walk(s.workbench.offset(-1, -1, 0));
-      }
+      if (s.workbench) await s.approach(s.workbench, 3.4);
     }
     await emptyHand();
     const bench = indoor
@@ -1328,10 +1325,7 @@ export async function workshop(
       await walk(benchSite.offset(1, 0, 0));
     } else {
       if (insideRoom()) await leaveRoom();
-      if (s.workbench) {
-        if(rebuilding)await s.approach(s.workbench,3.4);
-        else await walk(s.workbench.offset(-1, -1, 0));
-      }
+      if (s.workbench) await s.approach(s.workbench, 3.4);
     }
     await emptyHand();
     const bench = indoor
