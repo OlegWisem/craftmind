@@ -4100,8 +4100,12 @@ export async function workshop(
         behind && air(home.read(behind)) && floorSolid(behind.offset(0, -1, 0))
           ? behind
           : stand;
-      await torchCheck(torchSpot, [v]);
-      if (darkSteps > 4 && !s.count("torch")) throw Error("replenish torches");
+      const shortRawOrder = order?.item === "raw_iron" &&
+        (order.amount ?? 0) <= 3;
+      if (!shortRawOrder) {
+        await torchCheck(torchSpot, [v]);
+        if (darkSteps > 4 && !s.count("torch")) throw Error("replenish torches");
+      }
       const soft = ["dirt", "gravel", "grass_block"].includes(block.name);
       const tool = soft
         ? b.pathfinder.bestHarvestTool(block)
