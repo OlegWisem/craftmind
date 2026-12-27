@@ -877,17 +877,6 @@ export class HomesteadBot {
       tops.some((v) => !v.equals(root) && this.naturalTrunk(v, name));
     if (!natural) return [];
     if (builtNear(read, root, component.length, own)) return [];
-    // Leave a lone log pillar alone when another log stands exactly two
-    // blocks away, but allow multi-log connected clusters to include them.
-    const chosen = new Set(component.map((v) => v.toString()));
-    for (let y = 0; y <= component.length; y++)
-      for (let x = -2; x <= 2; x++)
-        for (let z = -2; z <= 2; z++)
-          if (Math.max(Math.abs(x), Math.abs(z)) === 2) {
-            const p = root.offset(x, y, z);
-            if (/_(log|wood)$/.test(read(p) ?? "") && !chosen.has(p.toString()))
-              return [];
-          }
     return component;
   }
 
