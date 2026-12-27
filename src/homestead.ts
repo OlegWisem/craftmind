@@ -1536,8 +1536,10 @@ export class HomesteadBot {
           console.log("TREE_DROP_PARTIAL", String(pickupError));
         }
       }
-      if (dug === 0 && !/inventory full|outside zone|stopped/.test(String(e)))
-        sk.skipped.set(root.toString(), Date.now() + 120000);
+      if (dug === 0 && !/inventory full|outside zone|stopped/.test(String(e))) {
+        const until = Date.now() + 120000;
+        for (const v of column) sk.skipped.set(v.toString(), until);
+      }
       throw e;
     }
   }
