@@ -261,7 +261,7 @@ export function chooseFoodCrop(
   const stock = normalizeStock(input.availableSeeds);
   const existing = normalizeExistingCrops(input.existingCrops);
   const foodStock = normalizeFoodStock(input.foodStock);
-  const reserve = Math.max(1, Math.floor(Number(input.reserve ?? 1)));
+  const reserve = Math.max(0, Math.floor(Number(input.reserve ?? 1)));
   const make = (
     crop: CropDefinition,
     reason: CropPlanReason,
