@@ -1394,6 +1394,8 @@ export class HomesteadBot {
         try {
           sk.check();
           const log = b.blockAt(v);
+          if ((!log || log.name !== name) && cut.some((q) => q.equals(v)))
+            continue;
           if (!log || log.name !== name || !canLog(v))
             throw Error("tree changed");
           const above = this.read(v.offset(0, 1, 0));
@@ -1470,6 +1472,27 @@ export class HomesteadBot {
               );
               await delay(180);
               sk.check();
+              target = b.blockAt(v) ?? target;
+              continue;
+            }
+            if (
+              hit && /_log$/.test(hit.name) &&
+              canLog(hit.position) && b.canDigBlock(hit)
+            ) {
+              // Dense canopies can cross the line of sight with a branch log.
+              // Cut the obstructing log (still part of the authorized tree)
+              // and keep aiming for the planned trunk block.
+              if (!cut.some((q) => q.equals(hit.position))) cut.push(hit.position.clone());
+              await runWithControlLease(
+                this.bot,
+                lease,
+                () => b.dig(hit, true, "raycast"),
+                { cleanup: "dig" },
+              );
+              await delay(180);
+              sk.check();
+              if (!air(this.read(hit.position))) throw Error("trunk obscured");
+              dug++;
               target = b.blockAt(v) ?? target;
               continue;
             }
