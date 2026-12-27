@@ -2207,7 +2207,13 @@ export class HomesteadBot {
             try {
               await this.bed();
             } catch (error) {
-              if (!watch.ok()) throw error;
+              if (
+                !watch.ok() ||
+                /control lease.*stale|use stopped|movement stopped/.test(String(error))
+              ) {
+                await waitGuard();
+                continue;
+              }
               if (!(await this.retryBedSource(error, home, sk))) throw error;
             } finally {
               this.syncHomeAfterBed(home);
