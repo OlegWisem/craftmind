@@ -1536,6 +1536,7 @@ export class HomesteadBot {
           for (let wait = 0; wait < 6 && this.read(v) === name; wait++)
             await delay(50);
           if (!air(this.read(v))) throw Error("tree cut rejected " + xyz(v));
+          if (!cut.some((q) => q.equals(v))) cut.push(v.clone());
           dug++;
         } catch (error) {
           if (/trunk too far/.test(String(error))) {
