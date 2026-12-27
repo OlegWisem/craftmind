@@ -2188,6 +2188,12 @@ export class HomesteadBot {
     plan.radius = 32;
     const cells = house(home.site.base, plan, home.timber);
     const scaffold = stairs(home.site.base, plan, home.timber);
+    const frontDoor = pos(home.site.base).offset(Math.floor(plan.width / 2), 1, 0);
+    const frontDoorName = (plan.wood ?? home.site.wood) + "_door";
+    const insideShelter = (p: Vec3) =>
+      p.x >= home.site.base[0] + 1 && p.x <= home.site.base[0] + 3 &&
+      p.z >= home.site.base[2] + 1 && p.z <= home.site.base[2] + 5 &&
+      p.y >= home.site.base[1] + 1 && p.y <= home.site.base[1] + 3;
     if ([...cells, ...scaffold].some((c) => !inside(sk.z.build, pos(c.at))))
       throw Error("blueprint exceeds claimed plot");
     const deadline = Date.now() + seconds * 1000;
@@ -2254,6 +2260,88 @@ export class HomesteadBot {
         if (!sk.threat()) await this.greet?.();
         sk.check();
         if (b.food < 9) throw Error("food reserve depleted");
+        const allHouseBuilt = cells.every(
+          (c) => this.read(pos(c.at)) === c.name,
+        );
+        if (
+          allHouseBuilt &&
+          this.read(frontDoor) !== frontDoorName
+        ) {
+          try {
+            if (!sk.count(frontDoorName)) await sk.craft(frontDoorName);
+            if (sk.count(frontDoorName))
+              await this.placeStarterDoor(frontDoor, frontDoorName, sk);
+            if (this.read(frontDoor) === frontDoorName) {
+              this.save(home);
+              await delay(150);
+              continue;
+            }
+          } catch (doorError) {
+            console.log("HOUSE_DOOR_FAILED", String(doorError).slice(0, 140));
+          }
+        }
+        if (
+          b.time.timeOfDay >= 12500 &&
+          b.time.timeOfDay < 23000 &&
+          !home.respawn &&
+          allHouseBuilt &&
+          this.read(frontDoor) === frontDoorName
+        ) {
+          try {
+            const doorOpen = () =>
+              String(b.blockAt(frontDoor)?.getProperties?.().open) === "true";
+            if (!insideShelter(b.entity.position.floored())) {
+              if (doorOpen()) {
+                await sk.go(
+                  new goals.GoalNear(
+                    frontDoor.x + 0.5,
+                    frontDoor.y - 1,
+                    frontDoor.z - 0.5,
+                    0.8,
+                  ),
+                  20000,
+                  4000,
+                );
+              }
+              if (!doorOpen()) {
+                await sk.approach(frontDoor, 3);
+                await this.withLease(sk, "use", "night-door", (lease) =>
+                  runWithControlLease(this.bot, lease, () =>
+                    b.activateBlock(b.blockAt(frontDoor)!), { cleanup: "use" }),
+                );
+                await delay(300);
+              }
+              if (!doorOpen()) throw Error("night door did not open");
+              const stand = new Vec3(
+                home.site.base[0] + 2,
+                home.site.base[1] + 1,
+                home.site.base[2] + 2,
+              );
+              await sk.go(new goals.GoalBlock(...xyz(stand)), 15000, 3000);
+              await delay(200);
+              if (!insideShelter(b.entity.position.floored()))
+                throw Error("night entry unfinished");
+              if (doorOpen()) {
+                await this.withLease(sk, "use", "night-door-close", (lease) =>
+                  runWithControlLease(this.bot, lease, () =>
+                    b.activateBlock(b.blockAt(frontDoor)!), { cleanup: "use" }),
+                );
+                await delay(300);
+              }
+              console.log("NIGHT_SHELTER", xyz(b.entity.position));
+            } else if (doorOpen()) {
+              await this.withLease(sk, "use", "night-door-close", (lease) =>
+                runWithControlLease(this.bot, lease, () =>
+                  b.activateBlock(b.blockAt(frontDoor)!), { cleanup: "use" }),
+              );
+              await delay(200);
+            }
+          } catch (shelterError) {
+            console.log("NIGHT_SHELTER_FAILED", String(shelterError).slice(0, 140));
+          }
+          await delay(900);
+          continue;
+        }
         if (home.job.status === "done" && !home.respawn) {
           // The cabin and door are complete; finish verified bed binding
           // without spinning the runner or starving the game connection.
