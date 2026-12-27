@@ -29,8 +29,8 @@ const isHostile = (name: string | undefined) =>
 const extraHazardBlocks = /^(wither_rose|lava_cauldron|pointed_dripstone)$/;
 const hazardousBlock = (name: string | undefined) =>
   isHazardousBlock(name) || extraHazardBlocks.test(name ?? "");
-const ESCAPE_PATH_BUDGET_MS = 360;
-const APPROACH_PATH_BUDGET_MS = 140;
+const ESCAPE_PATH_BUDGET_MS = 1000;
+const APPROACH_PATH_BUDGET_MS = 240;
 type WeaponStats = { damage: number; speed: number; cooldown: number };
 const weaponTable: Record<string, { sword: [number, number]; axe: [number, number]; pickaxe: [number, number] }> = {
   wooden: { sword: [4, 1.6], axe: [7, 0.8], pickaxe: [2, 1.2] },
@@ -472,7 +472,7 @@ export function guard(
     let goal: InstanceType<typeof goals.GoalNear> | undefined;
     const searchStart = performance.now();
     const budget = approach ? APPROACH_PATH_BUDGET_MS : ESCAPE_PATH_BUDGET_MS;
-    const perCandidate = approach ? 45 : 65;
+    const perCandidate = approach ? 80 : 180;
     for (const dest of candidates) {
       if (!active() || escaped) break;
       const remaining = budget - (performance.now() - searchStart);
@@ -542,7 +542,7 @@ export function guard(
           urgent: true,
           sprint: !approach && b.food>=15,
           acceptPath: (path) => safePath(path, approach),
-          timeoutMs: approach ? 900 : 1600,
+          timeoutMs: approach ? 1000 : 2200,
           stop: () =>
             !active() ||
             escaped ||
@@ -766,8 +766,10 @@ export function guard(
       if (!(await move(target, false))) {
         escapeMisses++;
         const distance = target.position.distanceTo(b.entity.position);
+        const explosive = /^(?:creeper|tnt)$/.test(target.name ?? "");
         if (
           escapeMisses >= 3 &&
+          !explosive &&
           !attackers.has(target) &&
           distance > 4.5
         ) {

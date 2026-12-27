@@ -1650,7 +1650,7 @@ export class HomesteadBot {
           lease?.check();
         };
         check();
-        for (let pits = 0; ; pits++) {
+        for (let recover = 0; ; recover++) {
           try {
             await walkLegs(this.bot, goal, check);
             await walkGoal(this.bot, goal, check, {
@@ -1661,9 +1661,34 @@ export class HomesteadBot {
             });
             break;
           } catch (error) {
-            // Two blocks down is a walk, two blocks up is not.
-            if (pits >= 2 || !/path noPath/.test(String(error))) throw error;
+            const message = String(error);
+            if (
+              recover >= 2 ||
+              !/path (noPath|timeout)|walk stuck|walk stalled/.test(message)
+            )
+              throw error;
             const zones = land();
+            let changed = false;
+            try {
+              changed =
+                (await clearLeafPocket(
+                  this.bot,
+                  () => {
+                    check();
+                    return true;
+                  },
+                  (p) =>
+                    inside(sk.z.travel, p) &&
+                    !zones.protected.some((box) => inside(box, p)) &&
+                    sk.canChange?.(p) !== false,
+                )) > 0;
+            } catch (pocketError) {
+              check();
+              console.log("WALK_LEAF_SKIP", String(pocketError).slice(0, 120));
+            }
+            if (changed) continue;
+            // Two blocks down is a walk, two blocks up is not.
+            if (recover >= 1 || !/path noPath/.test(message)) throw error;
             const free = (p: Vec3) =>
               inside(sk.z.travel, p) &&
               permitted(zones, p, "tunnel") &&
@@ -2468,6 +2493,23 @@ export class HomesteadBot {
                 await delay(250);
                 continue;
               }
+              const pocketCuts = await clearLeafPocket(
+                b,
+                () => this.ready() && !this.halted && watch.ok(),
+                (p) =>
+                  inside(sk.z.travel, p) &&
+                  !zones.protected.some((box) => inside(box, p)) &&
+                  sk.canChange?.(p) !== false,
+              );
+              if (pocketCuts > 0) {
+                console.log("BUILD_LEAF_RECOVERED", pocketCuts, xyz(b.entity.position));
+                failures = 0;
+                home.job.failures = 0;
+                delete home.job.error;
+                this.save(home);
+                await delay(250);
+                continue;
+              }
             } catch (recoverError) {
               if (!this.ready() || this.halted) break;
               if (!watch.ok()) {
@@ -2551,13 +2593,13 @@ export class HomesteadBot {
       await ensurePlanks(2);
       await sk.craft("stick");
     }
-    if (sk.count("cobblestone") >= 2) {
-      await sk.craft("stone_sword");
-      return "stone_sword";
-    }
-    await ensurePlanks(2);
-    await sk.craft("wooden_sword");
-    return "wooden_sword";
+    const sword = sk.count("cobblestone") >= 2 ? "stone_sword" : "wooden_sword";
+    if (sword === "wooden_sword") await ensurePlanks(2);
+    for (let attempt = 0; attempt < 4 && !this.hasMeleeWeapon(); attempt++)
+      await sk.craft(sword);
+    return this.bot.inventory
+      .items()
+      .find((item) => /_(?:sword|axe)$/.test(item.name))?.name;
   }
   private isBedSourceError(error: unknown) {
     return /Bed wool source:|No sheep found|No (?:white )?wool collected|Sheep moved beyond reach|Unsafe wool gathering/.test(
