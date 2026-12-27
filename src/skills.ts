@@ -2559,7 +2559,12 @@ export class Skills {
         ]) {
           const stand = new Vec3(p.x + dx, j.base[1], p.z + dz);
           if (!inside(this.z.travel, stand)) continue;
-          if (!air(this.read(stand)) || !air(this.read(stand.offset(0, 1, 0))))
+          const passable = (q: Vec3) => {
+            const block = b.blockAt(q, false);
+            return !!block && block.boundingBox === "empty" &&
+              !/water|lava|fire|soul_fire|magma_block|cactus|sweet_berry_bush|powder_snow|bubble_column|vine/.test(block.name);
+          };
+          if (!passable(stand) || !passable(stand.offset(0, 1, 0)))
             continue;
           const floor = b.blockAt(stand.offset(0, -1, 0));
           if (!floor || floor.boundingBox !== "block" ||
