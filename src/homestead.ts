@@ -2337,7 +2337,7 @@ export class HomesteadBot {
               if (!watch.ok()) throw error;
               if (
                 this.halted ||
-                !(await this.retryBedSource(error, home, sk, true))
+                !(await this.retryBedSource(error, home, sk, false))
               )
                 throw error;
               // The walls need not wait for a sheep or wool trip.
