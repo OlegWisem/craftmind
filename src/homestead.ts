@@ -867,7 +867,38 @@ export class HomesteadBot {
   ) {
     if (!soil.test(read(root.offset(0, -1, 0)) ?? "")) return [];
     if (read(root) !== name || !can(root)) return [];
-    const component = connectedLogs(root, name, read, can);
+    let component = connectedLogs(root, name, read, can);
+    if (!component.length) {
+      // Dense natural forests can join many same-species trunks into one
+      // component larger than the felling cap. Harvest a bounded connected
+      // branch from this root instead of rejecting every tree in the area.
+      const limit = Math.max(1, Math.min(24, logRoom(this.bot, name)));
+      const partial: Vec3[] = [root];
+      const seen = new Set<string>([root.toString()]);
+      const queue: Vec3[] = [root];
+      while (queue.length && partial.length < limit) {
+        const v = queue.shift()!;
+        for (let dx = -1; dx <= 1; dx++)
+          for (let dy = -1; dy <= 1; dy++)
+            for (let dz = -1; dz <= 1; dz++) {
+              if (!dx && !dy && !dz) continue;
+              const n = v.offset(dx, dy, dz);
+              const key = n.toString();
+              if (seen.has(key)) continue;
+              if (
+                Math.abs(n.x - root.x) > 6 ||
+                Math.abs(n.z - root.z) > 6 ||
+                n.y < root.y - 2 || n.y > root.y + 32
+              ) continue;
+              if (read(n) !== name || !can(n)) continue;
+              seen.add(key);
+              partial.push(n);
+              queue.push(n);
+              if (partial.length >= limit) break;
+            }
+      }
+      component = partial;
+    }
     if (!component.length) return [];
     const tops = component
       .filter((v) => !component.some((u) => u.equals(v.offset(0, 1, 0))))
