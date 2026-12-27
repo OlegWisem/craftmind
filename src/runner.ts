@@ -1732,6 +1732,8 @@ export async function runProfile(profile: Profile) {
           mission.reason = error;
           save();
         }
+        if (/no safe route down from the canopy|climb down stopped/.test(error))
+          await delay(1500);
         await idle();
       } finally {
         busy = false;

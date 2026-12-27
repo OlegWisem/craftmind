@@ -375,6 +375,56 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
     }
     return false;
   };
+  // Last resort: step straight down one supporting leaf/log at a time. This
+  // adapts after every landing, so an unexpected side landing or offset
+  // support cannot invalidate a long precomputed column plan.
+  const digDownSupport = async () => {
+    const maxFall = Math.max(3, Math.min(12, b.health - 5));
+    const cuttableOne = (block: NonNullable<ReturnType<Bot["blockAt"]>>) => {
+      if (!allowed(block.position) || !b.canDigBlock(block)) return false;
+      if (grown(b, block.position)) return true;
+      return /_log$/.test(block.name) &&
+        !builtNear((p) => b.blockAt(p, false)?.name, block.position, 4);
+    };
+    for (let round = 0; round < 80; round++) {
+      check();
+      if (!inTree()) {
+        console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+        return true;
+      }
+      const support = under();
+      if (!support || !cuttableOne(support)) return false;
+      let landing: NonNullable<ReturnType<Bot["blockAt"]>> | undefined;
+      for (let d = 1; d <= maxFall + 2; d++) {
+        const below = b.blockAt(support.position.offset(0, -d, 0), false);
+        if (!below) return false;
+        if (/water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column/.test(below.name))
+          return false;
+        if (below.boundingBox === "block") { landing = below; break; }
+        if (below.boundingBox !== "empty" && below.name !== "vine") return false;
+      }
+      if (!landing || !(natural.test(landing.name) || grown(b, landing.position) || /_log$/.test(landing.name)))
+        return false;
+      const drop = b.entity.position.y - (landing.position.y + 1);
+      if (drop < 0.1 || drop > maxFall) return false;
+      const feet = landing.position.offset(0, 1, 0);
+      if (!allowed(feet) || !allowed(feet.offset(0, 1, 0))) return false;
+      const before = b.entity.position.y;
+      await b.dig(support, true);
+      for (let n = 0; n < 60; n++) {
+        await delay(100);
+        check();
+        if (b.health <= 0) throw Error("canopy fall fatal");
+        if (!inTree()) {
+          console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+          return true;
+        }
+        if (b.entity.onGround && b.entity.position.y < before - 0.1) break;
+        if (n === 59) return false;
+      }
+    }
+    return !inTree();
+  };
   if (await descendLeaves(3)) return true;
   if (!inTree() || await descendColumn()) return true;
   const logs = b.findBlocks({
@@ -406,6 +456,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
       if (b.health >= 18 && await descendLeaves(5)) return true;
       if (!inTree()) return true;
       if (await descendColumn()) return true;
+      if (await digDownSupport()) return true;
       throw Error("no safe route down from the canopy");
     }
   } else {
@@ -413,6 +464,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
     if (b.health >= 18 && await descendLeaves(5)) return true;
     if (!inTree()) return true;
     if (await descendColumn()) return true;
+    if (await digDownSupport()) return true;
     throw Error("no safe route down from the canopy");
   }
   for (let i = 0; i < 40 && inTree(); i++) {
@@ -425,7 +477,7 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
     await b.dig(block, true);
     for (let n = 0; n < 15 && (b.entity.position.y >= before || !b.entity.onGround); n++) await delay(100);
   }
-  if (inTree() && !(await descendColumn()))
+  if (inTree() && !(await descendColumn()) && !(await digDownSupport()))
     throw Error("no safe route down from the canopy");
   console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
   return true;
