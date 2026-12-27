@@ -4,7 +4,7 @@ import pf from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import { air } from "./world.ts";
 import { grown, natural } from "./house-ground.ts";
-import { soil } from "./land.ts";
+import { builtNear, soil } from "./land.ts";
 import { walkGoal } from "./walk.ts";
 
 /** A leaf-only descent must have a known natural landing for every drop,
@@ -34,57 +34,108 @@ const pocketDirs: ReadonlyArray<readonly [number, number]> = [
   [0, -1],
 ];
 
+type PocketPlan = { cuts: Vec3[]; dir: Vec3; exit: Vec3 };
+
 /** A fresh natural spawn can land on ground inside a leaf pocket with no
- * standable adjacent cell. Plan the fewest natural-leaf cuts that open one
- * same-level exit without touching placed leaves, logs or terrain. */
+ * standable exit. Search local ground (including one-block terrain steps)
+ * for the cheapest path through natural foliage/logs to an open cell, without
+ * touching placed leaves, constructed blocks or water. */
 export function leafPocketPlan(
   b: Bot,
   feet: Vec3,
   allowed: (p: Vec3) => boolean,
-) {
-  const open = (p: Vec3) => {
-    const block = b.blockAt(p, false);
-    return !!block && block.boundingBox === "empty";
-  };
+): PocketPlan | undefined {
   const solid = (p: Vec3) => {
     const block = b.blockAt(p, false);
     return (
       !!block &&
       block.boundingBox === "block" &&
-      !/^(water|lava|fire|magma_block|cactus|powder_snow|sweet_berry_bush)$/.test(
+      !/^(water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column)$/.test(
         block.name,
       )
     );
   };
-  const enterable = (at: Vec3) =>
-    allowed(at) && solid(at.offset(0, -1, 0)) &&
-    open(at) && open(at.offset(0, 1, 0));
-  let best: { cuts: Vec3[]; dir: Vec3 } | undefined;
-  for (const [dx, dz] of pocketDirs) {
-    const at = feet.offset(dx, 0, dz);
-    if (enterable(at)) return { cuts: [], dir: new Vec3(dx, 0, dz) };
-    if (!allowed(at) || !allowed(at.offset(0, 1, 0)) || !solid(at.offset(0, -1, 0)))
-      continue;
+  const clearCell = (p: Vec3): { ok: boolean; cut: boolean } => {
+    const block = b.blockAt(p, false);
+    if (!block) return { ok: false, cut: false };
+    if (block.boundingBox === "empty") return { ok: true, cut: false };
+    if (allowed(p) && (grown(b, p) || /_log$/.test(block.name)))
+      return { ok: true, cut: true };
+    return { ok: false, cut: false };
+  };
+  // A standing cell has two clear body blocks and solid ground below.
+  const standable = (p: Vec3) => {
+    const f = clearCell(p);
+    const h = clearCell(p.offset(0, 1, 0));
+    return f.ok && h.ok && !f.cut && !h.cut && solid(p.offset(0, -1, 0));
+  };
+  const openNeighbors = (p: Vec3) =>
+    pocketDirs.filter(([dx, dz]) => standable(p.offset(dx, 0, dz))).length;
+  type Node = { at: Vec3; cuts: Vec3[]; steps: number; prev?: Node };
+  // Pathfinder checks both cells of the destination column while stepping
+  // into it, before gravity drops the body. For a one-block drop that also
+  // means the source head level above the landing column must be clear.
+  const enter = (from: Vec3, to: Vec3) => {
+    const cells = from.y < to.y
+      ? [from.offset(0, 2, 0), to, to.offset(0, 1, 0)]
+      : from.y > to.y
+        ? [to, to.offset(0, 1, 0), to.offset(0, 2, 0)]
+        : [to, to.offset(0, 1, 0)];
+    if (!solid(to.offset(0, -1, 0))) return;
     const cuts: Vec3[] = [];
-    let blocked = false;
-    for (const cell of [at.offset(0, 1, 0), at]) {
-      const block = b.blockAt(cell, false);
-      if (!block) {
-        blocked = true;
-        break;
-      }
-      if (block.boundingBox === "empty") continue;
-      if (!grown(b, cell)) {
-        blocked = true;
-        break;
-      }
-      cuts.push(cell);
+    for (const cell of cells) {
+      const status = clearCell(cell);
+      if (!status.ok) return;
+      if (status.cut && !cuts.some((p) => p.equals(cell))) cuts.push(cell);
     }
-    if (!blocked && cuts.length &&
-        (!best || cuts.length < best.cuts.length))
-      best = { cuts, dir: new Vec3(dx, 0, dz) };
+    return cuts;
+  };
+  const startNode: Node = { at: feet.clone(), cuts: [], steps: 0 };
+  const queue: Node[] = [startNode];
+  const seen = new Map<string, number>();
+  seen.set(feet.toString(), 0);
+  let best: Node | undefined;
+  let bestScore = Infinity;
+  while (queue.length) {
+    queue.sort(
+      (a, c) =>
+        a.cuts.length - c.cuts.length ||
+        a.steps - c.steps ||
+        a.at.distanceTo(feet) - c.at.distanceTo(feet),
+    );
+    const node = queue.shift()!;
+    if (node.steps > 16 || node.cuts.length > 16) continue;
+    if (!node.at.equals(feet) && openNeighbors(node.at) >= 2) {
+      const score = node.cuts.length * 100 + node.steps;
+      if (score < bestScore) {
+        best = node;
+        bestScore = score;
+      }
+      if (node.cuts.length === 0) break;
+      continue;
+    }
+    if (node.steps >= 12) continue;
+    for (const [dx, dz] of pocketDirs) {
+      for (const dy of [0, 1, -1]) {
+        const target = node.at.offset(dx, dy, dz);
+        if (target.distanceTo(feet) > 12) continue;
+        const extra = enter(node.at, target);
+        if (!extra) continue;
+        const cuts = [...node.cuts, ...extra.filter((p) => !node.cuts.some((q) => q.equals(p)))];
+        if (cuts.length > 16) continue;
+        const key = target.toString();
+        const score = cuts.length * 100 + node.steps + 1;
+        if ((seen.get(key) ?? Infinity) <= score) continue;
+        seen.set(key, score);
+        queue.push({ at: target, cuts, steps: node.steps + 1, prev: node });
+      }
+    }
   }
-  return best;
+  if (!best) return undefined;
+  const delta = best.prev ? best.at.minus(best.prev.at) : new Vec3(1, 0, 0);
+  const horizontal = new Vec3(delta.x, 0, delta.z);
+  const dir = horizontal.norm() > 0 ? horizontal.normalize() : new Vec3(1, 0, 0);
+  return { cuts: best.cuts, dir, exit: best.at };
 }
 
 /** Open a natural-leaf pocket around the feet, bounded and guarded. */
@@ -171,6 +222,68 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
     console.log("CLIMBED_DOWN",b.entity.position.floored().toString(),under()?.name);
     return !inTree();
   };
+  // A tall natural canopy may have leaf layers separated by air or a branch
+  // log, or a drop beyond the gentle leaf chain. Cut the next supporting
+  // leaf/log only when a natural landing is known within a survivable fall.
+  const descendColumn = async () => {
+    for (let i = 0; i < 40; i++) {
+      check();
+      if (!inTree()) return true;
+      const support = under();
+      if (!support) return false;
+      const leaf = grown(b, support.position);
+      if (!leaf && !/_log$/.test(support.name)) break;
+      if (leaf) {
+        if (!allowed(support.position)) throw Error("canopy outside authorized land");
+      } else if (
+        !allowed(support.position) ||
+        builtNear((p) => b.blockAt(p, false)?.name, support.position, 4)
+      ) {
+        break;
+      }
+      const maxFall = Math.max(3, Math.min(12, b.health - 5));
+      let landing: NonNullable<ReturnType<Bot["blockAt"]>> | undefined;
+      for (let d = 1; d <= maxFall + 2; d++) {
+        const block = b.blockAt(support.position.offset(0, -d, 0), false);
+        if (!block) return false;
+        if (/water|lava|flowing_water|flowing_lava|fire|soul_fire|magma_block|cactus|powder_snow|sweet_berry_bush|bubble_column/.test(block.name))
+          return false;
+        if (block.boundingBox === "block") {
+          landing = block;
+          break;
+        }
+        if (block.boundingBox !== "empty" && block.name !== "vine") return false;
+      }
+      if (!landing) return false;
+      const drop = b.entity.position.y - (landing.position.y + 1);
+      if (drop < 0 || drop > maxFall) return false;
+      if (
+        !natural.test(landing.name) &&
+        !grown(b, landing.position) &&
+        !/_log$/.test(landing.name)
+      )
+        return false;
+      const feet = landing.position.offset(0, 1, 0);
+      if (!allowed(feet) || !allowed(feet.offset(0, 1, 0))) return false;
+      if (!b.canDigBlock(support)) return false;
+      const before = b.entity.position.y;
+      await b.dig(support, true);
+      for (
+        let n = 0;
+        n < 60 &&
+        (!b.entity.onGround || b.entity.position.y >= before - 0.1);
+        n++
+      ) {
+        await delay(100);
+        check();
+        if (b.health <= 0) throw Error("canopy fall fatal");
+      }
+      if (!b.entity.onGround || b.entity.position.y >= before - 0.1)
+        throw Error("canopy landing unconfirmed");
+    }
+    console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
+    return !inTree();
+  };
   if (await descendLeaves(3)) return true;
   const logs = b.findBlocks({
     matching: Object.values(b.registry.blocksByName).filter((x) => /_log$/.test(x.name)).map((x) => x.id),
@@ -197,10 +310,19 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
       if (!/path |walk stuck|walk stalled/.test(String(error))) throw error;
       // Separate treetops may have no route between them. A short fall onto
       // a known leaf/ground block is preferable to an unbounded retry here.
-      if (!inTree() || b.health>=18 && await descendLeaves(5)) return true;
+      if (!inTree()) return true;
+      if (b.health >= 18 && await descendLeaves(5)) return true;
+      if (!inTree()) return true;
+      if (await descendColumn()) return true;
       throw Error("no safe route down from the canopy");
     }
-  } else return b.health>=18 && await descendLeaves(5);
+  } else {
+    if (!inTree()) return true;
+    if (b.health >= 18 && await descendLeaves(5)) return true;
+    if (!inTree()) return true;
+    if (await descendColumn()) return true;
+    throw Error("no safe route down from the canopy");
+  }
   for (let i = 0; i < 40 && inTree(); i++) {
     check();
     const block = under()!, before = b.entity.position.y;
@@ -211,6 +333,8 @@ export async function climbDown(b: Bot, ready: () => boolean, allowed: (p: Vec3)
     await b.dig(block, true);
     for (let n = 0; n < 15 && (b.entity.position.y >= before || !b.entity.onGround); n++) await delay(100);
   }
+  if (inTree() && !(await descendColumn()))
+    throw Error("no safe route down from the canopy");
   console.log("CLIMBED_DOWN", b.entity.position.floored().toString(), under()?.name);
   return true;
 }
