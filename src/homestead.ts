@@ -2264,6 +2264,52 @@ export class HomesteadBot {
           (c) => this.read(pos(c.at)) === c.name,
         );
         if (
+          insideShelter(b.entity.position.floored()) &&
+          this.read(frontDoor) === frontDoorName
+        ) {
+          try {
+            const doorOpen = () =>
+              String(b.blockAt(frontDoor)?.getProperties?.().open) === "true";
+            if (!doorOpen()) {
+              await sk.approach(frontDoor, 3.2);
+              await this.withLease(sk, "use", "leave-shelter", (lease) =>
+                runWithControlLease(this.bot, lease, () =>
+                  b.activateBlock(b.blockAt(frontDoor)!), { cleanup: "use" }),
+              );
+              await delay(280);
+            }
+            if (!doorOpen()) throw Error("shelter door did not open");
+            const outside = frontDoor.offset(0, -1, -1);
+            await sk.go(
+              new goals.GoalNear(
+                outside.x + 0.5,
+                outside.y,
+                outside.z + 0.5,
+                0.8,
+              ),
+              15000,
+              3000,
+            );
+            await delay(200);
+            if (insideShelter(b.entity.position.floored()))
+              throw Error("shelter exit unfinished");
+            console.log("NIGHT_LEAVE", xyz(b.entity.position));
+            if (doorOpen()) {
+              try {
+                await this.withLease(sk, "use", "close-shelter", (lease) =>
+                  runWithControlLease(this.bot, lease, () =>
+                    b.activateBlock(b.blockAt(frontDoor)!), { cleanup: "use" }),
+                );
+                await delay(200);
+              } catch {}
+            }
+          } catch (leaveError) {
+            console.log("NIGHT_LEAVE_FAILED", String(leaveError).slice(0, 140));
+            await delay(600);
+            continue;
+          }
+        }
+        if (
           allHouseBuilt &&
           this.read(frontDoor) !== frontDoorName
         ) {
