@@ -1957,7 +1957,7 @@ export class Skills {
     return this.withControl("use", "gather-wool", async () => {
     this.check();
     const b = this.b;
-    if (b.health < 14 || b.food < 10)
+    if (b.health < 8 || b.food < 10)
       throw Error("Unsafe wool gathering conditions: health or food");
     if (this.threat())
       throw Error("Unsafe wool gathering conditions: threat");
