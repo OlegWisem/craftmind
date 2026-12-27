@@ -8787,6 +8787,7 @@ export async function workshop(
               await tendCrop(farmSkills, [p], {
                 crop: "mixed",
                 edible: s.count("bread"),
+                reserve: 0,
                 clearPlant: (at) => home.removePlant(at, farmSkills),
                 log: (kind) => {
                   if (kind === "harvest") {
