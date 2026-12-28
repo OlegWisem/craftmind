@@ -106,6 +106,7 @@ run_case() {
 if [[ "$mode" == "short" ]]; then
   run_case house-navigation 360 bash lab/workshop-check --only --house-navigation
   run_case work-dispatch 360 bash lab/workshop-check --only --work-dispatch
+  run_case goal-evidence 480 bash lab/workshop-check --only --goal-evidence
   run_case natural-smoke 480 env NATURAL_SCENARIO=assisted NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
   run_case planner-recovery 480 env LAB_TIMEOUT=360 bash lab/workshop-check --only --planner-recovery
   run_case owned-benchmark 480 bash lab/reuse-check

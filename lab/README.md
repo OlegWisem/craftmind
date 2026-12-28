@@ -10,7 +10,7 @@ bash lab/workshop-check --only --provisions --route
 
 Run `bash lab/workshop-check --only --work-dispatch` in its own fixture world to exercise the normal profile runner with a local model stub. This scenario checks a farm restart, a player reply during work, confirmed bread in both the backpack and pantry, a quantified mining order, and recovery of iron and gold after death.
 
-The `--planner-recovery` fixture forces transport failure, timeout and malformed output while preserving a saved mining quota. It checks the rejection of an unrelated completion receipt, stale responses after halt, and scheduling after recovery. The `--field-smelt` fixture verifies a bench, furnace load, finished ingot and tool craft underground after the runner proves a dry staircase exit.
+The `--planner-recovery` fixture forces transport failure, timeout and malformed output while preserving a saved mining quota. It checks the rejection of an unrelated completion receipt, stale responses after halt, and scheduling after recovery. `--goal-evidence` exercises the ordinary runner with the exact Russian three-iron order, then a compound model-led order that rejects partial logs-only evidence, completes its chest operation, survives a provider outage during completion review, and is accepted only after recovery. The `--field-smelt` fixture verifies a bench, furnace load, finished ingot and tool craft underground after the runner proves a dry staircase exit.
 
 The `--route` fixture checks collection of iron, coal and gold without digging nearby copper. The `--timber` fixture checks that the bot harvests a reviewed tree and collects its logs from the forest.
 
@@ -48,7 +48,7 @@ Check the exit code and `NATURAL_RESULT`, including `stopReason` and `outstandin
 
 `bash lab/java-labs-ci <short|long|team>` runs the Java labs sequentially and prints one `LAB_CASE` JSON line per case plus a final bounded `LAB_SUMMARY` with revision, Minecraft/Node/Java versions, seed, provider kind, pass/fail counts, failure reasons and selected result lines. Every lab uses its own temporary `/tmp` world/profile directory and cleans up its own server/runner children; no worlds, logs or profiles are uploaded as artifacts.
 
-- `short`: `--house-navigation`, `--work-dispatch`, natural smoke (`NATURAL_TARGET_PROGRESS=2`), `--planner-recovery`, and `lab/reuse-check`.
+- `short`: `--house-navigation`, `--work-dispatch`, `--goal-evidence`, natural smoke (`NATURAL_TARGET_PROGRESS=2`), `--planner-recovery`, and `lab/reuse-check`.
 - `long`: strict natural cabin verification with scaffold restart, the normal-difficulty survival hour, and a short unassisted site survey on a distinct seed.
 - `team`: `lab/multi-bot-check` (team failure/chest handoff scenarios).
 

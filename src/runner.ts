@@ -33,8 +33,14 @@ import {
 import { setTimeout as delay } from "node:timers/promises";
 import { configureProvider, makeProvider } from "./ai-provider.ts";
 import { Advisor } from "./advisor.ts";
-import { localPlan } from "./brain.ts";
-import { completionEvidence, type CompletionRecord } from "./completion.ts";
+import { localPlan, type Decision } from "./brain.ts";
+import {
+  completionEvidence,
+  taskOperationId,
+  workOperationId,
+  type CompletionProjectIdentity,
+  type CompletionRecord,
+} from "./completion.ts";
 import { HomeReturnError, HomesteadBot } from "./homestead.ts";
 import { clearLeafPocket, climbDown } from "./climb-down.ts";
 import { ChatMemory } from "./chat-memory.ts";
@@ -265,7 +271,19 @@ export async function runProfile(profile: Profile) {
     const record = (
       action: string,
       result: string,
-      meta?: Partial<Pick<CompletionRecord, "plan" | "target" | "progress" | "taskStatus">>,
+      meta?: Partial<
+        Pick<
+          CompletionRecord,
+          | "plan"
+          | "target"
+          | "progress"
+          | "taskStatus"
+          | "operationId"
+          | "taskId"
+          | "project"
+          | "subject"
+        >
+      >,
     ) => {
       const entry = {
         action,
@@ -843,6 +861,66 @@ export async function runProfile(profile: Profile) {
           materials ? usefulStock(home.life.inventoryKnown) : undefined),
       };
     };
+    const projectIdentity = (): CompletionProjectIdentity | undefined => {
+      const configured = readJSON<{
+        id?: string;
+        title?: string;
+      }>(projectFile);
+      if (configured?.id)
+        return {
+          id: configured.id,
+          ...(configured.title ? { name: configured.title } : {}),
+          kind: "configured",
+        };
+      const design = plannedHouse() as
+        | {
+            id?: string;
+            brief?: Record<string, unknown>;
+            origin?: number[];
+          }
+        | undefined;
+      if (design?.id) {
+        const brief = design.brief ?? {};
+        const name = [brief.style, brief.wood, brief.stone ? "stone" : undefined]
+          .filter((value) => typeof value === "string" && value)
+          .join(" ");
+        return {
+          id: design.id,
+          ...(name ? { name } : {}),
+          kind: "designed",
+        };
+      }
+      if (existsSync(runtimePath("home.json"))) {
+        try {
+          const state = home.load();
+          if (state?.job) {
+            const plan = state.job.plan;
+            return {
+              id: `starter:${(state.site?.base ?? []).join(",")}`,
+              name:
+                state.job.goal ||
+                [plan?.reason, plan?.proposal].filter(Boolean).join(" ") ||
+                "starter cabin",
+              kind: "starter",
+            };
+          }
+        } catch {}
+      }
+      return undefined;
+    };
+    const planIdentity = (
+      plan: Decision | undefined,
+    ): CompletionProjectIdentity | undefined => {
+      if (!plan || plan.action !== "build") return undefined;
+      const name = [plan.reason, plan.proposal]
+        .filter((part) => typeof part === "string" && part.trim())
+        .join(" ");
+      return {
+        id: `plan:${plan.site}:${plan.width}x${plan.length}:${plan.wood}:${plan.roof}`,
+        ...(name ? { name } : {}),
+        kind: "task-plan",
+      };
+    };
     const planContext = () => ({
       goal: mission!.goal,
       priorities: profile.priorities,
@@ -1376,6 +1454,7 @@ export async function runProfile(profile: Profile) {
             record(
               `skill:${skillRecord.skillId}`,
               `Verified completion: ${skillRecord.result}`,
+              { operationId: `skill:${skillRecord.id}` },
             );
             error = "";
           } else {
@@ -1587,16 +1666,24 @@ export async function runProfile(profile: Profile) {
             continue;
           }
           actionInFlight = work.action;
+          const workId = workOperationId(work);
           const result = await runWork(work.action);
           if (!active()) continue;
           const settled = updateWork(work, result);
           const detail = `${result.status}: ${result.detail}`;
-          if (mission.history.at(-1)?.result !== detail) record(work.action, detail);
+          if (mission.history.at(-1)?.result !== detail)
+            record(work.action, detail, { operationId: workId });
           else save();
-          if (result.status === "complete" && !["house-report", "survey", "light-home", "pickup"].includes(work.action))
+          if (result.status === "complete" && !["house-report", "survey", "light-home", "pickup"].includes(work.action)) {
+            const project = ["house", "house-build", "rebuild"].includes(work.action)
+              ? projectIdentity()
+              : undefined;
             record(work.action, `Verified completion: ${result.detail}`, {
               taskStatus: "done",
+              operationId: workId,
+              ...(project ? { project } : {}),
             });
+          }
           if (result.status === "progress" || result.status === "complete") {
             error = "";
             workFailures = 0;
@@ -1629,16 +1716,25 @@ export async function runProfile(profile: Profile) {
               target: task.target,
               progress: task.progress,
               taskStatus: "done",
+              operationId: taskOperationId(task.id),
+              taskId: task.id,
+              project: planIdentity(task.plan),
             });
             mission.task = undefined;
           } else if (task.status === "blocked") {
             cooldown.set(keyOf({ kind: "task", decision: task.plan!, reason: task.goal }), Date.now() + 120000);
-            record(actionInFlight, task.error ?? "Mining blocked");
+            record(actionInFlight, task.error ?? "Mining blocked", {
+              operationId: taskOperationId(task.id),
+              taskId: task.id,
+            });
             requestRecovery(actionInFlight, task.error ?? "Mining blocked");
             mission.suspendedTask = task;
             mission.task = undefined;
           } else if (previous !== task.progress) {
-            record(actionInFlight, task.progress ?? "Mining in progress");
+            record(actionInFlight, task.progress ?? "Mining in progress", {
+              operationId: taskOperationId(task.id),
+              taskId: task.id,
+            });
             error = "";
           }
           save();
@@ -1696,6 +1792,9 @@ export async function runProfile(profile: Profile) {
                 target: task.target,
                 progress: task.progress,
                 taskStatus: "done",
+                operationId: taskOperationId(task.id),
+                taskId: task.id,
+                project: planIdentity(task.plan),
               },
             );
             mission.task = undefined;
