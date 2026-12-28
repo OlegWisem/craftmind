@@ -609,23 +609,37 @@ export async function runProfile(profile: Profile) {
         const port = profile.viewer.port ?? 3007;
         const firstPerson = profile.viewer.firstPerson ?? true;
         const viewDistance = profile.viewer.viewDistance ?? 6;
-        const server = startViewer(b, {
+        const started = startViewer(b, {
           port,
           host,
           firstPerson,
           viewDistance,
-        });
-        viewerServer = server;
-        await new Promise<void>((resolve, reject) => {
-          if (server.listening) return resolve();
-          const onError = (e: Error) => reject(e);
-          server.once("error", onError);
-          server.once("listening", () => {
-            server.off("error", onError);
-            resolve();
-          });
-        });
-        server.on("error", (e) => console.error("VIEWER_ERROR", e.message));
+        }) as unknown as {
+          listening?: boolean;
+          once?: (event: string, listener: (e: Error) => void) => void;
+          off?: (event: string, listener: (e: Error) => void) => void;
+          on?: (event: string, listener: (e: Error) => void) => void;
+          close?: () => void;
+        };
+        if (started && typeof started.listening === "boolean") {
+          if (!started.listening && started.once && started.on) {
+            await new Promise<void>((resolve, reject) => {
+              const onError = (e: Error) => reject(e);
+              started.once!("error", onError);
+              started.once!("listening", () => {
+                started.off?.("error", onError);
+                resolve();
+              });
+            });
+          }
+          started.on?.("error", (e) => console.error("VIEWER_ERROR", e.message));
+        } else if (started && typeof started.close !== "function") {
+          throw Error("prismarine-viewer did not start");
+        }
+        viewerServer = started as unknown as Server;
+        // prismarine-viewer's mineflayer adapter returns bot.viewer rather than
+        // the underlying http.Server; it starts listening synchronously.
+        await delay(100);
         viewerUrl = `http://${host.includes(":") ? `[${host}]` : host}:${port}/`;
         console.log(
           "VIEWER",
