@@ -148,6 +148,15 @@ test("natural shell timeout expansion default, explicit values and validation", 
     survival.stdout.trim(),
     "NATURAL_TIMEOUT_OK 5400 5580 scenario=survival seed=1567 difficulty=normal",
   );
+  const restart = run({
+    NATURAL_CHECK_DRY_RUN: "1",
+    NATURAL_SCENARIO: "restart",
+  });
+  assert.equal(restart.status, 0, restart.stderr);
+  assert.equal(
+    restart.stdout.trim(),
+    "NATURAL_TIMEOUT_OK 1800 1980 scenario=restart seed=1567 difficulty=normal",
+  );
   const seeded = run({
     NATURAL_CHECK_DRY_RUN: "1",
     NATURAL_SCENARIO: "survival",
@@ -175,5 +184,5 @@ test("natural shell timeout expansion default, explicit values and validation", 
   assert.match(badSeed.stderr, /integer/);
   const badScenario = run({ NATURAL_CHECK_DRY_RUN: "1", NATURAL_SCENARIO: "other" });
   assert.notEqual(badScenario.status, 0);
-  assert.match(badScenario.stderr, /assisted or survival/);
+  assert.match(badScenario.stderr, /assisted, survival or restart/);
 });
