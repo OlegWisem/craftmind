@@ -42,6 +42,7 @@ import {
   currentControlLease,
 } from "./skills.ts";
 import { alignTo, farmSafeStep, groundStep, walkGoal, walkLegs } from "./walk.ts";
+import { collectWaterDrops, type WaterDropAccounting } from "./water-pickup.ts";
 import {
   ControlStaleError,
   type ControlLease,
@@ -3342,11 +3343,96 @@ export class HomesteadBot {
       }
       await delay(400);
     }
+    let waterAccounting: WaterDropAccounting | undefined;
+    if (active() && Object.values(b.entities).some(nearby)) {
+      const state = this.load();
+      const sk = this.skills(state);
+      try {
+        const receipt = await this.withLease(sk, "use", "water-drops", (lease) =>
+          collectWaterDrops(
+            {
+              b: this.bot as any,
+              z: sk.z,
+              ...(this.supervisor ? { supervisor: this.supervisor } : {}),
+              check: () => {
+                if (!active()) throw Error("water drop recovery stopped");
+                sk.check();
+              },
+              read: (point) => this.read(point),
+              count: (item) => sk.count(item),
+              go: async (goal, timeoutMs) => {
+                if (!active()) throw Error("water drop recovery stopped");
+                // HomesteadBot.walk avoids water for ordinary land routes.
+                // Water pickup uses the base bounded path adapter so shallow
+                // wading/swimming waypoints are actually reachable.
+                await Skills.prototype.go.call(sk, goal as any, timeoutMs);
+              },
+              ...(typeof sk.place === "function"
+                ? {
+                    place: async (point: Vec3, name: string) => {
+                      if (!active()) throw Error("water drop recovery stopped");
+                      await sk.place!(point, name);
+                    },
+                  }
+                : {}),
+              ...(typeof sk.canChange === "function"
+                ? { canChange: sk.canChange }
+                : {}),
+            },
+            center,
+            {
+              radius,
+              allowed,
+              canPlace: (point) =>
+                allowed(point) &&
+                this.ready() &&
+                !this.halted &&
+                safe(),
+              pickupWaitMs: 2400,
+              maxAttempts: 3,
+              check: () => {
+                if (!active()) throw Error("water drop recovery stopped");
+              },
+              lease: lease ? { check: () => lease.check(), signal: lease.signal } : undefined,
+            },
+          ),
+        );
+        waterAccounting = receipt.accounting;
+        console.log(
+          "WATER_DROPS",
+          JSON.stringify({
+            strategy: receipt.strategy,
+            collected: receipt.collectedCount,
+            gained: receipt.gained,
+            accounting: receipt.accounting,
+            reason: receipt.reason,
+            outcomes: receipt.outcomes.map((entry) => ({
+              item: entry.item,
+              collected: entry.collected,
+              partial: entry.partial,
+              reason: entry.reason,
+              strategy: entry.strategy,
+              attempts: entry.attempts,
+            })),
+            waterEntries: receipt.waterEntries,
+            maxDepth: receipt.maxDepth,
+            bridgeLeftover: receipt.bridgeLeftover.length,
+          }),
+        );
+      } catch (error) {
+        if (active())
+          console.log("WATER_DROPS_FAILED", String(error).slice(0, 260));
+        else throw error;
+      }
+    }
     const after = inventory(b);
     const gained = Object.entries(after).reduce((sum, [name, count]) =>
       sum + Math.max(0, count - (before[name] ?? 0)), 0);
     const remaining = Object.values(b.entities).filter(nearby).length;
-    console.log("GRAVE_DROPS", JSON.stringify({ gained, remaining }));
+    console.log(
+      "GRAVE_DROPS",
+      JSON.stringify({ gained, remaining, waterAccounting }),
+    );
     return { gained, remaining };
   }
 

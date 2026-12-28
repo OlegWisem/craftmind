@@ -121,11 +121,13 @@ function pickupCenter(point: Vec3) {
 /** Whether a standing or swimming position is close enough to collect a drop. */
 export function withinPickupReach(point: Vec3, drop: Vec3) {
   const center = point.offset(0.5, 0.5, 0.5);
+  // Stay inside the vanilla item pickup box instead of accepting a nearby
+  // stand where the server never grants the item.
   return (
-    Math.abs(center.x - drop.x) <= 1.45 &&
-    Math.abs(center.z - drop.z) <= 1.45 &&
-    Math.abs(center.y - drop.y) <= 1.85 &&
-    center.distanceTo(drop) <= 2.85
+    Math.abs(center.x - drop.x) <= 1.1 &&
+    Math.abs(center.z - drop.z) <= 1.1 &&
+    Math.abs(center.y - drop.y) <= 1.65 &&
+    center.distanceTo(drop) <= 2.4
   );
 }
 
@@ -729,6 +731,7 @@ export type WaterPickupBotLike = {
   registry?: unknown;
   nearestEntity?: (filter: (entity: WaterDropEntity) => boolean) => WaterDropEntity | undefined;
   clearControlStates?: () => void;
+  setControlState?: (control: string, state: boolean) => void;
   deactivateItem?: () => void;
   equip?: (item: unknown, destination?: string) => Promise<void>;
   placeBlock?: (reference: unknown, face: Vec3) => Promise<void>;
@@ -783,9 +786,24 @@ export type WaterDropOutcome = {
   partial: boolean;
   strategy?: WaterPickupPlanName;
   gained: Record<string, number>;
+  /** Original quantity observed on the item entity before recovery. */
+  initialCount: number;
+  /** Quantity actually added to the inventory for this drop. */
+  recoveredCount: number;
+  /** Quantity still present/accounted as missing after this attempt. */
+  missingCount: number;
+  /** Quantity lost because the drop entity expired/disappeared uncollected. */
+  expiredCount: number;
   reason?: string;
   attempts: number;
   elapsedMs: number;
+};
+
+export type WaterDropAccounting = {
+  initial: Record<string, number>;
+  recovered: Record<string, number>;
+  missing: Record<string, number>;
+  expired: Record<string, number>;
 };
 
 export type WaterPickupReceipt = {
@@ -802,6 +820,7 @@ export type WaterPickupReceipt = {
   waterEntries: number;
   maxDepth: number;
   elapsedMs: number;
+  accounting: WaterDropAccounting;
   reason?: string;
 };
 
@@ -1145,6 +1164,37 @@ export async function collectWaterDrops(
   };
   // Low food stops risky water work; callers can eat/resupply before retrying.
   const hydrate = () => {};
+  const manualWaterStep = async (point: Vec3) => {
+    if (typeof bot.setControlState !== "function" || typeof bot.lookAt !== "function")
+      throw Error("manual water movement unavailable");
+    const target = point.offset(0.5, 0, 0.5);
+    const end = Date.now() + Math.min(walkTimeoutMs, 6500);
+    try {
+      while (Date.now() < end) {
+        check();
+        const at = bot.entity?.position;
+        if (!at) throw Error("player position unavailable");
+        const dx = target.x - at.x;
+        const dz = target.z - at.z;
+        const dy = target.y - at.y;
+        if (Math.hypot(dx, dz) <= 0.4 && Math.abs(dy) <= 1.5) return;
+        await bot.lookAt(new Vec3(target.x, at.y + 1.25, target.z), true).catch(
+          () => {},
+        );
+        bot.setControlState!("forward", true);
+        const wet =
+          !!bot.entity?.isInWater ||
+          WATER.test(read(at.floored()) ?? "");
+        bot.setControlState!("jump", dy > 0.4 || wet);
+        await delay(60);
+      }
+      throw Error("manual water movement stalled");
+    } finally {
+      bot.setControlState?.("forward", false);
+      bot.setControlState?.("jump", false);
+      bot.setControlState?.("sprint", false);
+    }
+  };
   const moveTo = async (point: Vec3) => {
     check();
     if (options.moveTo) {
@@ -1152,10 +1202,37 @@ export async function collectWaterDrops(
       return;
     }
     if (skills.go) {
-      await skills.go(
-        new pf.goals.GoalNear(point.x + 0.5, point.y, point.z + 0.5, 0.5),
-        walkTimeoutMs,
-      );
+      try {
+        await skills.go(
+          new pf.goals.GoalNear(point.x + 0.5, point.y, point.z + 0.5, 0.5),
+          walkTimeoutMs,
+        );
+      } catch (error) {
+        const at = bot.entity?.position;
+        const targetWater = WATER.test(read(point) ?? "");
+        const inWater =
+          !!at &&
+          (!!bot.entity?.isInWater ||
+            WATER.test(read(at.floored()) ?? ""));
+        if (targetWater || inWater) {
+          try {
+            await manualWaterStep(point);
+            return;
+          } catch (manualError) {
+            throw Error(
+              `${error instanceof Error ? error.message : String(error)} at water waypoint ` +
+                `${point.x},${point.y},${point.z} from ` +
+                `${at ? `${Math.floor(at.x)},${Math.floor(at.y)},${Math.floor(at.z)}` : "unknown"}; ` +
+                `${manualError instanceof Error ? manualError.message : String(manualError)}`,
+            );
+          }
+        }
+        throw Error(
+          `${error instanceof Error ? error.message : String(error)} at water waypoint ` +
+            `${point.x},${point.y},${point.z} from ` +
+            `${at ? `${Math.floor(at.x)},${Math.floor(at.y)},${Math.floor(at.z)}` : "unknown"}`,
+        );
+      }
       return;
     }
     if (skills.walkGoalWithLease) {
@@ -1265,6 +1342,10 @@ export async function collectWaterDrops(
             collected: false,
             partial: false,
             gained: {},
+            initialCount: candidate.count,
+            recoveredCount: 0,
+            missingCount: candidate.count,
+            expiredCount: 0,
             reason: "inventory_full",
             attempts: 0,
             elapsedMs: now() - outcomeStarted,
@@ -1471,6 +1552,25 @@ export async function collectWaterDrops(
             }
             await delay(pollMs);
           }
+          if (
+            collected &&
+            (plan.strategy === "wade" || plan.strategy === "swim")
+          ) {
+            const exit = plan.exitRoute.at(-1);
+            if (
+              exit &&
+              defaultWaterInfo(
+                exit,
+                read,
+                options.hazardAt,
+                options.maxDepth ?? DEFAULT_MAX_DEPTH,
+              ).standable
+            ) {
+              try {
+                await moveTo(exit);
+              } catch {}
+            }
+          }
           if (plan.strategy === "bridge" && activeBridgeRoute) {
             let returned = false;
             try {
@@ -1496,6 +1596,23 @@ export async function collectWaterDrops(
           for (const [name, count] of Object.entries(gainedForDrop))
             gainedTotal[name] = (gainedTotal[name] ?? 0) + count;
         }
+        const recoveredCount = Math.min(
+          candidate.count,
+          Math.max(0, Number(gainedForDrop[item] ?? 0) || 0),
+        );
+        const entityGone = (entity as { isValid?: boolean }).isValid === false;
+        // Once a collected entity is gone, the server consumed the stack. A
+        // stale client-side stack count must not be reported as expired loot.
+        const initialCount =
+          collected && entityGone ? recoveredCount : candidate.count;
+        const remainingCount = Math.max(0, initialCount - recoveredCount);
+        const entityExpired =
+          entityGone ||
+          outcomeReason === "drop_gone" ||
+          outcomeReason === "entity_gone_without_inventory_delta";
+        const expiredCount =
+          remainingCount > 0 && entityExpired ? remainingCount : 0;
+        const missingCount = remainingCount - expiredCount;
         outcomes.push({
           ...(id === undefined ? {} : { id }),
           item,
@@ -1503,6 +1620,10 @@ export async function collectWaterDrops(
           partial,
           ...(outcomeStrategy ? { strategy: outcomeStrategy } : {}),
           gained: gainedForDrop,
+          initialCount,
+          recoveredCount,
+          missingCount,
+          expiredCount,
           ...(outcomeReason && !collected ? { reason: outcomeReason } : {}),
           attempts,
           elapsedMs: now() - outcomeStarted,
@@ -1565,6 +1686,26 @@ export async function collectWaterDrops(
   const gained = deltaBetween(before, finalInventory.counts);
   for (const [name, count] of Object.entries(gained)) if (count > 0) gainedTotal[name] = Math.max(gainedTotal[name] ?? 0, count);
   const elapsedMs = now() - started;
+  const accounting: WaterDropAccounting = {
+    initial: {},
+    recovered: {},
+    missing: {},
+    expired: {},
+  };
+  for (const outcome of outcomes) {
+    const item = outcome.item ?? "item";
+    accounting.initial[item] =
+      (accounting.initial[item] ?? 0) + outcome.initialCount;
+    if (outcome.recoveredCount)
+      accounting.recovered[item] =
+        (accounting.recovered[item] ?? 0) + outcome.recoveredCount;
+    if (outcome.missingCount)
+      accounting.missing[item] =
+        (accounting.missing[item] ?? 0) + outcome.missingCount;
+    if (outcome.expiredCount)
+      accounting.expired[item] =
+        (accounting.expired[item] ?? 0) + outcome.expiredCount;
+  }
   return {
     collected: collectedCount > 0,
     collectedCount,
@@ -1579,6 +1720,7 @@ export async function collectWaterDrops(
     waterEntries,
     maxDepth: observedMaxDepth,
     elapsedMs,
+    accounting,
     ...(blockedReason && !collectedCount ? { reason: blockedReason } : {}),
   };
 }

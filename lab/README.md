@@ -10,7 +10,7 @@ bash lab/workshop-check --only --provisions --route
 
 Run `bash lab/workshop-check --only --work-dispatch` in its own fixture world to exercise the normal profile runner with a local model stub. This scenario checks a farm restart, a player reply during work, confirmed bread in both the backpack and pantry, a quantified mining order, and recovery of iron and gold after death.
 
-The `--planner-recovery` fixture forces transport failure, timeout and malformed output while preserving a saved mining quota. It checks the rejection of an unrelated completion receipt, stale responses after halt, and scheduling after recovery. `--goal-evidence` exercises the ordinary runner with the exact Russian three-iron order, then a compound model-led order that rejects partial logs-only evidence, completes its chest operation, survives a provider outage during completion review, and is accepted only after recovery. The `--field-smelt` fixture verifies a bench, furnace load, finished ingot and tool craft underground after the runner proves a dry staircase exit.
+The `--planner-recovery` fixture forces transport failure, timeout and malformed output while preserving a saved mining quota. It checks the rejection of an unrelated completion receipt, stale responses after halt, and scheduling after recovery. `--goal-evidence` exercises the ordinary runner with the exact Russian three-iron order, then a compound model-led order that rejects partial logs-only evidence, completes its chest operation, survives a provider outage during completion review, and is accepted only after recovery. `--water-recovery` runs a real client through production water pickup for a moving drop in a pool, partial pickup with a full limited inventory, expiry accounting, and then a live runner death in water whose recovered drops resume the original mining task. The `--field-smelt` fixture verifies a bench, furnace load, finished ingot and tool craft underground after the runner proves a dry staircase exit.
 
 The `--route` fixture checks collection of iron, coal and gold without digging nearby copper. The `--timber` fixture checks that the bot harvests a reviewed tree and collects its logs from the forest.
 
@@ -29,12 +29,14 @@ Each command launches a disposable profile through `src/main.ts run <profile>` w
 | Assisted smoke | Peaceful, fixed noon and a scout-selected natural landing. Stops after confirming the surveyed claim and the requested `NATURAL_TARGET_PROGRESS`. | `NATURAL_OK` |
 | Assisted strict | The observer checks all planned cabin cells, door and bed states, owned scaffold cleanup, respawn acknowledgment and return near the bed after a controlled death. `NATURAL_RESTART_AT=scaffold` requires the same site and plan to advance across a process restart. | `NATURAL_STRICT_OK` |
 | Normal survival | Ordinary world generation, day/night, growth, mobs and drops. Uses the real subject spawn and no stocked inventory, subject teleport or injected damage. Requires a usable starter cabin, observed meals and surplus, quantified iron and safe return, a chat reply followed by work evidence and at least 3,600 connected seconds. | `NATURAL_SURVIVAL_OK` |
+| Normal restart | Fresh normal-difficulty world and ordinary runner. Stops at a durable building checkpoint, waits for the old runner/control files to close, restarts the same profile and world, verifies the same goal/site/plan and preserved verified placements, then requires a new `HOME_PROGRESS` receipt with more verified placements. Separate from the survival hour. | `NATURAL_RESTART_OK` |
 | Normal site only | Stops when the ordinary runner reaches and claims its route-proven site. | `NATURAL_SITE_OK` |
 
 ```sh
 NATURAL_TARGET_PROGRESS=2 bash lab/natural-check
 NATURAL_RESTART_AT=scaffold NATURAL_REQUIRE_COMPLETE=1 NATURAL_TARGET_PROGRESS=143 NATURAL_TIMEOUT=1800 bash lab/natural-check
 NATURAL_SCENARIO=survival NATURAL_TIMEOUT=5400 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+NATURAL_SCENARIO=restart NATURAL_TIMEOUT=1800 bash lab/natural-check
 NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=1 NATURAL_SEED=42 NATURAL_TIMEOUT=420 bash lab/natural-check
 ```
 
@@ -48,8 +50,8 @@ Check the exit code and `NATURAL_RESULT`, including `stopReason` and `outstandin
 
 `bash lab/java-labs-ci <short|long|team>` runs the Java labs sequentially and prints one `LAB_CASE` JSON line per case plus a final bounded `LAB_SUMMARY` with revision, Minecraft/Node/Java versions, seed, provider kind, pass/fail counts, failure reasons and selected result lines. Every lab uses its own temporary `/tmp` world/profile directory and cleans up its own server/runner children; no worlds, logs or profiles are uploaded as artifacts.
 
-- `short`: `--house-navigation`, `--work-dispatch`, `--goal-evidence`, natural smoke (`NATURAL_TARGET_PROGRESS=2`), `--planner-recovery`, and `lab/reuse-check`.
-- `long`: strict natural cabin verification with scaffold restart, the normal-difficulty survival hour, and a short unassisted site survey on a distinct seed.
+- `short`: `--house-navigation`, `--work-dispatch`, `--goal-evidence`, `--water-recovery`, natural smoke (`NATURAL_TARGET_PROGRESS=2`), `--planner-recovery`, and `lab/reuse-check`.
+- `long`: strict natural cabin verification with scaffold restart, the separate normal-difficulty restart scenario, the normal-difficulty survival hour, and a short unassisted site survey on a distinct seed.
 - `team`: `lab/multi-bot-check` (team failure/chest handoff scenarios).
 
 Before starting any Java process the runner checks `state/server/server.jar`, `state/server/versions/`, `state/server/libraries/`, `state/server/eula.txt` with `eula=true`, `state/server/server.properties`, Java and Node 26. Missing prerequisites print `MISSING_PREREQUISITE: ...` to stderr and exit 2; they never report a pass. The server distribution must be obtained from the official Minecraft download and its EULA accepted by the operator; keep credentials and private profiles out of the lab directory.

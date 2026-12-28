@@ -107,6 +107,7 @@ if [[ "$mode" == "short" ]]; then
   run_case house-navigation 360 bash lab/workshop-check --only --house-navigation
   run_case work-dispatch 360 bash lab/workshop-check --only --work-dispatch
   run_case goal-evidence 480 bash lab/workshop-check --only --goal-evidence
+  run_case water-recovery 420 bash lab/workshop-check --only --water-recovery
   run_case natural-smoke 480 env NATURAL_SCENARIO=assisted NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
   run_case planner-recovery 480 env LAB_TIMEOUT=360 bash lab/workshop-check --only --planner-recovery
   run_case owned-benchmark 480 bash lab/reuse-check
@@ -114,6 +115,7 @@ elif [[ "$mode" == "long" ]]; then
   second_seed=42
   if [[ "${NATURAL_SEED:-1567}" == "$second_seed" ]]; then second_seed=1567; fi
   run_case strict-cabin 2100 env NATURAL_SCENARIO=assisted NATURAL_RESTART_AT=scaffold NATURAL_TIMEOUT=1800 NATURAL_TARGET_PROGRESS=143 NATURAL_REQUIRE_COMPLETE=1 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+  run_case natural-restart 2100 env NATURAL_SCENARIO=restart NATURAL_TIMEOUT=1800 bash lab/natural-check
   run_case natural-hour 5700 env NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=0 NATURAL_TIMEOUT=5400 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
   run_case natural-second-seed 660 env NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=1 NATURAL_SEED="$second_seed" NATURAL_TIMEOUT=420 bash lab/natural-check
 else
