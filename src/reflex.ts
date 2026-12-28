@@ -270,6 +270,8 @@ export type ReflexDetectOptions = {
   reach?: number;
   /** Only react to projectiles arriving within this many seconds. */
   horizonSeconds?: number;
+  /** Allow placing a disposable block for a falling clutch (default true). */
+  allowBlockClutch?: boolean;
 };
 
 function normalizeName(name: unknown) {
@@ -921,7 +923,7 @@ function detectEnvironmental(
       }
       // Only fall back to a block when no water bucket is carried; a carried
       // but unusable bucket keeps the conservative steering/stopping path.
-      const blockClutch = !hasWaterBucket(bot)
+      const blockClutch = !hasWaterBucket(bot) && options.allowBlockClutch !== false
         ? planBlockClutch(bot, feet)
         : undefined;
       if (blockClutch) {

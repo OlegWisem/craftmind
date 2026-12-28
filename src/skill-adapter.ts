@@ -3557,6 +3557,18 @@ export function createHomesteadSkillAdapter(
         water_entries: receipt.waterEntries,
         max_depth: receipt.maxDepth,
         elapsed_ms: Math.round(receipt.elapsedMs),
+        initial_quantities: Object.entries(receipt.accounting.initial)
+          .slice(0, 16)
+          .map(([name, count]) => `${name}:${count}`),
+        recovered_quantities: Object.entries(receipt.accounting.recovered)
+          .slice(0, 16)
+          .map(([name, count]) => `${name}:${count}`),
+        missing_quantities: Object.entries(receipt.accounting.missing)
+          .slice(0, 16)
+          .map(([name, count]) => `${name}:${count}`),
+        expired_quantities: Object.entries(receipt.accounting.expired)
+          .slice(0, 16)
+          .map(([name, count]) => `${name}:${count}`),
       },
       deltas: { inventory: delta },
     };

@@ -3,7 +3,11 @@
 // success (crafting conversions, unrelated inventory changes, short timers)
 // before spending an hour on the full Java lab.
 import type { StrictHome, StrictSurvey } from "./natural-strict.ts";
-import type { CompletionRecord } from "../src/completion.ts";
+import {
+  taskOperationId,
+  workOperationId,
+  type CompletionRecord,
+} from "../src/completion.ts";
 
 export type ConsumedEvent = {
   item?: unknown;
@@ -55,7 +59,13 @@ export type ReplyProgressSample = {
     lastProgressAt?: number;
     lastResult?: string;
   };
-  history?: readonly { action: string; result: string }[];
+  history?: readonly {
+    action: string;
+    result: string;
+    goal?: string;
+    operationId?: string;
+    taskId?: number;
+  }[];
   inventory?: Record<string, number>;
   stored?: Record<string, number>;
 };
@@ -248,6 +258,17 @@ function progressValue(progress: string | undefined) {
 const historyKey = (entry: { action: string; result: string }) =>
   entry.action + "|" + entry.result;
 
+const baselineOperations = (baseline: ReplyProgressBaseline) => {
+  const ids = new Set<string>();
+  if (baseline.taskId != null) ids.add(taskOperationId(baseline.taskId));
+  if (baseline.workAction != null && baseline.workStartedAt != null)
+    ids.add(workOperationId({
+      action: baseline.workAction,
+      startedAt: baseline.workStartedAt,
+    }));
+  return ids;
+};
+
 export function evaluatePostReplyProgress(
   baseline: ReplyProgressBaseline,
   sample: ReplyProgressSample,
@@ -274,10 +295,18 @@ export function evaluatePostReplyProgress(
   const hasVerifiedResult = farmCounts
     ? farmCounts.some((value) => Number(value) > 0)
     : !!lastHistory?.result.startsWith("Verified completion:");
+  const operations = baselineOperations(baseline);
+  const receiptIdentityMatches =
+    !!lastHistory &&
+    ((lastHistory.operationId !== undefined &&
+      operations.has(lastHistory.operationId)) ||
+      (baseline.taskId != null && lastHistory.taskId === baseline.taskId));
   const newHistoryResult =
     !!lastHistory &&
     lastKey !== (baseline.historyLastKey ?? "") &&
-    expectedActions.has(lastHistory.action) && hasVerifiedResult;
+    expectedActions.has(lastHistory.action) &&
+    hasVerifiedResult &&
+    receiptIdentityMatches;
   const taskProgressBefore = progressValue(baseline.taskProgress);
   const taskProgressAfter = progressValue(sample.task?.progress);
   const taskProgressAdvanced =

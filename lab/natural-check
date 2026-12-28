@@ -8,7 +8,8 @@ scenario="${NATURAL_SCENARIO-assisted}"
 case "$scenario" in
   assisted) default_timeout=300; difficulty=peaceful; grace_seconds=60 ;;
   survival) default_timeout=5400; difficulty=normal; grace_seconds=180 ;;
-  *) echo "NATURAL_SCENARIO must be assisted or survival" >&2; exit 2 ;;
+  restart) default_timeout=1800; difficulty=normal; grace_seconds=180 ;;
+  *) echo "NATURAL_SCENARIO must be assisted, survival or restart" >&2; exit 2 ;;
 esac
 timeout_seconds="${NATURAL_TIMEOUT-$default_timeout}"
 if ! [[ "$timeout_seconds" =~ ^[1-9][0-9]*$ ]]; then

@@ -93,6 +93,7 @@ function fakeEntity(
   position: Vec3,
   item = "raw_iron",
   id = 1,
+  count = 1,
 ): {
   id: number;
   name: string;
@@ -105,7 +106,7 @@ function fakeEntity(
     name: "item",
     isValid: true,
     position,
-    getDroppedItem: () => ({ name: item, count: 1 }),
+    getDroppedItem: () => ({ name: item, count }),
   };
 }
 
@@ -468,4 +469,48 @@ test("unauthorized bridge placement never edits protected water", async () => {
   assert.equal(edits, 0);
   assert.equal(receipt.bridgePlaced.length, 0);
   assert.equal(blocks.get(k(new Vec3(3, 64, 0))), "water");
+});
+
+test("water pickup accounts recovered, missing and expired quantities", async () => {
+  const blocks = basicWorld();
+  const drop = fakeEntity(new Vec3(2.4, 64.2, 0.5), "diamond", 1, 10);
+  const inventory = [{ name: "diamond", count: 60, stackSize: 64 }];
+  const actor = fakeBot(blocks, inventory, drop, { emptySlots: 0 });
+  assert.equal(withinPickupReach(new Vec3(1, 64, 0), drop.position), true);
+  const partial = await collectWaterDrops(actor, new Vec3(2, 64, 0), {
+    pickupWaitMs: 30,
+    pollMs: 5,
+    moveTo: async (point) => {
+      actor.bot.entity.position = point.offset(0.5, 0, 0.5);
+      if (withinPickupReach(point, drop.position)) {
+        inventory[0].count += 4;
+      }
+    },
+  });
+  assert.equal(partial.collected, true);
+  assert.equal(partial.outcomes[0]?.partial, true);
+  assert.equal(partial.accounting.initial.diamond, 10);
+  assert.equal(partial.accounting.recovered.diamond, 4);
+  assert.equal(partial.accounting.missing.diamond, 6);
+  assert.equal(partial.accounting.expired.diamond ?? 0, 0);
+
+  const expiring = fakeEntity(new Vec3(2.4, 64.2, 0.5), "iron_ingot", 2, 5);
+  const expiredActor = fakeBot(blocks, [], expiring);
+  const expired = await collectWaterDrops(expiredActor, new Vec3(2, 64, 0), {
+    pickupWaitMs: 30,
+    pollMs: 5,
+    moveTo: async (point) => {
+      expiredActor.bot.entity.position = point.offset(0.5, 0, 0.5);
+      expiring.isValid = false;
+    },
+  });
+  assert.equal(expired.collected, false);
+  assert.match(
+    expired.outcomes[0]?.reason ?? "",
+    /^(?:drop_gone|entity_gone_without_inventory_delta)$/,
+  );
+  assert.equal(expired.accounting.initial.iron_ingot, 5);
+  assert.equal(expired.accounting.recovered.iron_ingot ?? 0, 0);
+  assert.equal(expired.accounting.missing.iron_ingot ?? 0, 0);
+  assert.equal(expired.accounting.expired.iron_ingot, 5);
 });

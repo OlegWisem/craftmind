@@ -11,6 +11,7 @@ import { choosePlot, designLayout, reconcileTemporaryPlacement, type PlannedHous
 import { buildPlan, settleJournal } from "../src/house-build.ts";
 import { buildingSteps, buildStages, dryRun, late, scheduleProblems } from "../src/house-schedule.ts";
 import { designOptions, parseDesignChoice, supplyFrom } from "../src/house-brief.ts";
+import { room } from "../src/house-ground.ts";
 import type { Box } from "../src/world.ts";
 
 const registry = createRequire(import.meta.url)("prismarine-registry")("26.1");
@@ -174,6 +175,42 @@ test("house options follow the survey and the owner's wishes", () => {
   assert.ok(wished.length && wished.every((o) => o.design.brief.style === "hall" && o.design.brief.depth === 13));
   assert.deepEqual(designOptions(supply, { wood: "acacia" }, registry), []);
   assert.deepEqual(designOptions(supplyFrom(undefined, {}, true), {}, registry), []);
+});
+
+test("absent preferred timber uses an available substitute or a precise blocked reason", () => {
+  const survey = {
+    resources: { oak_log: { count: 20 }, birch_log: { count: 0 }, stone: { count: 3 } },
+    palette: { wood: "oak", preferredUnavailable: "birch", missing: ["birch_log"] },
+  };
+  const supply = supplyFrom(survey, {}, false);
+  assert.ok(!supply.woods.includes("birch"));
+  const substituted = designOptions(
+    supply,
+    { style: "cottage", depth: 9, wood: "oak" },
+    registry,
+  );
+  assert.ok(substituted.length > 0);
+  assert.ok(substituted.every((option) => option.design.brief.wood === "oak"));
+  assert.deepEqual(
+    designOptions(supply, { style: "cottage", depth: 9, wood: "birch" }, registry),
+    [],
+    "an absent binding owner wish is refused instead of silently changing species",
+  );
+});
+
+test("full inventory pressure requires storage or a partial matching stack", () => {
+  const bot = (empty: number, items: Array<{ name: string; count: number; stackSize: number }>) =>
+    ({ inventory: { emptySlotCount: () => empty, items: () => items } }) as never;
+  assert.equal(room(bot(1, []), "cobblestone"), true);
+  assert.equal(room(bot(0, []), "cobblestone"), false);
+  assert.equal(
+    room(bot(0, [{ name: "cobblestone", count: 63, stackSize: 64 }]), "cobblestone"),
+    true,
+  );
+  assert.equal(
+    room(bot(0, [{ name: "oak_planks", count: 40, stackSize: 64 }]), "cobblestone"),
+    false,
+  );
 });
 
 test("a model can only pick a listed option", () => {

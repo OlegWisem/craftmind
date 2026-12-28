@@ -34,6 +34,11 @@ if (process.env.NATURAL_SCENARIO === "survival") {
   await runNaturalSurvival(dir);
   process.exit(0);
 }
+if (process.env.NATURAL_SCENARIO === "restart") {
+  const { runNaturalRestart } = await import("./natural-restart.ts");
+  await runNaturalRestart(dir);
+  process.exit(0);
+}
 const properties = readFileSync("server.properties", "utf8");
 const port = Number(properties.match(/^server-port=(\d+)$/m)![1]);
 const budgetMs = Number(process.env.NATURAL_TIMEOUT ?? 300) * 1000;

@@ -117,7 +117,12 @@ test("unrelated inventory changes after chat are not task progress", () => {
   const completed = evaluatePostReplyProgress(baseline, {
     goal: "homestead",
     history: [
-      { action: "collect", result: "Verified completion: 3/3 raw_iron" },
+      {
+        action: "collect",
+        result: "Verified completion: 3/3 raw_iron",
+        operationId: "task:9",
+        taskId: 9,
+      },
     ],
   });
   assert.equal(completed.sameIdentity, true);
@@ -157,6 +162,56 @@ test("unrelated inventory changes after chat are not task progress", () => {
     }).ok,
     false,
   );
+});
+
+
+test("a new farm pass with the same action name is not continuation of the old pass", () => {
+  const captured = replyBaseline(
+    {
+      goal: "homestead",
+      work: { action: "farm", startedAt: 1, lastProgressAt: 1 },
+      history: [],
+    },
+    "",
+  );
+  const unnamed = evaluatePostReplyProgress(captured, {
+    goal: "homestead",
+    work: { action: "farm", startedAt: 2, lastProgressAt: 2 },
+    history: [
+      {
+        action: "farm",
+        result: "Verified completion: Harvested 1, replanted 1, baked 0",
+      },
+    ],
+  });
+  assert.equal(unnamed.sameIdentity, false);
+  assert.equal(unnamed.newResult, false);
+  const otherPassReceipt = evaluatePostReplyProgress(captured, {
+    goal: "homestead",
+    work: { action: "farm", startedAt: 2, lastProgressAt: 2 },
+    history: [
+      {
+        action: "farm",
+        result: "Verified completion: Harvested 1, replanted 1, baked 0",
+        operationId: "work:farm:2",
+      },
+    ],
+  });
+  assert.equal(otherPassReceipt.sameIdentity, false);
+  assert.equal(otherPassReceipt.newResult, false);
+  const durableReceipt = evaluatePostReplyProgress(captured, {
+    goal: "homestead",
+    work: { action: "farm", startedAt: 2, lastProgressAt: 2 },
+    history: [
+      {
+        action: "farm",
+        result: "Verified completion: Harvested 1, replanted 1, baked 0",
+        operationId: "work:farm:1",
+      },
+    ],
+  });
+  assert.equal(durableReceipt.sameIdentity, true);
+  assert.equal(durableReceipt.newResult, true);
 });
 
 test("the survival window needs 3600 actual connected seconds in one process/connection", () => {

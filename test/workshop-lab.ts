@@ -758,20 +758,32 @@ try {
       await cmd("kill @e[type=creeper]");
     }
   } else if (process.argv.includes("--timber")) {
+    writeFileSync("state/default/land.json", JSON.stringify({
+      protected: [],
+      forest: [[9, -61, -20, 35, -53, 10]],
+      quarry: [],
+      estate: [[-24, -61, -6, -12, -51, 12]],
+    }));
     await cmd([
       "difficulty peaceful",
       "time set noon",
       "clear LabAtlas",
       "fill 8 -61 -5 16 -61 5 grass_block",
-      "fill 9 -60 0 9 -56 0 jungle_log",
-      "setblock 9 -56 1 jungle_leaves[distance=1,persistent=false]",
-      "tp LabAtlas 14.5 -60 0.5",
+      ...[27,-14,-9,-4,1].flatMap((z) => [
+        `fill 27 -60 ${z} 27 -56 ${z} oak_log`,
+        `fill 25 -55 ${z-2} 29 -55 ${z+2} oak_leaves`,
+        `fill 25 -56 ${z-2} 29 -56 ${z+2} oak_leaves`,
+        `setblock 27 -56 ${z} oak_log`,
+      ]),
+      "tp LabAtlas 26.5 -60 -3.5",
     ].join("\n"));
     let returned = 0;
     home.returnHome = async () => { returned++; throw Error("Timber must stay out in the forest"); };
-    await workshop(home, ["timber", "30"]);
+    for (let i = 0; i < 4; i++) await workshop(home, ["timber", "30"]);
     const stock = b.inventory.items();
-    assert.ok(stock.some((i) => i.name === "jungle_log" && i.count >= 3));
+    const units = (stock.find((i) => i.name === "oak_log")?.count ?? 0) * 4 +
+      (stock.find((i) => i.name === "oak_planks")?.count ?? 0);
+    assert.equal(units, 80, "all twenty logs from four canopy trees must be collected");
     assert.equal(returned, 0);
     console.log("TIMBER_OK", stock.map((i) => [i.name, i.count]));
   } else if (process.argv.includes("--route")) {
