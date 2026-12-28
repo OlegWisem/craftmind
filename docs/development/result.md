@@ -398,3 +398,78 @@ The earlier natural attempts exposed three independent blockers. The freshest co
 A food event in the earlier attempt showed hunger increasing from 16 to 20 while the inventory still reported one bread. The use lease now allows a bounded wait for the late slot update. The survival evidence still requires both consumption and a retained reserve. Its hour requires a single connected runner for 3,600 seconds, a current quantified iron completion, observed net carried or stored iron, and a return after the receipt. An unrelated old receipt or a home position observed before the order cannot satisfy the mining requirement.
 
 The previous raw-iron attempts first failed on missing stone and sticks, then on expedition lighting or a rejected route. A restarted copy of an earlier natural world verified that the ordinary runner could resume the new staircase, mine cobblestone with the wooden pickaxe and craft the stone pickaxe. Further excavation picked up coal while the iron target remained unchanged. This replay is diagnostic evidence from a prepared checkpoint. The complete B gate requires a separate fresh natural world.
+
+## Reliability plan continuation — 2026-12-28 (B hour pass, labs, audit)
+
+The continuation resumed the Codex takeover (`74935b1`, `49e33c9`) on `feat/reliability-plan`. The local toolchain remained Node 26.13.1 and OpenJDK 27.0.1.1 with the authorized Minecraft Java 26.1 server distribution. Only disposable `/tmp/natural-lab.*` and `/tmp/atlas.*` worlds/profiles were used; worlds and logs were removed after extracting the evidence below.
+
+### B-session failures fixed on the way to the passing hour
+
+The earlier session observations `B52`–`B58` exposed independent gameplay failures, fixed in small commits:
+
+- `157e78f` made composter interaction approach verified adjacent ground cells instead of pathing into the composter cell.
+- `b99bd0e` gathered timber when replacement pickaxes needed sticks, and skipped `night-smelt` while a short raw-iron order was active so collected raw iron stayed as order progress instead of being smelted to ingots.
+- `08d0235` and `1eb7abe` made `ensureSticks` and the first wooden-pickaxe path craft from a single plank species and gather timber when none was carried.
+- `b12cc49` (later tightened in `270ac9c`) moved meal consumption to the first hunger drop; the first attempt used `<19`, which still waited for hunger 18, and `270ac9c` changed the threshold to `<20` so a meal is consumed at the first lost hunger point. `270ac9c` also enabled sprint on ordinary travel walks so natural Minecraft exhaustion produces a hunger drop within the hour instead of leaving a healthy walking/mining bot at food 20 forever.
+- `649ccb1` persisted staircase floor supports (`mineFloors`) and protected them from later staircases; `B57` had collapsed its own exit staircase by cutting the floor cells of the earlier staircase, producing `path noPath`. The same commit stopped field-bench selection from choosing the bot's own standing cell.
+- `c8e2228` waits for site chunks before leveling and makes `levelGround` fail site preparation when grown leaves remain or the plot is unloaded. `B58` had claimed a site while canopy leaves were still present in unloaded cells, then failed `site obstructed`.
+- `a7b6b1c` fixed the `B59` zombie-death trap: risk-memory filtering was applied to `proveMineExit`/`leaveBlockedMine`, so the only stair step back up (the zombie site) produced `path noPath`; risk filtering now applies only to production `mineStep`, exit proof/escape use unfiltered movements and a path acceptance that checks dry reachable movement rather than risk memory, and `maintain` returns the bot to base when it is deep or far away.
+- `B60` ended in an infrastructure blocker, not a gameplay failure: the Java server reported `java.io.IOException: Disk quota exceeded` writing a chunk (`Failed to store chunk [-12, 12]`). Disposable `/tmp` lab directories were cleaned and the hour rerun.
+- `B61` completed home, bed/respawn, chat, farm harvest/replant/bake and 5/3 raw iron with safe return, but `food` stayed 20 and no meal was consumed; that confirmed the `<19` off-by-one. `B62` used `270ac9c` and passed.
+
+### Passing survival hour — `B62`
+
+Command (fresh seed-1567 normal-difficulty world, no subject teleport/stocked inventory/time/growth/damage injection):
+
+```sh
+NATURAL_SCENARIO=survival NATURAL_TIMEOUT=5400 NATURAL_METRICS_INTERVAL=60 bash lab/natural-check
+```
+
+Result: exit code **0**, final marker `NATURAL_SURVIVAL_OK`, log `/tmp/natural-survival-b62.log`, `NATURAL_RESULT` fields:
+
+- `scenario:"survival"`, `seed:1567`, `minecraftVersion:"26.1"`, `provider:"module fixture"`, `budgetSeconds:5400`, `targetSeconds:3600`, `connectedSeconds:3600`, `connectedMs:3600490`, `sameRunnerProcess:true`, `sameConnection:true`, `stopReason:"verified-window"`, `outstanding:[]`.
+- Safety/injection flags: `subjectTeleportUsed:false`, `injectedDamage:false`, `assistedScoutUsed:false`, `timeChanges:[]`, `gameplayConsoleCommands:[]`, `spawnPosition:[3,111,42]`, `zoneSource:"fresh privateWorld profile from observed spawn"`.
+- Home: claimed true, job done, **143/143 blocks**, respawn true, respawn ack true, bed recorded true, world verified, site base `[59,72,94]`, marker `[57,72,96]`, wood `oak`, survey chosen matches site, dimension overworld; strict static checks (survey/claim/permanent/door/bed/scaffold/respawn flag/ack/bed binding) passed. `home.strict.blockers` contained only `respawn-probe-pending` because the natural-hour scenario deliberately does not run the controlled kill probe; the separate strict A run retains the verified probe evidence.
+- Food: harvest observed, replant observed, bake observed; confirmed meals `mutton 15->17`, `apple 17->20`, `apple 16->20`, `bread 19->20` (all with item-count decrease); surplus at end `breadCarried:3` (observer saw 4 wheat plots/4 farmland); `reserveThroughTrip` recorded (`bread:1,totalFood:4,minDuringTrip:0,end:1`).
+- Mining: task observed true (`collect raw_iron`, target 3), initial stock zero, measured final stock raw_iron 3, `receiptObserved:true` for `Verified completion: 3/3 raw_iron`, `totalEquivalent:3`, `picked:3`, `converted:0`, `stored:0`, `safeReturn:true` at `returnPosition:[68,72,100]` after the receipt.
+- Resume: synthetic owner chat sent, `replies:1`, same task/work identity after chat, `progressAfterChat:true`, `newResultAfterReply:true`; milestone `farm: Verified completion: Harvested 1, replanted 1, baked 0, skipped 0, stored 0` on baseline work `work:farm:1798425266665`.
+- Survival: health low `2`, food low `15`, final health/food `20/20`; **1 natural death** (zombie encounter in the mine, no injected damage), `deaths:1`, `deathsRecovered:0` (grave recovery attempts logged `path noPath`/`path timeout`), mission nevertheless resumed after respawn and completed 3/3 raw iron plus the farm cycle; `warpReasons:[]`, `failedPaths:49`, `noProgressMs:25493`, `longestNoProgressMs:25493`, `reportedWaitMs:641750`, `idleWithoutWorkMs:259456`.
+
+### Remaining B/C/D/E verification at the passing revision
+
+- `bash lab/workshop-check --only --work-dispatch` -> exit **0**: `FARM_CHECKPOINT 2 18`, `FARM_DISPATCH_OK 20 8 6`, `WORK_DISPATCH_OK 3`, `GRAVE_RECOVERY_OK 3 7`.
+- `bash lab/workshop-check --only --field-smelt` -> exit **0**: `FIELD_PLACED` bench/furnace, `FIELD_SMELT_START`, `FIELD_SMELT_LOADED`, waited while furnace ran, `FIELD_SMELT_DONE iron_ingot 1 left 0`, `FIELD_CRAFT iron_shovel`, `FIELD_SMELT_OK 34 -40`. The synthetic sealed-chamber fixture in `test/workshop-lab.ts` was given a two-step exit stair and matching base/marker (`7e96507`) so the production mine-exit safety proof can verify a real exit without weakening it.
+- `bash lab/workshop-check --only --order` -> exit **0**: `ORDER_OK 3/3 raw_iron` (2 iron ores cut, 3 raw iron carried, order complete).
+- `bash lab/workshop-check --only --order-bootstrap` -> exit **0**: `ORDER_RETURN_OK`, carried `raw_iron:3`, crafted `stone_pickaxe:1`, wooden pickaxe retained.
+- `bash lab/workshop-check --only --mixed-composter` -> exit **0**: `MIXED_COMPOSTER_OK 4,-42,-1 seven wooden slabs consumed`.
+- `bash lab/workshop-check --only --planner-recovery` -> exit **0**: `PLANNER_FAILURE transport`, `PLANNER_FAILURE timeout`, `PLANNER_FAILURE malformed`, `PLANNER_COMPLETION_REJECTED_OK`, `PLANNER_RECOVERY_OK 3`, `PLANNER_STALE_HALT_OK`, `PLANNER_RESUME_SCHEDULE_OK`.
+- `bash lab/workshop-check --only --house-navigation` -> exit **0**: `OPEN_PASSAGE_OK`, `LADDER_OK` (rerun after sprint/movement changes).
+- Second seed: `NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=1 NATURAL_SEED=42 NATURAL_TIMEOUT=420 bash lab/natural-check` -> exit **0**: `NATURAL_SITE_OK`, `NATURAL_RESULT` `stopReason:"verified-site"`, `outstanding:[]`, `connectedSeconds:112`, spawn `[-22,81,-8]`, chosen base `[-78,64,-32]`, marker `[-80,64,-30]`, wood `dark_oak`.
+- `LAB_TIMEOUT=300 bash lab/multi-bot-check` -> exit **0**: `MULTIBOT_OK`, 11/11 tasks, 92/92 cells verified, 0 duplicate placements, 0 foreign edits; both live `MULTIBOT_CHEST_FAILPOINT_OBSERVED` deliver and retrieve directions crossed process restart and resumed on the same worker; coordinator failover, knowledge confirm/deplete bounds and single-responder chat handoff also passed.
+- `npm run check` passed; `npm test` **681/681** passed (`/tmp/npm-test-final.log`).
+
+### Closure audit against the original reliability plan and mission table
+
+| Plan/milestone item | State at this revision | Evidence / remaining open work |
+| --- | --- | --- |
+| 0. Baseline and branch | Complete for this pass | Baseline was recorded earlier at `a53c228` then `536c4d9`; branch `feat/reliability-plan`, Node 26.13.1, Java 27.0.1.1, MC 26.1; final typecheck/tests rerun above. |
+| A. Strict starter cabin | Complete | Earlier strict seed-1567 run with controlled scaffold restart, 143/143, door/bed/scaffold, respawn ack and controlled respawn probe (`NATURAL_STRICT_OK`) remains valid; B62 independently re-verified the static strict home geometry/door/bed/claim/ledger in a fresh natural hour. |
+| B1 separate world rules | Complete | B62 `NATURAL_RESULT` flags and fresh private profile confirm normal difficulty, natural seed 1567, no teleport/stock/time/growth/damage/console commands; second seed 42 site-only passed. |
+| B2 ordinary main entry point | Complete | `src/main.ts run survival` with vanilla adapter, homestead mode, chat, deterministic module provider; `sendLive(__state)` observations recorded. |
+| B3 uninterrupted hour | **Complete** | B62 `NATURAL_SURVIVAL_OK` with 3600 connected seconds, all acceptance outcomes, natural death/respawn and mission resumption; see fields above. |
+| B4 controlled interruptions | Complete for prepared cases; separate natural restart limited | `--work-dispatch` farm restart/iron/gold death recovery exit 0, `--planner-recovery` exit 0, chat reply + same-work progress verified in B62; multi-bot process failures pass. A separate fresh natural survival restart at a durable work checkpoint was not added beyond the assisted `NATURAL_RESTART_AT=scaffold` path and B62's natural death/respawn; record as not exercised rather than claimed. |
+| C. Provider outage | Complete | `--planner-recovery` fixture passed at latest revision with transport/timeout/malformed failures, rejected unrelated receipt, stale-plan halt guard, valid resume schedule and goal-specific 3/3 iron receipt; existing `--work-dispatch` unchanged and passed. |
+| D1 benchmark gate | Complete from earlier evidence | Typed required-case exit gating and unit tests recorded earlier; `lab/reuse-check` 5/5 required cases passed on Java 26.1. Not rerun after unrelated survival changes; no benchmark code changed in this continuation. |
+| D2 CI entry points | Complete locally; remote workflow pending | `.github/workflows/java-labs.yml`, `lab/java-labs-ci` modes and `lab/README.md` are present and syntax-checked earlier; long scenarios were exercised directly (`strict` earlier, B62 survival hour, multi-bot now). No remote self-hosted workflow run has been observed and none is claimed. |
+| E1 executor reuse | Complete from earlier evidence | Trace table and shared chest transfer helpers are in this report; solo runner/workshop labs and multi-bot lab pass at latest revision. |
+| E2 partial chest recovery | Complete | `lab/multi-bot-check` at latest revision observed live partial delivery and retrieval failpoints, same-worker resume, ledger/stock/hold reconciliation and 0 further changes; focused `team.test.ts` checkpoint regressions pass in 681/681 suite. |
+| Mission 1 Survey/resources | Partial; unassisted natural part complete this pass | Natural seed-1567 site verified in hour, second seed 42 site-only passed; Amata-compatible live onboarding/travel fixture remains open. |
+| Mission 2 Original design | Partial | Generated styles/preview/blueprint and earlier prepared-material cottage verification remain; full natural-resource blueprint continuation not rerun in this pass. |
+| Mission 3 Construction/access | Partial | Starter cabin strictly verified including restart and B62 fresh natural hour; full permanent non-starter house from gathered natural materials remains open. |
+| Mission 4 Attention/movement/defense/chat | Partial | Natural death/respawn, chat reply and same-task progress, sprint travel, night shelter, and station/guard/reflex fixtures exist; complete ranged/creeper/water interruption latency metrics and model-backed chat remain open. |
+| Mission 5 Item/death recovery | Partial | Natural death recovery resumed mission and work-dispatch grave assertions passed; live water-death/moving-drop/full-inventory scenarios remain open; B62 grave recovery itself hit path failures (`deathsRecovered:0`). |
+| Mission 6 Crafting/acquisition | Partial | `--order`, `--order-bootstrap`, `--field-smelt`, `--mixed-composter`, and earlier `station-check` pass; arbitrary multistage owner-requested item from a real provider remains open. |
+| Mission 7 Renewable farms | Partial | Natural wheat harvest/replant/bake/consume cycle verified in B62; unaccelerated second food source and sapling/wood replenishment live cycle remain open. |
+| Mission 8 Multi-bot | Partial | Latest `MULTIBOT_OK` verifies shared build, chest handoff/checkpoint recovery, failover, knowledge/chat; direct member-to-member drops/trades, atomic exchange/loan, model-backed chat and legacy migration remain open. |
+
+No known defect remains in the requested reliability plan gates (A, B hour, C, D local entry points, E2 live recovery). Open items are explicitly listed above rather than claimed complete: remote self-hosted workflow execution, a fresh natural separate restart checkpoint, the unexercised mission-table live scenarios, and model-provider-backed planning claims. Final merge/push is left for the requested `main` integration step after this report commit.
