@@ -11696,15 +11696,20 @@ export async function workshop(
           )
             action = "store";
         }
+        const lightResourceAvailable =
+          (s.count("coal") > 0 || s.count("charcoal") > 0) &&
+          (s.count("stick") > 0 || anyPlanks() >= 2 || anyLogs() > 0);
         if (action === "finish" && order) {
           action = order.item === "diamond" ? "deep" : "mine";
           if (!picks) action = "spare";
-          else if (s.count("torch") < (action === "deep" ? 8 : 4)) action = "lights";
+          else if (s.count("torch") < (action === "deep" ? 8 : 4) &&
+              lightResourceAvailable) action = "lights";
         }
         if (action === "finish" && originalPlan) {
           action = collectingStone ? "mine" : "rebuild";
           if (collectingStone && !picks) action = "spare";
-          if (collectingStone && s.count("torch") < 4) action = "lights";
+          if (collectingStone && s.count("torch") < 4 &&
+              lightResourceAvailable) action = "lights";
         }
         if (mode === "auto" && !urgentGear && !state.diamondOre) {
           if (
