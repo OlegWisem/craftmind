@@ -3726,7 +3726,8 @@ export async function workshop(
   );
   const mineExitGoal = new pf.goals.GoalNear(...state.site.marker, 5);
   const validMineExit = (path: readonly pf.Move[]) =>
-    (path.at(-1)?.y ?? -Infinity) >= base.y - 7 && dryPath(path) && safeRelocation(path);
+    path.length > 0 && path.length < 600 &&
+    (path.at(-1)?.y ?? -Infinity) >= base.y - 7 && dryPath(path);
   async function proveMineExit(moves: pf.Movements) {
     const origin = b.entity.position.clone();
     for (const { result } of b.pathfinder.getPathFromTo(moves, origin, mineExitGoal, {
@@ -3804,11 +3805,12 @@ export async function workshop(
     if (!s.threat()) await home.greet?.();
     s.check();
     if (atMineDepth() && blockedMineArea(b.entity.position)) return true;
-    // Restrict only production paths. Defense must remain free to flee.
+    // Restrict only production paths. Defense and escaping a blocked mine
+    // must remain free to move through remembered danger zones.
     const moves = b.pathfinder.movements;
     const neighbors = moves.getNeighbors;
-    moves.getNeighbors = (from) =>
-      neighbors.call(moves, from).filter((to) => risk.canStep(from, to));
+    const restoreMoves = () => { moves.getNeighbors = neighbors; };
+    restoreMoves();
     try {
       if (!priorityOnly && atMineDepth() && (state.mineTrip || (order?.amount ?? 0) >= 8) &&
           (!exitProof || exitProof.until <= Date.now() ||
@@ -3819,11 +3821,18 @@ export async function workshop(
         }
         exitProof = { at: b.entity.position.clone(), until: Date.now() + 45000 };
       }
-      const exhausted = await mineStep(
-        state.diamondOre && !diamondPick() ? "iron" : tier,
-        explore,
-        priorityOnly,
-      );
+      moves.getNeighbors = (from) =>
+        neighbors.call(moves, from).filter((to) => risk.canStep(from, to));
+      let exhausted: boolean;
+      try {
+        exhausted = await mineStep(
+          state.diamondOre && !diamondPick() ? "iron" : tier,
+          explore,
+          priorityOnly,
+        );
+      } finally {
+        restoreMoves();
+      }
       if (exhausted && !explore && !priorityOnly && atMineDepth() && Date.now() + 4000 < deadline)
         return !(await leaveBlockedMine());
       return exhausted;
@@ -3835,7 +3844,7 @@ export async function workshop(
       // Re-evaluate the order, inventory and threats before continuing.
       return false;
     } finally {
-      moves.getNeighbors = neighbors;
+      restoreMoves();
     }
   }
   async function mineStep(
@@ -10823,6 +10832,18 @@ export async function workshop(
             action = home.activity = "farm-return";
             await home.returnHome(state, "return to requested farm work");
             continue;
+          }
+          if (mode === "maintain" && !s.threat() && b.health >= 14 &&
+              (deep || b.entity.position.distanceTo(base) > 18) &&
+              Date.now() >= (journey.delays.get("maintain-return") ?? 0)) {
+            try {
+              await home.returnHome(state, "return for maintenance");
+              journey.delays.delete("maintain-return");
+              continue;
+            } catch (error) {
+              journey.delays.set("maintain-return", Date.now() + 30000);
+              record("blocked", "maintain-return", failureDetail(error));
+            }
           }
           if (mode === "farm" && atBase && !state.farmPass &&
               b.health >= 14 && b.food >= 10 && !dusk(b.time.timeOfDay) &&
