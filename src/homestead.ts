@@ -1722,6 +1722,7 @@ export class HomesteadBot {
               timeoutMs,
               searchMs,
               lease,
+              sprint: true,
               log: (...args) => console.log("WALK", ...args),
             });
             break;
@@ -2288,7 +2289,7 @@ export class HomesteadBot {
             console.log("STARTER_WEAPON_SKIP", String(error).slice(0, 140));
           }
         }
-        if (((b.health < 18 && b.food < 20) || b.food < 19) && (await sk.eat()))
+        if (((b.health < 18 && b.food < 20) || b.food < 20) && (await sk.eat()))
           continue;
         this.activity = "build";
         if (!sk.threat()) await this.greet?.();

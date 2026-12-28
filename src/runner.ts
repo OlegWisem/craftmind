@@ -1036,7 +1036,7 @@ export async function runProfile(profile: Profile) {
         if (!watch.ok()) {
           await watch.resolve();
         } else if (active()) {
-          if (b.food < 19) await skills.eat();
+          if (b.food < 20) await skills.eat();
           await home.greet?.();
         }
       } catch (failure) {
@@ -1667,7 +1667,7 @@ export async function runProfile(profile: Profile) {
         const prev = executor.guard;
         executor.guard = () => prev() && watch.ok();
         try {
-          if (b.food < 19) await executor.eat();
+          if (b.food < 20) await executor.eat();
           if (watch.ok()) await home.greet?.();
           const before = JSON.stringify([
             inventory(b),

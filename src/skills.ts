@@ -776,6 +776,7 @@ export class Skills {
         searchMs,
         lease,
         signal: lease?.signal,
+        sprint: true,
         log: (...args) => console.log("WALK", ...args),
       });
       this.check();

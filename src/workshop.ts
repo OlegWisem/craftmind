@@ -10777,7 +10777,7 @@ export async function workshop(
         if (
           (b.food < 14 ||
             (b.health < 19 && b.food < 20) ||
-            (b.health >= 19 && b.food < 19)) &&
+            (b.health >= 19 && b.food < 20)) &&
           !!selectFood(b)
         )
           await s.eat();
