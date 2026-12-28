@@ -3364,10 +3364,10 @@ export async function workshop(
         }
         const collected = s.count(logName) - beforeLogs;
         console.log("TREE_DONE", xyz(anchor), species, harvested, missed);
-        if (collected >= harvested) return;
-        if (harvested)
+        if (harvested === 0) throw Error("no logs harvested");
+        if (collected < harvested)
           throw Error(`log drops not collected (${collected}/${harvested})`);
-        throw Error("no logs harvested");
+        return;
       } catch (error) {
         s.check();
         lastError = error;
