@@ -555,8 +555,10 @@ try {
     console.log("DIAMOND_GEAR_OK");
   } else if (process.argv.includes("--field-smelt")) {
     const old = home.load();
-    const base: [number, number, number] = [0, -25, 0];
-    const marker: [number, number, number] = [-2, -25, 2];
+    // Keep the field station deep (base.y - 7 > feet) while opening a short
+    // two-step exit route so the mine-exit proof can confirm a way out.
+    const base: [number, number, number] = [0, -31, 0];
+    const marker: [number, number, number] = [23, -34, -4];
     old.site.base = base;
     old.site.marker = marker;
     old.job.goal = "Starter cabin";
@@ -587,6 +589,9 @@ try {
         "time set noon",
         "fill 11 -43 -8 26 -35 6 stone",
         "fill 14 -40 -5 23 -39 3 air",
+        "setblock 22 -40 -4 stone",
+        "setblock 23 -39 -4 stone",
+        "fill 20 -38 -5 23 -36 -2 air",
         "setblock 17 -40 -2 iron_ore",
         "setblock 19 -40 -3 iron_ore",
         "setblock 21 -40 1 iron_ore",
