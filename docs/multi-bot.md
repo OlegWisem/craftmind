@@ -228,6 +228,28 @@ the shared ledger. `status()` reports `stock`, `holds`, and `free = stock -
 holds`; all completion/reconciliation paths verify the invariant that stock
 never goes below holds and never goes negative.
 
+### Recovering a chest task
+
+A live `deliver` or `retrieve` task records its direction, registered chest,
+worker, exact stack identity, target quantity and the opening chest and
+carried counts before moving items. One window lease covers observation,
+moves and close. Carried counts come from the player slots in the open window.
+
+After an interrupted move, the task enters `review` with its original holds.
+The original eligible worker can claim a fresh token with `resumeChestTask`.
+The worker checks both counts in the registered chest session. Delivery
+requires the chest increase to equal the decrease in carried items. Retrieval
+requires the inverse. Matching deltas within the target authorize only the
+remaining movement. A fully moved quantity can complete without another
+transfer. Verified completion posts the stock ledger once and releases holds.
+
+A mismatch or regressed movement count sets `checkpointBlocked`, keeps the
+holds and stops automatic resume. Inspect the task status and its checkpoint
+to diagnose the discrepancy. Generic reassign
+and reconcile operations reject tasks with chest checkpoints. Older tasks
+without checkpoints follow the legacy review path and need their own
+physical evidence.
+
 ## Standalone reservations and transactional transfers
 
 `reserveStock(identity, items, { ttlMs?, reason? })` atomically holds a
@@ -575,7 +597,7 @@ processes (`LabMiner`, `LabBuilder`, `LabHelper`) plus an external owner
 client (`LabOwner`). It uses deterministic reply text rather than a live model
 provider.
 
-Observed on the current revision:
+Observed in the recorded Java 26.1 run and summarized in the [verification report](development/result.md#independent-reliability-review--2026-12-28).
 
 - **Shared plan and construction:** one plan with 10 original waystation tasks
   plus the scout task; 11/11 tasks completed. 92/92 permanent blueprint cells
@@ -583,11 +605,11 @@ Observed on the current revision:
   volume, no leftover temporary scaffolds. Sections and permanent access steps
   are cell-locked; completion evidence records exact placed vs already-present
   cell counts.
-- **Supply chain and accounting:** gather 3 cobblestone -> deliver to the
-  registered `depot` chest -> retrieve by the builder, with exact chest and
-  carried inventory deltas. Ledger stock went `{cobblestone:3}` on delivery
-  and returned to `{}` after retrieval; holds were empty; physical chest
-  cobblestone was 0 after completion.
+- **Supply chain and accounting.** Gather three dirt, deliver to the
+  registered depot and retrieve by the builder. Both delivery and retrieval
+  killed the worker after one unit moved. Each original worker restarted and
+  moved the remaining two units. The ledger, holds and physical chest ended
+  empty, with three dirt verified in the recipient's inventory.
 - **Worker kill, coordinator failover and resume:** the lab failpoint kills
   `LabHelper` (the preferred coordinator) after the first verified placement
   of `build-floor`. Heartbeat timeout quarantines the running task; the
@@ -612,9 +634,9 @@ Observed on the current revision:
   within a bounded wall-clock budget and has a multi-process regression test
   in `test/team.test.ts`.
 
-Focused tests: `node --test --test-isolation=none test/team.test.ts` (29
-tests including three real SQLite processes), `test/multi-bot-lab.ts` via the
-lab, `npm run check`, and full `npm test` (see `docs/development/result.md`).
+Run `node --test --test-isolation=none test/team.test.ts test/chest-transfer.test.ts`
+for the focused SQLite, checkpoint and transfer regressions. Use
+`bash lab/java-labs-ci team` to run the real-client fixture and record its summary.
 
 ## Limits and failure modes
 
@@ -632,11 +654,10 @@ lab, `npm run check`, and full `npm test` (see `docs/development/result.md`).
   In production use one NTP-synchronized wall clock across member processes;
   deterministic tests inject a shared clock.
 - Crash after a physical move but before confirm/expiry: expiry moves the
-  transfer to `review` and retains holds/locks; provider must reconcile with
-  an observed receipt. Never release/reuse a quarantined reservation without
-  reconciliation. Coordinator auto-recovery is deliberately limited to
-  idempotent build/repair tasks; delivery/retrieval/transfer review requires
-  physical reconciliation.
+  transfer to `review` and retains holds and locks. Checkpointed chest tasks
+  can resume on the original worker after physical verification. Standalone
+  transfers require a reconciled receipt. The coordinator can reassign
+  idempotent build and repair tasks.
 - Full inventory/destination capacity failures: retryable `failTransfer`
   keeps the intent and its reservation; non-retryable failure releases it.
   A zero-movement receipt is required when reporting a retryable failure with
@@ -685,7 +706,6 @@ lab, `npm run check`, and full `npm test` (see `docs/development/result.md`).
   profile/runner (`src/runner.ts`) team-mode integration and migration of
   legacy `village*.ts` state are not implemented; teams run through
   `team-agent.ts` without disturbing solo profiles.
-- Coordinator recovery intentionally leaves non-idempotent task kinds in
-  review for operator/verified reconciliation; richer task-specific physical
-  reconciliation (for example an interrupted chest retrieval with partial
-  stacks) remains an extension.
+- Mismatched chest checkpoints remain in review with their holds. An operator
+  reconciliation workflow for blocked checkpoints and pre-checkpoint state
+  migration remain open.

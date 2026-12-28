@@ -30,6 +30,6 @@ Furnaces reward preparation: one fuel item burns for several smelts, so batch si
 ## Safety and recovery
 
 - Place furnaces away from flammable blocks, water hazards and the only exit.
-- If the server interrupts smelting, reopen the furnace and inspect actual slot contents rather than assuming lost or completed work.
+- If smelting is interrupted, reopen the furnace and reconcile actual input, fuel and output. A field batch needs a verified furnace load and a dry exit. Count the resulting ingots only after pickup is confirmed.
 - Keep raw ore and finished ingots separate in storage so later crafting plans read real stock.
 - Remember that raw iron and raw gold need the appropriate pickaxe tier before smelting can even begin.

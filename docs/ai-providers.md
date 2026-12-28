@@ -32,7 +32,9 @@ The executable receives the prompt via stdin and the model identifier via `CRAFT
 
 Export an asynchronous default function accepting `{ prompt, model, signal }`. Return `{ message: string, usage?: { input_tokens, cached_input_tokens, output_tokens } }`. See [the example module](../examples/provider.mjs). A module can call any SDK or API or execute a local inference runtime. Keep private adapters under `profiles/` if they contain user-specific settings.
 
-The planner validates structured JSON before dispatching actions. A backend must follow the provided schema. A bad response is treated as an observed planning failure, and the runner retries within its error budget. The persona and mission are supplied as context. Player chat cannot introduce new gameplay commands.
+The planner validates structured JSON before dispatch. The selected provider receives persona and mission context. Player chat supplies conversation data only. Transport failures, timeouts and invalid responses trigger retry backoff. Safe maintenance and eligible saved tasks can continue during the outage. Recognized local orders and eligible configured projects also have local planning paths.
+
+`status` exposes planner state and retry timing. A response must still match the active goal and control lease before it can schedule work at a safe checkpoint. The prepared `--planner-recovery` fixture injects transport failure, timeout, malformed output and a stale response after halt, then verifies a new valid plan. [Lab guide](../lab/README.md)
 
 ## Call limit
 

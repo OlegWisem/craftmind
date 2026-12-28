@@ -10,6 +10,15 @@ Clone the repository and give your coding agent (Codex, Claude Code, OpenCode, o
 
 [AGENTS.md](AGENTS.md) describes the setup conversation, profile creation, operation, and contribution workflow. The assistant and the in-game planning model can be completely different models.
 
+## What CraftMind can do
+
+- Start a homestead from spawn, survey authorized land, build a starter cabin and bind respawn to its bed.
+- Retain farm passes, mining quotas and construction checkpoints across interruptions. Continue local survival and eligible saved work while the planning provider backs off.
+- Generate permanent house designs or execute a configured blueprint, with material accounting, owned temporary access and strict block checks. [Building guide](docs/building.md)
+- Run a separate team of Mineflayer clients with shared work, knowledge, chest handoffs and a single responder for addressed team chat. [Multi-bot guide](docs/multi-bot.md)
+
+On Java 26.1, the isolated labs verified a 143-block starter cabin and a separate normal-difficulty hour with a deterministic provider. The hour included wheat harvest, bread consumption, a three-iron haul and a safe return. The team lab verified an 11-task shared build and chest transfers resumed across worker restarts. The [verification report](docs/development/result.md#independent-reliability-review--2026-12-28) records the remaining gaps.
+
 ## Autonomous contribution mission
 
 Open Claude Code or another coding agent in your own CraftMind checkout and paste this prompt:
@@ -18,7 +27,7 @@ Open Claude Code or another coding agent in your own CraftMind checkout and past
 Complete the development mission in docs/development/mission.md autonomously. Follow its research and acceptance criteria, use subagents as needed, implement and test the changes, fix failures, and commit the results and report. Do not ask questions.
 ```
 
-The [development mission](docs/development/mission.md) covers resource-aware medieval house design, planned construction and scaffolding, movement and continuous defense/chat, item and death recovery, general crafting/resource acquisition, and renewable farms. The agent starts from [historical field notes](docs/development/field-notes.md) and [research references](docs/development/research.md), implements and tests the changes in an isolated local Minecraft world, and commits the results. For a non-interactive CLI invocation, see the [contribution workflow](CONTRIBUTING.md#autonomous-agent-contribution).
+The [development mission](docs/development/mission.md) starts with completion evidence and a fresh-world restart case, followed by the remaining permanent construction, resource and team scenarios. See the [contribution workflow](CONTRIBUTING.md#autonomous-agent-contribution) for a non-interactive invocation.
 
 ## Quick start
 
@@ -40,11 +49,11 @@ Run the following commands in another terminal while the bot is connected:
 npm start -- status rowan
 npm start -- halt rowan
 npm start -- resume rowan
-npm start -- task rowan "Gather 32 oak logs and make a chest"
+npm start -- task rowan "collect 32 oak_log"
 npm start -- stop rowan
 ```
 
-`halt` interrupts gameplay without disconnecting. `task` replaces a completed or paused mission once the current action has stopped. `stop` ends the connection. A stopped player can resume its saved mission with `run`.
+`halt` interrupts gameplay without disconnecting. `task` replaces a completed or paused mission once the current action has stopped. `stop` ends the connection. A stopped player can resume its saved mission with `run`. `status` shows observed inventory, current or suspended work, recent receipts and planner state. For a bounded item order, use `collect <count> <item_id>` or `craft <count> <item_id>`. Submit compound requests one completed order at a time until compound completion is verified.
 
 ## Gameplay modes
 

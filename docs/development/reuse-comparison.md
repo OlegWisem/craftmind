@@ -1,6 +1,6 @@
 # Local-world reuse comparison — 2026-12-25
 
-This pass followed [`reuse-plan.md`](reuse-plan.md): first compare CraftMind's hand-written primitives with the existing Mineflayer plugins in a disposable local Java world, then keep or adopt implementation ideas only where CraftMind was slower or less reliable. No public server or player state was used.
+This historical comparison exercised CraftMind and Mineflayer plugins in a disposable local Java world. The [current verification report](result.md#independent-reliability-review--2026-12-28) follows the later reliability work.
 
 ## Reproduction
 
@@ -43,7 +43,7 @@ Times are wall-clock milliseconds for the complete operation, including movement
 
 ## Second pass — full reimplementation waves (2026-12-25)
 
-The remaining reuse-plan blocks were implemented behind adapters and deterministic receipts:
+This pass added the following adapters and verified operations.
 
 - **Collection/timber/ore/survival:** `Skills.collectMany`, safe drop stands and moving-drop matching, connected/2×2/branching log clusters with inventory-room checks and all-drop collection, `routeOre` support for `stone`/predicates/exact names, and quarry pickaxe-tier validation with actual ore drops. Tests cover partial drop failure and hazardous stands.
 - **Recipes/acquisition:** `src/recipes.ts` builds a versioned catalog from `minecraft-data` + `prismarine-recipe` (all 1,684 raw 26.1 crafting rows grouped into patterns, mixed/tagged plank alternatives, batch rounding, partial stock, reversible conversions, explicit smelting/fuel map and typed errors). `Skills.craft/smelt` use it for missing prerequisites/recipes and `recipesAll` fallback; `brain.ts` validates arbitrary registry items and exposes compact recipe summaries; `house-production.ts` keeps accent woods and deepslate tile recipes.
@@ -85,4 +85,4 @@ Final checks for this pass: `npm run check`; `npm test` **511/511**; `bash lab/r
 
 Follow-up `6e25f7a` fixed a real natural-run crash: cyclic dye/recolor recipes (white bed/wool <-> black/blue variants) could recurse through Mineflayer recipe heuristics until `RangeError: Maximum call stack size exceeded`. `Skills.craft` now follows the planner's concrete ingredient chain first, keeps a per-chain recursion guard with typed `recipe_cycle`, and has a regression test; the natural lab now runs peaceful with natural passive animals allowed. Final check/test count is **615/615**.
 
-Verification for this pass is recorded in `docs/development/result.md` and `docs/multi-bot.md`. Natural-world evidence: the 1200-second unaccelerated seed-1567 run reached 143/143 starter-cabin permanent blocks with 0 deaths and health/food 20, but timed out while 10 owned scaffold blocks remained and door/bed/respawn/renewable food cycle were unfinished (see result.md). Still open: full unaccelerated strict completion, explicit live transfer/drop/trade adapter for multi-bot exchange beyond chest task flow, model-backed multi-party chat generation, loan settlement and legacy village migration.
+Verification for this pass is recorded in `docs/development/result.md` and `docs/multi-bot.md`. Natural-world evidence: the 1200-second unaccelerated seed-1567 run reached 143/143 starter-cabin permanent blocks with 0 deaths and health/food 20, but timed out while 10 owned scaffold blocks remained and door/bed/respawn/renewable food cycle were unfinished (see result.md). Later strict cabin, natural survival-hour and team chest restart results are recorded in the [verification report](result.md#independent-reliability-review--2026-12-28). The [development mission](mission.md) tracks the remaining scenarios.

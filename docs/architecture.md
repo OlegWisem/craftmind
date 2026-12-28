@@ -13,6 +13,8 @@ flowchart TD
   Home --> Server
   Server --> State[Observed game state and journals]
   State --> Mission
+  State --> Evidence[Goal completion checks]
+  Evidence --> Runner
   Owner --> Control[Local control commands]
   Control --> Runner
 ```
@@ -36,8 +38,12 @@ State is generated in `state/<profile>/`. The mission SQLite database saves task
 
 Farm passes save their remaining plots and the harvest, bake, and pantry phases. Mining orders retain an absolute inventory target. Autonomous mining trips use the combined deficit of upcoming equipment or construction work, and record actual ore yield and the reason a trip ends. Only a verified field-furnace load counts toward the working inventory balance, and the trip remains active while that batch needs collecting.
 
-After an interrupted action, compare actual blocks or inventory against the saved operation before continuing. Completed construction uses a strict block-state check. Model claims of goal completion should be reviewed against the observed outcomes for the requested goal. The runner keeps local control available even after a mission completes or is blocked.
+After an interruption the executor reconciles recorded intent against current blocks or inventory. The homestead saves bed placement intent, bed position and respawn confirmation separately. Construction checks required block states and owned scaffolds. Surviving an encounter and recovering dropped gear are independent observations in the death journal.
+
+The runner keeps valid saved work through a planner failure and accepts a fresh plan at a safe checkpoint. Model calls carry a control lease and a goal snapshot. Invalid, stale or aborted responses leave execution with the local runner. `completion.ts` checks action, item and quantity for recognized single-item goals and requires a construction result for build goals. Free-form and compound goals have incomplete receipt correlation. See [the verified cases and gaps](development/result.md#independent-reliability-review--2026-12-28).
+
+`chest-transfer.ts` supplies item identity, capacity and two-sided inventory delta checks for solo withdrawal and team delivery/retrieval. Solo pantry state lives with the profile. Team chest tasks persist their opening counts and reservations in `team.db`; the original worker can reconcile a partial move under a fresh token. [Team recovery](multi-bot.md#recovering-a-chest-task)
 
 ## Verification boundaries
 
-Unit tests exercise path rules, mission and chat validation, recipe accounting, building states, interrupted transactions, mining yield, safety decisions, verified skills/stations/water/farming, and multi-bot coordination. Local simulation and live-client labs exercise real Minecraft mechanics separately, including paired plugin comparisons (`lab/reuse-check`), located station windows (`lab/station-check`), natural-generation homestead smoke/long runs (`lab/natural-check`) and three-client team collaboration (`lab/multi-bot-check`). A multiplayer server can have different permissions, plugin menus, and world generation; use a compatible adapter and verify behavior in that environment.
+Unit tests exercise path rules, mission and chat validation, recipe accounting, building states, interrupted transactions, mining yield, safety decisions, verified skills/stations/water/farming, and multi-bot coordination. The Java 26.1 labs cover station windows, paired plugin comparisons, assisted cabin verification, a separate normal-difficulty survival hour, and three-client team collaboration. A deterministic provider exercises the real runner and game mechanics. A real-provider run is a separate acceptance case. Multiplayer servers can have different permissions, plugin menus and world generation. Verify each supported combination with its adapter. [Lab commands and prerequisites](../lab/README.md)

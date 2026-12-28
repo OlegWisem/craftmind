@@ -13,7 +13,7 @@ related: [resource-progression, crafting-stations, safe-mining]
 Trees are the first renewable material source, but tall or crowded trees need care.
 
 - **Find a reachable trunk.** Prefer an exposed log with a dry, flat stand nearby. Check that the trunk is inside the authorized gathering zone and not a player-built structure.
-- **Clear leaves when needed.** On tall trees, break obstructing leaves first so the trunk is visible and reachable. Do not dig the block you are standing on.
+- **Clear leaves when needed.** Verify safe footing before cutting obstructing grown leaves or reachable branch logs. The bot can harvest a bounded branch in a connected canopy too large to fell in one operation. Protect claimed cabin logs and recheck drop access.
 - **Leave room for drops.** Confirm inventory space or a mergeable partial stack before cutting. A full inventory can leave drops on the ground where they may despawn or fall.
 - **Use the right tool.** An axe speeds up wood harvesting; damaging an axe on stone is wasteful. Keep one axe for wood and check its durability.
 - **Verify pickup.** Wait for falling drops to settle, walk to the item entity and confirm the log count increased. If a drop is stuck on a ledge, find a safe route to it rather than accepting a failed pickup.

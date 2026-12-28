@@ -13,7 +13,7 @@ Set `server.adapter` to `amata` only when connecting to Amata or a server known 
 | Inventory login challenge | Recognize the create, confirm, or login window using its localized title. The 16-item palette occupies slots 18–33. Generate a four-item sequence on explicitly requested registration, save it in the private profile, and select symbols by name after verifying the current menu. Never log the sequence. |
 | Land claim | Place a lapis ore claim marker on an authorized clear block. Validate a localized server acknowledgement before marking a claim confirmed. |
 | Return and retreat | Configurable `/home` and `/spawn` commands. Verify that `/home` lands near the saved marker. Vanilla walks back to its known home instead. |
-| Bed respawn | Some servers open a nine-slot menu from a bed; recognize the expected four icons and select the respawn entry. Confirm the system message. Vanilla activates the bed directly. |
+| Bed respawn | Some servers open a nine-slot menu from a bed; recognize the expected four icons and select the respawn entry. Confirm the system message. Vanilla walks to the bed, activates it directly, and can sleep when the world permits it. The homestead records bed placement and respawn acknowledgment separately so it can verify a resumed binding. |
 | Grave recovery | The grave plugin uses a text-display entity with the player's name above a chest. Match the exact owner and recheck the label and chest before opening. Only the bot's own recent grave is recovered automatically. |
 | Dialogs | `amata-dialog.ts` handles Minecraft custom-click dialog packets for compatible server menus. Other servers can use the same dialog abstraction with their own supported action IDs. |
 | Chat | The routing layer recognizes vanilla and the localized Amata/web channels, handles clan prefixes and multi-part messages, and passes context to the configured AI. Russian patterns are locale-specific protocol data. |
@@ -22,6 +22,10 @@ Set `server.adapter` to `amata` only when connecting to Amata or a server known 
 | Native protocol | The adapter contains the 26.3 teleport, attribute and input packet corrections from the original client experiment. The pinned npm client is verified on 26.1. For 26.3, use a compatible client and pathfinder implementation if needed. |
 
 Amata's initial server onboarding, resource-pack acceptance, and player selection are server-specific. `register: true` requests fresh GUI registration. `acceptResourcePack: true` accepts the server's pack. If the world is not yet a survival world, finish the server's required onboarding before starting a mission.
+
+## Verified environments
+
+The strict cabin, survival hour and three-client lab evidence applies to Java 26.1 with the vanilla adapter. The Amata-compatible onboarding and random-travel path still needs its own live fixture. [Verification report](development/result.md#independent-reliability-review--2026-12-28)
 
 ## Write your own adapter
 

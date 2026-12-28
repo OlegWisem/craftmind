@@ -13,8 +13,8 @@ related: [bread-and-food, tree-gathering, death-and-pickup-recovery]
 A sustainable homestead needs repeatable cycles, not one lucky harvest. Keep reserves for replanting and breeding pairs, observe the actual environment, and confirm every yield from inventory or block evidence.
 
 1. **Assess before committing.** Check authorized space, light, soil, water, tools, seeds/saplings, animals and shore access. The farm planner reports unavailable families with reasons instead of assuming resources exist.
-2. **Protect reserves.** Keep at least one seed or root per crop, one sapling per tree species, and the breeding pair. Never eat or convert the last planting stock.
-3. **Crop and stalk cycles.** Harvest only mature authorized plots, replant immediately when appropriate, and hydrate farmland. Sugar cane needs adjacent water; bamboo and berries need valid support and light.
+2. **Protect reserves.** Keep planting stock and breeding pairs. A starter wheat pass can plant the last seed when the configured reserve is zero.
+3. **Crop and stalk cycles.** Harvest mature authorized plots, replant after harvest and hydrate farmland. In the starter cycle, plant available seeds before composting surplus. The bot approaches the composter from verified adjacent ground and checks its state and bone meal pickup. Sugar cane needs adjacent water. Bamboo and berries need valid support and light.
 4. **Timber cycle.** Harvest reachable logs, collect drops, and replant carried saplings on soil with headroom and light. Do not plant trees where they block doors, paths or permanent construction.
 5. **Animals.** Feed two adult animals the correct species food and verify consumption plus an offspring, love state or XP observation. Shear adult sheep with shears and confirm the wool inventory delta; never harm the breeding stock.
 6. **Fishing alternative.** Fish only from a safe authorized shore with a carried rod, stop on threats or low health, reel and clean up promptly, and verify the caught item delta. Fishing supplements crops when water is accessible.

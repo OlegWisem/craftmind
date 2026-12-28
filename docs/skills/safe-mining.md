@@ -24,8 +24,8 @@ Mining is where most careless losses happen. Treat every new face as unknown unt
 - Prefer exposed blocks with a clear line of sight and a reachable dry stand. If a target is hidden, approach from a safe direction rather than tunneling blindly.
 - Keep a lit return route or recognizable landmarks, and place torches so hostile mobs cannot spawn near the work face.
 - After breaking a block, wait for drops to settle and confirm the item count increased. Collect stuck drops only from safe footing.
-- When facing an ore vein over a drop or lava pocket, leave the last supporting block until the route out is confirmed.
+- Preserve the recorded floor supports of existing mine staircases when cutting a new route. For retreat, prove a dry reachable exit using current terrain. Risk history guides new excavation while the exit can use the existing dry stair past a previously dangerous cell.
 
 ## Ending a trip
 
-Return before food, torches or tool durability run out. Smelt ore in small verified batches near home, deposit extra stone and check actual stock before planning the next expedition.
+Return before provisions or tools are exhausted. Count picked-up material against the active quota. For longer trips a field furnace can process a verified batch at a reachable stand with a proven exit. Keep ore required by an active raw-item order available for the receipt.

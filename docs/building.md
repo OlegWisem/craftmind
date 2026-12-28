@@ -1,10 +1,10 @@
 # Building
 
-A normal `build` task uses the procedural cabin builder. The planner selects the width, length, wood, roof shape, and a compatible site, then collects and places the blocks using checked skills. A homestead bootstraps a small base and bed before its broader survival workshop is available.
+A normal `build` task uses the procedural cabin builder. The planner selects the width, length, wood, roof shape, and a compatible site, then collects and places the blocks using checked skills. A homestead first surveys a reachable site in authorized land and prepares it after chunk loading. Remaining grown leaves or unloaded plot cells can block preparation. The starter job persists the plan and scaffold cells, then checks the door, both bed halves and the server's respawn acknowledgment. It can craft a bed from matching colored wool or dye wool to one color when materials permit. An explicit `white_wool` order requires white wool. The strict Java lab also checks that the player returns near that bed after a controlled death. [Cabin lab](../lab/README.md#natural-world-modes)
 
 ## The permanent house
 
-An established homestead designs its own permanent house. No blueprint is needed:
+An established homestead can generate a permanent house when the survival campaign chooses that work.
 
 1. The site survey and the stock on hand decide which woods, stone and glass may be used.
 2. `src/house-design.ts` generates complete plans in several styles and sizes. Plans that fail a geometry or supply check are dropped.
@@ -34,7 +34,7 @@ Styles are `timber`, `hall` and `cottage`. A wood that was not seen nearby is no
 
 `src/house-schedule.ts` divides the work into stages: lower walls, upper walls, loft, roof, furniture, door and clearing. The builder puts up a low platform inside for the upper walls and two flights of steps beside the eaves for the roof. Both are recorded and removed again. They are cobblestone, or planks where no stone was found. Before a plan is offered, a dry run checks that every block has a reachable place to stand and a face the builder can see.
 
-Expect 10 to 16 minutes of building for one house with all materials at hand, and longer when parts have to be crafted.
+A prepared-material cottage passed strict verification on Java 26.1. The end-to-end permanent build using only freshly gathered materials remains an acceptance case. [Verification report](development/result.md)
 
 Levelling (`src/house-ground.ts`) digs at most two blocks above and fills at most two below the floor, up to 150 blocks in total. It covers the house and the two-block path around it. Small grown trees on the plot are felled; leaves a player placed are kept. Tall trees, ores, water, made blocks and sand beside a cut rule a plot out. Holes are filled with the dug earth, then with cobblestone.
 

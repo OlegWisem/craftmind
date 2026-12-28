@@ -1,6 +1,6 @@
-# Research starter pack for the development mission
+# Research references for CraftMind contributors
 
-This is a researched starting point for the contributor, not the completed investigation or an implementation. Read the original sources and inspect more current examples for the actual Minecraft version. Summarize the transferable mechanics in reusable English documentation, verify them with the current client and game, and cite any additional public references in the result. Do not copy a creator's blueprint, assets or screenshots into the repository without permission. The required outputs are original procedural designs and executable skills.
+Use these references for the open scenarios in the [development mission](mission.md). The [medieval design guide](../design/medieval.md) explains the existing original generator. Verify any mechanics used by a change on the target Minecraft version and cite additional sources in the report. Include only assets you have permission to redistribute.
 
 ## Attractive medieval-style buildings
 

@@ -10,6 +10,8 @@ related: [tree-gathering, crafting-stations, smelting-and-fuel, bread-and-food]
 
 # Early Resource Progression
 
+For a short raw-iron order, the bot can gather timber, craft sticks from one available plank species and bootstrap a wooden then stone pickaxe. The order retains an absolute raw-iron target and defers optional night smelting while that target is active.
+
 A reliable early game follows resource dependencies instead of chasing distant goals.
 
 1. **Observe first.** Survey nearby trees, exposed stone, water and terrain before choosing a work site. Stay inside the authorized region and note hazards.

@@ -17,6 +17,6 @@ Dropped items expire, so recovery is time-sensitive, but reckless return trips o
 3. **Verify ownership.** Collect your own drops or an explicitly authorized grave. Inspect a grave or container before interacting; never break or bypass a locked or foreign grave.
 4. **Handle water carefully.** For drops in water, check current, depth, breath and a solid exit before entering. Prefer collecting from the shore or using a safe temporary route; do not dive into lava or blind currents.
 5. **Confirm every stack.** After each pickup, check that the item entity disappeared and the matching inventory count increased. Record stacks that are expired, unreachable or lost rather than reporting full recovery.
-6. **Re-equip and resume.** Put recovered tools, armor and materials back into use and resume the original goal from verified progress.
+6. **Re-equip and resume.** Put recovered tools, armor and materials back into use. Track resumed work and recovered quantities independently. The runner can continue a mission after inaccessible gear exhausts its bounded retry policy.
 
 If a recovery attempt fails, retreat, change route or preparation, and retry within a bounded plan instead of repeating the same failed path.

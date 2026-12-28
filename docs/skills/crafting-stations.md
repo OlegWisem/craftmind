@@ -16,7 +16,7 @@ A useful station is reachable, visible and does not trap the player or block the
 
 - Pick flat, solid ground inside the authorized build area and near storage or shelter.
 - Keep at least one walkable side open. Avoid placing a crafting table in a doorway, stair landing or narrow tunnel.
-- Leave room for a furnace and a bed footprint if the site is permanent.
+- Leave room for a furnace and a bed footprint if the site is permanent. For a field bench, keep the current standing cell clear and check the route out of the mine. A failed field craft can fall back to the home bench.
 
 ## Placing and verifying
 

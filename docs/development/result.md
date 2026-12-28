@@ -1,6 +1,8 @@
-# Development mission integration review — 2026-12-23
+# Development verification report
 
-## Status
+See the [independent reliability review](#independent-reliability-review--2026-12-28) for the latest results and the [mission](mission.md) for open work.
+
+## Integration status — 2026-12-23
 
 The development mission remains open. The contributor's 17 commits through `0718d1e` were merged into `main` (`0631d1d`). The integration fixes are in `da528b7` and `4f02711`. The contributor supplied substantial survey, design, building, recovery and chat improvements. Several required scenarios are still unverified or have incomplete implementations.
 
@@ -105,7 +107,7 @@ Observed before the bounded run ended:
 - The starter cabin reached **143/143 verified permanent blocks** from naturally gathered oak logs/planks and surviving cooked/food drops; the runner recovered automatically from 8 transient step failures (trunk obscured, partial wood drop, sheep reach/wool) without losing verified progress.
 - At timeout the job was still `running`: **10 owned temporary scaffold blocks remained**, and the oak door, white-bed/respawn binding and scaffold cleanup were not yet finished. Accordingly `NATURAL_REQUIRE_COMPLETE=1` failed its final strict assertion instead of claiming completion.
 - Earlier in this pass the real run exposed the cyclic dye/recolor recipe bug; `6e25f7a` fixed it (planner-first ingredient acquisition plus recursion guard), after which the same natural scenario progressed from stalling at 35/143 to 143/143 blocks.
-- A sustained renewable farm/food cycle was not reached in this run; food came from gathered/hunted natural items. The full unaccelerated completion and food-cycle acceptance item therefore remains open and is recorded in `mission.md`.
+- A sustained renewable farm/food cycle was not reached in this run; food came from gathered/hunted natural items. The separate December 28 survival run resolved this initial cabin and wheat-cycle gap. See the [independent review](#independent-reliability-review--2026-12-28).
 
 The bounded smoke (`NATURAL_TIMEOUT=300 bash lab/natural-check`) passes (`NATURAL_OK`, 2/143 starter-cabin blocks immediately after survey/claim under the fast-exit target) and remains only a quick scout/site/claim/starter-progress check, not a completion claim.
 
@@ -114,7 +116,7 @@ The bounded smoke (`NATURAL_TIMEOUT=300 bash lab/natural-check`) passes (`NATURA
 ### Step 0 — Baseline
 
 - Branch: `feat/reliability-plan` created from `a53c228` (`main`).
-- Initial worktree preserved `docs/development/reliability-plan.md` (untracked) and the mission link change in `docs/development/mission.md`; both are included with this baseline record.
+- The pre-implementation reliability plan entered Git with the baseline record. Revision `7604434` retains the full plan evaluated in this report.
 - Toolchain: Node.js `v26.13.1`, OpenJDK `27.0.1.1` (2026-11-17).
 - `npm ci --offline`: installed 206 packages, audited 207 packages, 0 vulnerabilities.
 - `npm run check`: passed (exit 0, `tsc --noEmit`).
@@ -401,7 +403,7 @@ The previous raw-iron attempts first failed on missing stone and sticks, then on
 
 ## Reliability plan continuation — 2026-12-28 (B hour pass, labs, audit)
 
-The continuation resumed the Codex takeover (`74935b1`, `49e33c9`) on `feat/reliability-plan`. The local toolchain remained Node 26.13.1 and OpenJDK 27.0.1.1 with the authorized Minecraft Java 26.1 server distribution. Only disposable `/tmp/natural-lab.*` and `/tmp/atlas.*` worlds/profiles were used; worlds and logs were removed after extracting the evidence below.
+The continuation resumed the Codex takeover (`74935b1`, `49e33c9`) on `feat/reliability-plan`. The local toolchain remained Node 26.13.1 and OpenJDK 27.0.1.1 with the authorized Minecraft Java 26.1 server distribution. Only disposable `/tmp/natural-lab.*` and `/tmp/atlas.*` worlds/profiles were used; Disposable worlds were removed. The local run logs used for the independent review remained available at review time.
 
 ### B-session failures fixed on the way to the passing hour
 
@@ -472,4 +474,37 @@ Result: exit code **0**, final marker `NATURAL_SURVIVAL_OK`, log `/tmp/natural-s
 | Mission 7 Renewable farms | Partial | Natural wheat harvest/replant/bake/consume cycle verified in B62; unaccelerated second food source and sapling/wood replenishment live cycle remain open. |
 | Mission 8 Multi-bot | Partial | Latest `MULTIBOT_OK` verifies shared build, chest handoff/checkpoint recovery, failover, knowledge/chat; direct member-to-member drops/trades, atomic exchange/loan, model-backed chat and legacy migration remain open. |
 
-No known defect remains in the requested reliability plan gates (A, B hour, C, D local entry points, E2 live recovery). Open items are explicitly listed above rather than claimed complete: remote self-hosted workflow execution, a fresh natural separate restart checkpoint, the unexercised mission-table live scenarios, and model-provider-backed planning claims. Final merge/push is left for the requested `main` integration step after this report commit.
+These were the implementation run conclusions. The independent review below checks the integrated `main` revision and records additional gaps.
+
+## Independent reliability review — 2026-12-28
+
+Reviewed `main` at `7604434` against the original reliability plan from `a53c228`. The implementation is integrated into `main`. The strict cabin, survival hour, planner recovery, lab entry points and chest restart work have recorded evidence. Full acceptance remains partial because a separate fresh-world restart is missing and receipt checks still accept some partial or different objectives.
+
+| Plan criterion | Evidence and scope |
+| --- | --- |
+| 0. Baseline | `npm run check` and all **681/681** tests passed in this review on Node 26.13.1. The initial restricted run failed three child-process tests. The same suite passed with process permissions. The [hosted check for `7604434`](https://github.com/OlegWisem/craftmind/actions/runs/52218646677) also passed. |
+| A. Assisted strict cabin | Inspected the original `NATURAL_RESULT`, exit status 0 and `NATURAL_STRICT_OK`. The seed-1567 Java 26.1 run stopped for `strict-complete` with no outstanding criteria. Restart began at 35/143 with a recorded scaffold and continued on the same site and plan. The observer verified 143/143 permanent cells, door, bed, scaffold cleanup and respawn near the bed in the controlled probe. This run predates the final survival fixes. |
+| B1–B3. Fresh natural play | Inspected B62's `NATURAL_RESULT`, exit status 0 and `NATURAL_SURVIVAL_OK`. Java 26.1, seed 1567, normal difficulty, deterministic module provider, 3,600.490 connected seconds in the same runner process and connection. The subject used natural spawn and had no gameplay teleport, stocked supplies or injected damage. The lab confirmed the 143/143 cabin, bed binding, wheat harvest/replant/bake, four measured meals, three extra raw iron and return to the home area. A separate seed-42 `NATURAL_SITE_OK` log confirms initial site survey and claim. |
+| B4. Interruptions | The prepared `--work-dispatch` fixture proves a farm checkpoint restart, exact pantry and bread counts, a quantified order and controlled gear recovery. B62 recorded one chat reply and a later verified farm receipt. The harness can accept a receipt from a different pass with the same action name, so it does not conclusively prove same-pass resumption. A separate fresh-world process restart at a durable work checkpoint is missing. |
+| C. Provider recovery | The real-client `--planner-recovery` fixture recorded continuing work through transport/timeout/invalid-plan responses, rejected the unrelated completion claim, fenced a late response after halt, and accepted a valid plan after recovery. The Russian three-iron completion and both original tower false-positive examples have regressions. General goal evidence remains incomplete, as detailed below. |
+| D. Repeatable lab gate | The required classification uses five CraftMind cases and fails for missing/failed required results. The saved benchmark summary shows 5/5 required cases, one upstream timeout and an optional skip. Shell and workflow syntax passed review. GitHub lists no run of the manual `Java labs` workflow. |
+| E. Executor reuse and chest recovery | Reviewed the shared item/capacity/delta code and the task checkpoint transitions. The `MULTIBOT_OK` log shows three agents completing 11 tasks and 92 strict cells with zero duplicates or foreign edits. Both transfer directions restarted the original worker after moving one unit and verified exactly two remaining. Unit tests cover retained holds and suppression of retries for mismatched checkpoint deltas. |
+
+The current regressions also confirm that colored wool cannot satisfy an explicit `white_wool` request and that a chest delta mismatch keeps its reservation without automatically issuing another ticket. The survival tests require a food-item decrease with a confirmed hunger increase, which excludes bread crafting as meal evidence.
+
+B62 had one natural death and **zero recovered graves**. The mission resumed and finished the mining and farm outcomes after respawn. The recorded food reserve reached zero during the trip and ended at one, with three bread carried at the end of the run. The separate assisted probe supplies the controlled respawn evidence. The vanilla lab fixtures establish game behavior with a deterministic provider. Real-provider planning and Amata-compatible onboarding remain open.
+
+### Reproduced acceptance gaps
+
+- `completionEvidence` can approve a compound goal from one inventory line. With goal `Gather 32 oak logs and make a chest`, a completion choice citing 32 `oak_log` returns `confirmed: true` when the inventory has 32 logs and zero chests. For `Explore a cave`, a same-goal survey receipt `Verified completion: Explored nearby forest` also returns true. A generic `build` receipt of `143/143 blocks` can satisfy a stone watchtower goal without identifying the project. The exact local `добудь 3 железной руды` goal correctly accepts its `3/3 raw_iron` receipt. The remaining cases need proofs tied to the requested outcomes.
+- `evaluatePostReplyProgress` accepts a result from another farm pass. Use a baseline with `workAction: "farm"`, `workStartedAt: 1` and an empty history key. Use a sample with the same goal, `work.startedAt: 2` and a new `farm` receipt `Verified completion: Harvested 1, replanted 1, baked 0`. The function returns `sameIdentity: true` and `newResult: true`; the receipt has no work ID. Keep the observed post-chat receipt and treat exact work identity as open.
+
+These reproducers use synthetic inputs. They are tracked in the [remaining mission](mission.md). The original reliability and reuse plans are available in Git history, and the measured comparisons remain in the [reuse report](reuse-comparison.md).
+
+### Java lab reruns at `7604434`
+
+The review used Java 27.0.1.1 and the local Minecraft Java 26.1 distribution. The runner was allowed to bind loopback after the restricted sandbox rejected Netty's socket creation. `bash lab/java-labs-ci short` passed 5/5 cases. House navigation verified open passage and ladder travel. Work dispatch verified farm restart, 20 replanted plots, 8 bread carried, 6 in the pantry, the three-iron order and controlled gear recovery. Assisted smoke claimed its site and reached 3/143 verified cabin cells after 296 seconds of a 300-second budget. The full strict-cabin and survival-hour results above come from their original logs.
+
+The planner recovery case exited 0 after the three injected provider failures, stale-halt rejection and successful rescheduling. The required benchmark passed 5/5 CraftMind cases. All four active upstream comparisons passed on this rerun and optional Baritone was skipped. The prior upstream timeout remains recorded above. A second `npm run check` and `npm test` run after the skill guide updates passed with **681/681** tests.
+
+`bash lab/java-labs-ci team` passed 1/1 with `MULTIBOT_OK`. The rerun verified 11/11 tasks, 92/92 permanent cells, zero duplicate placements or foreign edits, worker and coordinator failover, both partial chest restarts, depleted-fact filtering and single-responder chat handoff. The final chest and shared ledger were empty, and the recipient had exactly three dirt.
