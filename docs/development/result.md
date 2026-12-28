@@ -508,3 +508,61 @@ The review used Java 27.0.1.1 and the local Minecraft Java 26.1 distribution. Th
 The planner recovery case exited 0 after the three injected provider failures, stale-halt rejection and successful rescheduling. The required benchmark passed 5/5 CraftMind cases. All four active upstream comparisons passed on this rerun and optional Baritone was skipped. The prior upstream timeout remains recorded above. A second `npm run check` and `npm test` run after the skill guide updates passed with **681/681** tests.
 
 `bash lab/java-labs-ci team` passed 1/1 with `MULTIBOT_OK`. The rerun verified 11/11 tasks, 92/92 permanent cells, zero duplicate placements or foreign edits, worker and coordinator failover, both partial chest restarts, depleted-fact filtering and single-responder chat handoff. The final chest and shared ledger were empty, and the recipient had exactly three dirt.
+
+## Mission completion pass — 2026-12-28 (goal evidence, restart, recovery, threats)
+
+Branch: `feat/goal-evidence-restart` from `main` at `bcdd725`. The worktree was clean at start; personal profiles and running bots were not touched. Toolchain: Node.js `v26.13.1`, OpenJDK `27.0.1.1`, Minecraft Java 26.1 from the authorized local distribution. All worlds and profiles below were disposable `/tmp` laboratories with deterministic module providers.
+
+### Mission 1 — completion and post-chat evidence
+
+Commit `fa0e9c9` binds goal completion to structured criteria and operation identities:
+
+- `src/completion.ts` parses compound orders into separate requirements (`Gather 32 oak logs and make a chest` and `Собери 32 дубовых бревна и сделай сундук` require both the logs and the chest), match construction receipts only to a verified `plan`/`project` identity whose text matches the requested goal, and match discovery receipts to the requested site/discovery subject (`Explore a cave` rejects `Explored nearby forest` and accepts a cave receipt). Structured durable receipts survive trailing provider failure notes; old unstructured receipts followed by stale evidence still fail. `src/runner.ts` records `operationId`/`taskId` on completed work/tasks and structured `project` identity for construction, so model-led goals, recognized Russian item orders and recovery review between execution and completion share the same evidence.
+- `test/completion.test.ts`: 13/13 passed, including explicit regressions for the report's logs-only compound false positive, forest-vs-cave survey, generic 143/143 block count and finished hut vs watchtower, durable structured receipt after provider failure, exact `добудь 3 железной руды`, and previous-goal rejection.
+- `test/natural-survival-evidence.ts`: post-chat progress now requires either an increase under the same task/work identity or a durable completion receipt carrying that identity (`operationId`/`taskId`). `test/natural-survival-evidence.test.ts` passes 5 regressions: a new farm pass with the same action name (startedAt 2 vs 1), a receipt with the wrong operation ID, and a durable receipt carrying the old operation ID (accepted).
+- Ordinary runner fixture `LAB_TIMEOUT=260 bash lab/workshop-check --only --goal-evidence` exited **0** with `GOAL_EVIDENCE_ORDER_OK 3 task:1798452473996`, `GOAL_EVIDENCE_REJECTED_OK`, `GOAL_EVIDENCE_OPERATION_OK task:1798452495694`, `GOAL_EVIDENCE_RECOVERY_OK 32 1`, `GOAL_EVIDENCE_OK`. It runs the exact Russian `добудь 3 железной руды` order through the runner (local plan, 3 raw iron, structured task receipt), then a model-led `Gather 32 oak logs and make a chest` goal that rejects a logs-only completion while no chest exists, executes the chest craft operation with durable task identity, injects a provider outage during completion review while retaining the goal/inventory, and accepts completion only after recovery.
+- `npm run check` passed; full suite at this commit **686/686** passed in 66.4s. Existing planner-recovery fixture remains in the short Java lab suite.
+
+### Mission 2 — fresh-world restart and recovery
+
+Commits `3d071d4`, `4b9173d`, `7b7099d` add the separate restart and interruption evidence.
+
+**Normal-difficulty fresh-world restart** (`test/natural-restart.ts`, selector `NATURAL_SCENARIO=restart`):
+
+Command:
+```sh
+NATURAL_SCENARIO=restart NATURAL_TIMEOUT=1800 bash lab/natural-check
+```
+Observed log `/tmp/natural-restart-run.log`, exit code **0**, `NATURAL_RESTART_OK`:
+
+- Fresh seed-1567 normal-generation, normal-difficulty Java 26.1 world; no assisted scout, subject teleport, stocked inventory, time change or injected damage. Ordinary runner (`src/main.ts run restart`) surveyed/claimed site base `[69,72,94]`, marker `[67,72,96]`, oak, plan `5x7 stepped`.
+- Durable building checkpoint recorded at `progressBefore:35` of `143` blocks, remaining `108`, scaffold ledger `1`, independent observer verified `35` permanent placements (`NATURAL_RESTART_CHECKPOINT`).
+- Old runner PID `403469` stopped with SIGTERM and its PID/control files closed; the same temporary profile and world started as PID `406508`. After reconnect `sameGoal:true`, `sameSite:true`, `samePlan:true`, `sameCheckpoint:true`, independent observer still saw all `35` prior placements with `lostPlacements:[]`, and scaffold ledger had resumed (`scaffoldAfter:2`).
+- New measurable result after reconnect: `NATURAL_RESTART_RESUMED` `progressBefore:35`, `progressAfter:54`, remaining `89`, observer verified `54` placements, runner emitted a new `HOME_PROGRESS 54/143` receipt. All criteria passed (`stopReason:"restart-verified"`, `outstanding:[]`, elapsed 410s). This scenario is separate from the uninterrupted-hour survival run and is exposed as `natural-restart` in `lab/java-labs-ci long`.
+
+**Moving water drops, partial pickup and expiry** (`test/water-recovery-lab.ts`, `--water-recovery`):
+
+Command `LAB_TIMEOUT=240 bash lab/workshop-check --only --water-recovery`, exit code **0**, `WATER_RECOVERY_OK`:
+
+- Production `collectWaterDrops` with a real Mineflayer client recovered a diamond stack of 2 while a fixture nudged the real item entity through pool positions (`moves:8`, strategy `wade`, `WATER_RECOVERY_MOVING_OK`, accounting initial 2/recovered 2/missing 0/expired 0).
+- Limited inventory partial pickup (35 full stone stacks plus a 60/64 diamond stack): drop of 10 diamonds recovered 4, `missing:6`, `expired:0`, `partial:true`; after freeing slots the remaining 6 were recovered (`WATER_RECOVERY_REMAINDER_OK`, initial 6/recovered 6). An `Age:5985s` iron-ingot drop expired before reach (`WATER_RECOVERY_EXPIRED_OK`, initial 5/recovered 0/missing 0/expired 5).
+- Runner death in a water pool with the mining task active recovered drops through the enhanced `HomesteadBot.collectDropsNear` water fallback (including `WATER_DROPS` accounting and manual shallow-water movement when pathfinder rejects a wade waypoint). `WATER_RECOVERY_DEATH_OK` shows the same task id `1798454808353`, before progress `0/2 raw_iron`, recovered `iron_ingot:2`, inventory restored (`diamond:5`, `iron_ingot:2`, pickaxe/bread/torch). Original work resumed and completed with the same task identity: `WATER_RECOVERY_RESUME_OK task:1798454808353`, `2/2 raw_iron`, diamonds 5 and iron 2 retained.
+- Accounting regression added to `test/water-pickup.test.ts`; focused water/skill tests pass.
+
+**Bounded natural-hour mine recovery failure** (`test/mine-recovery-lab.ts`, `--mine-recovery`):
+
+Command `LAB_TIMEOUT=200 bash lab/workshop-check --only --mine-recovery`, exit code **0**:
+
+- `MINE_RECOVERY_FAILURE_OK {"failures":["path noPath"],"recovered":0,"missingObserved":{"diamond":6,"iron_ingot":3},"attempts":1,"retryAt":...,"work":"farm"}`: a sealed bedrock chamber death retained the bounded retry record and `path noPath` recovery failure, with the carried diamonds/iron still absent after respawn.
+- The runner did not stay blocked on the unreachable grave; it resumed useful work from the durable farm checkpoint and emitted `MINE_RECOVERY_RESUME_OK` with `operationId:"work:farm:1798455292786"` and `complete: Harvested 20, replanted 20, baked 6, skipped 0, stored 0`, health 20.
+
+**Focused threat interruptions during work** (`test/threat-interruption-lab.ts`, `--threat-interruptions`):
+
+Command `LAB_TIMEOUT=220 bash lab/workshop-check --only --threat-interruptions`, exit code **0**, `THREAT_INTERRUPTIONS_OK`:
+
+- Ranged skeleton during real block digging: reaction `303ms`, resume `3064ms` (`THREAT_RANGED_OK`).
+- Creeper during real block digging: reaction `371ms`, resume `2932ms` (`THREAT_CREEPER_OK`).
+- Drowning/water emergency during real block digging (oxygen 3, health 20): reaction `12516ms`, resume `1054ms` (`THREAT_WATER_OK`).
+- Observed `failedRoutes:[]`, `warpReasons:[]`; all three used the production guard/reflex path with a real Minecraft client and completed work with a verified cobblestone inventory delta.
+
+The existing B62 survival run already recorded the food reserve through the next mining expedition (`reserveThroughTrip: bread:1,totalFood:4,minDuringTrip:0,end:1`) and remains the food-reserve evidence. `lab/java-labs-ci short` now includes `--goal-evidence`, `--water-recovery`, `--mine-recovery` and `--threat-interruptions`; `lab/README.md` documents the new modes and the separate restart command.
