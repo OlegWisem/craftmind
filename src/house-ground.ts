@@ -262,9 +262,22 @@ export async function levelGround(ground: Ground, job: GroundJob): Promise<Groun
         }
         // Leaves out of reach decay without their tree, or are cut from the roof later.
         for (const at of ground.leaves ?? []) {
-          if (at[1] > floor + 5 || !grown(bot, pos(at))) continue;
+          if (at[1] > floor + 5) continue;
+          const p = pos(at), name = read(p);
+          if (name === undefined) return { status: "waiting", error: "plot not loaded" };
+          if (!grown(bot, p)) continue;
           if (over()) return { status: "continue" };
           try { await dig(at); felled++; } catch { check(); }
+        }
+        const remaining = (ground.leaves ?? []).find((at) => {
+          if (at[1] > floor + 5) return false;
+          const p = pos(at), name = read(p);
+          return name === undefined || (leaf.test(name) && grown(bot, p));
+        });
+        if (remaining) {
+          const name = read(pos(remaining));
+          return { status: "waiting", error: name === undefined ?
+            "plot not loaded" : "leaves remain at " + remaining.join(",") };
         }
         if (!trunks().length) break;
         if (!felled || round >= 4) return { status: "waiting", error: "tree out of reach " + failure };

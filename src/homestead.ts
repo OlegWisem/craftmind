@@ -688,6 +688,7 @@ export class HomesteadBot {
     if (!ground) return;
     const b = this.bot, [x, y, z] = base, area: Box = [x - 4, y - 4, z - 4, x + width + 2, y + 8, z + length + 4];
     if (!inside(area, b.entity.position.floored())) await sk.go(new goals.GoalNear(x + 2, y, z + 4, 4));
+    if (b.waitForChunksToLoad) await Promise.race([b.waitForChunksToLoad(), delay(15000)]);
     const until = Date.now() + 240000, stopped = () => !this.ready() || this.halted;
     const cell = (at: Point, name: string): CompiledCell => ({ at, local: at, name, state: {}, phase: "temporary" });
     const level = () => levelGround(ground, {
