@@ -108,6 +108,8 @@ if [[ "$mode" == "short" ]]; then
   run_case work-dispatch 360 bash lab/workshop-check --only --work-dispatch
   run_case goal-evidence 480 bash lab/workshop-check --only --goal-evidence
   run_case water-recovery 420 bash lab/workshop-check --only --water-recovery
+  run_case mine-recovery 360 bash lab/workshop-check --only --mine-recovery
+  run_case threat-interruptions 360 bash lab/workshop-check --only --threat-interruptions
   run_case natural-smoke 480 env NATURAL_SCENARIO=assisted NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
   run_case planner-recovery 480 env LAB_TIMEOUT=360 bash lab/workshop-check --only --planner-recovery
   run_case owned-benchmark 480 bash lab/reuse-check

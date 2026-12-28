@@ -69,6 +69,10 @@ if [[ " ${only[*]} " == *" --goal-evidence "* ]]; then
  timeout "${LAB_TIMEOUT:-180}" node test/goal-evidence-lab.ts "$d"
 elif [[ " ${only[*]} " == *" --water-recovery "* ]]; then
  timeout "${LAB_TIMEOUT:-240}" node test/water-recovery-lab.ts "$d"
+elif [[ " ${only[*]} " == *" --mine-recovery "* ]]; then
+ timeout "${LAB_TIMEOUT:-200}" node test/mine-recovery-lab.ts "$d"
+elif [[ " ${only[*]} " == *" --threat-interruptions "* ]]; then
+ timeout "${LAB_TIMEOUT:-220}" node test/threat-interruption-lab.ts "$d"
 elif [[ " ${only[*]} " == *" --night-blockers "* ]]; then
  timeout "${LAB_TIMEOUT:-240}" node test/work-dispatch-lab.ts "$d" --night-blockers
 elif [[ " ${only[*]} " == *" --planner-recovery "* ]]; then
