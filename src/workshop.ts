@@ -8504,9 +8504,14 @@ export async function workshop(
           report("waiting", "House control lease yielded");
           return;
         }
-        if (!watch.ok() && !home.halted && home.ready()) {
+        const transientPlacement =
+          /house target or held item changed|house placement interrupted/.test(
+            String(error),
+          );
+        if ((!watch.ok() || transientPlacement) && !home.halted && home.ready()) {
           await watch.resolve().catch(() => {});
           if (watch.reflex()) await delay(250);
+          else if (transientPlacement) await delay(100);
           report("waiting", "House work paused by safety guard");
           return;
         }
@@ -12777,6 +12782,9 @@ export async function workshop(
     () => !safeWork,
     {
       supervisor: home.supervisor,
+      // A fall-clutch placement can consume a house material and leave a
+      // stray block inside the structure while a placement holds its item.
+      allowBlockClutch: () => safeWork === 0,
       shelter: async (target: { position?: Vec3 } | undefined) => {
         // A mob that got inside cannot be escaped by teleporting back home;
         // open the door so the normal escape path can leave the house.

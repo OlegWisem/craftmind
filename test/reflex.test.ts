@@ -1081,6 +1081,28 @@ test("falling clutch places a supported disposable block when no water bucket is
   assert.equal(noPlace.calls.deactivate, 0);
 });
 
+test("controlled item work can disable falling block placement without disabling stop controls", () => {
+  const fixture = fakeBot({
+    position: new Vec3(0, 20, 0),
+    velocity: new Vec3(0, -0.6, 0),
+    onGround: false,
+    items: [{ name: "dirt", slot: 37 }],
+    blocks: (p) => {
+      const y = Math.floor(p.y);
+      if (p.x === 1 && p.z === 0 && y === 19) return { name: "stone" };
+      if (y <= 15) return { name: "stone" };
+      return { name: "air" };
+    },
+  });
+  const bot = asBot(fixture.bot);
+  const result = detectEnvironmentalReflex(bot, { allowBlockClutch: false });
+  assert.equal(result?.action, "safe_block");
+  assert.equal(result?.blockClutch, undefined);
+  assert.equal(result?.controls.stop, true);
+  assert.equal(applyReflex(bot, result), true);
+  assert.equal(fixture.calls.placeBlocks.length, 0);
+});
+
 test("environment escape activates a water bucket before movement and cleans up", () => {
   const lava = fakeBot({
     position: new Vec3(0, 10, 0),

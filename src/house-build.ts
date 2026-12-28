@@ -626,8 +626,21 @@ function checkPendingPlace(
       io.save(journal);
       return "finish" as const;
     }
-    // Placement did not happen at all.
-    if (pairIndices.every((i) => air(actual[i].name)) && count === pending.before) {
+    // Placement did not happen at all. Stock may still have changed while the
+    // intent was paused (for example a safety-reflex block clutch consumes a
+    // disposable material without touching this cell); reconcile the observed
+    // count and retry this same placement.
+    if (pairIndices.every((i) => air(actual[i].name))) {
+      if (count !== pending.before) {
+        console.log(
+          "HOUSE_PENDING_RECONCILED",
+          cellLabel(cell),
+          pending.item,
+          `${pending.before}->${count}`,
+        );
+        pending.before = count;
+        io.save(journal);
+      }
       return "place" as const;
     }
     throw Error(

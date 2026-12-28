@@ -186,6 +186,8 @@ export function guard(
     signal?: AbortSignal;
     /** Optional reflex controller; per-bot state is shared in a WeakMap. */
     reflex?: ReflexController;
+    /** Disable placing a fall-clutch block during controlled item work. */
+    allowBlockClutch?: () => boolean;
   } = {},
 ) {
   const client = b as Bot & { [combatKey]?: Combat };
@@ -371,6 +373,9 @@ export function guard(
       active: reflexAllowed,
       signal: options.signal,
       beforeApply: enterReflex,
+      ...(options.allowBlockClutch
+        ? { allowBlockClutch: options.allowBlockClutch() }
+        : {}),
     });
     if (triggered) {
       if (triggered.id !== reflexReported) {

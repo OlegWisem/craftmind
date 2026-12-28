@@ -332,6 +332,46 @@ test("incidental pickup after placement does not break pending reconciliation", 
   assert.equal(after.matching, 1);
 });
 
+test("interrupted placement reconciles an externally consumed material before retry", async () => {
+  const targetIndex = plan.cells.findIndex(
+    (c, i) =>
+      c.at[1] === layout.origin[1] &&
+      plan.meta[i].item === c.name &&
+      !plan.meta[i].finish &&
+      !plan.meta[i].secondary &&
+      !plan.pairPrimary.has(i),
+  );
+  assert.ok(targetIndex >= 0);
+  const target = plan.cells[targetIndex];
+  const item = plan.meta[targetIndex].item;
+  const sim = simulation({ [item]: 2 });
+  const io = sim.io as any;
+  io.available = (_it: string, cell: typeof target) => cell === target;
+  let interrupted = false;
+  const realPlace = sim.io.place.bind(sim.io);
+  sim.io.place = async (cell, placedItem) => {
+    if (cell === target && !interrupted) {
+      interrupted = true;
+      // A safety reflex consumed one material without placing this cell.
+      sim.inventory[item] = (sim.inventory[item] ?? 0) - 1;
+      throw Error("house target or held item changed");
+    }
+    return realPlace(cell, placedItem);
+  };
+  const journal = initialBuildJournal(plan);
+  await assert.rejects(
+    houseBuildStep(layout, journal, sim.io, plan),
+    /house target or held item changed/,
+  );
+  assert.equal(journal.pending?.before, 2);
+  const retried = await houseBuildStep(layout, journal, sim.io, plan);
+  assert.equal(retried.status, "progress");
+  assert.equal(retried.cell, target);
+  assert.equal(journal.pending, undefined);
+  assert.equal(sim.inventory[item], 0);
+  assert.ok(worldHas(sim.world, target));
+});
+
 function worldHas(
   world: Map<string, { name: string; state: Record<string, string> }>,
   cell: (typeof plan.cells)[number],
