@@ -325,6 +325,8 @@ not proof of physical movement and never mutate the stock ledger themselves:
 physical delivery/exchange must use `planTransfer`/`confirmTransfer` receipts.
 Expired/terminal offers cannot be accepted or changed.
 
+The isolated `--team-exchange` lab (`test/team-exchange-lab.ts`, run through `lab/workshop-check`) exercises an accepted exchange between two real Minecraft clients. A competing member cannot take the accepted offer. The destination starts with a full inventory and a retryable zero-movement failure keeps the same transfer intent open while its capacity precondition is unmet. Both members then physically toss and pick up their legs; the provider disconnects before settlement, the team is halted to quarantine both transfer intents, and a restarted connection reconciles the exact before/after inventory receipts. Mismatched receipt deltas are rejected before settlement. Member-to-member transfers conserve the shared stock ledger because neither endpoint is shared stock.
+
 ## Shared knowledge semantics and freshness
 
 Private per-bot observations stay in each bot's profile state. Publishing to

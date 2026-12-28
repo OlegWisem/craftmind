@@ -20,6 +20,9 @@ grep -qx 'server-ip=127.0.0.1' server.properties
 if [[ "${1:-}" == "--team" || "${1:-}" == "--secondary" || "${1:-}" == "--social" ]]; then
  sed -i 's/^server-port=.*/server-port=25680/' server.properties
  grep -qx 'server-port=25680' server.properties
+elif [[ -n "${LAB_PORT:-}" ]]; then
+ sed -i "s/^server-port=.*/server-port=$LAB_PORT/" server.properties
+ grep -qx "server-port=$LAB_PORT" server.properties
 else
  grep -qx 'server-port=25679' server.properties
 fi
@@ -65,7 +68,13 @@ if [[ "${1:-}" == "--team" ]]; then
  timeout 150 node test/team-lab.ts "$d"
  exit
 fi
-if [[ " ${only[*]} " == *" --goal-evidence "* ]]; then
+if [[ " ${only[*]} " == *" --team-exchange "* ]]; then
+ timeout "${LAB_TIMEOUT:-180}" node test/team-exchange-lab.ts "$d"
+elif [[ " ${only[*]} " == *" --natural-house "* ]]; then
+ timeout "${LAB_TIMEOUT:-3300}" node test/natural-house-lab.ts "$d"
+elif [[ " ${only[*]} " == *" --renewable-cycle "* ]]; then
+ timeout "${LAB_TIMEOUT:-220}" node test/renewable-lab.ts "$d"
+elif [[ " ${only[*]} " == *" --goal-evidence "* ]]; then
  timeout "${LAB_TIMEOUT:-180}" node test/goal-evidence-lab.ts "$d"
 elif [[ " ${only[*]} " == *" --water-recovery "* ]]; then
  timeout "${LAB_TIMEOUT:-240}" node test/water-recovery-lab.ts "$d"

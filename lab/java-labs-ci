@@ -110,6 +110,7 @@ if [[ "$mode" == "short" ]]; then
   run_case water-recovery 420 bash lab/workshop-check --only --water-recovery
   run_case mine-recovery 360 bash lab/workshop-check --only --mine-recovery
   run_case threat-interruptions 360 bash lab/workshop-check --only --threat-interruptions
+  run_case renewable-cycle 360 bash lab/workshop-check --only --renewable-cycle
   run_case natural-smoke 480 env NATURAL_SCENARIO=assisted NATURAL_TARGET_PROGRESS=2 NATURAL_TIMEOUT=300 bash lab/natural-check
   run_case planner-recovery 480 env LAB_TIMEOUT=360 bash lab/workshop-check --only --planner-recovery
   run_case owned-benchmark 480 bash lab/reuse-check
@@ -122,6 +123,7 @@ elif [[ "$mode" == "long" ]]; then
   run_case natural-second-seed 660 env NATURAL_SCENARIO=survival NATURAL_SITE_ONLY=1 NATURAL_SEED="$second_seed" NATURAL_TIMEOUT=420 bash lab/natural-check
 else
   run_case team-failover 600 bash lab/multi-bot-check
+  run_case team-exchange 240 env LAB_PORT=25680 bash lab/workshop-check --only --team-exchange
 fi
 
 MODE="$mode" RESULTS_FILE="$results" PROJECT="$project" NODE_VERSION="$node_version" JAVA_VERSION="$java_version" \
