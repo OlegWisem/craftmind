@@ -566,3 +566,59 @@ Command `LAB_TIMEOUT=220 bash lab/workshop-check --only --threat-interruptions`,
 - Observed `failedRoutes:[]`, `warpReasons:[]`; all three used the production guard/reflex path with a real Minecraft client and completed work with a verified cobblestone inventory delta.
 
 The existing B62 survival run already recorded the food reserve through the next mining expedition (`reserveThroughTrip: bread:1,totalFood:4,minDuringTrip:0,end:1`) and remains the food-reserve evidence. `lab/java-labs-ci short` now includes `--goal-evidence`, `--water-recovery`, `--mine-recovery` and `--threat-interruptions`; `lab/README.md` documents the new modes and the separate restart command.
+
+## Mission completion pass — 2026-12-28 (natural house, renewable supplies, team exchange)
+
+Branch `feat/goal-evidence-restart` continued from `f1d346b`. Worktree started clean; personal profiles, credentials and running bots were not touched. Toolchain: Node.js `v26.13.1`, OpenJDK `27.0.1.1`, Minecraft Java 26.1 from the authorized local distribution. All worlds and profiles below were disposable `/tmp` laboratories driven by deterministic module/fixture providers unless explicitly noted.
+
+### Mission 3 — permanent house from natural supplies
+
+Commits `3122da4` (procurement and exact drop recovery) and `911b57e` (safety-reflex interruption handling), with fixture wiring in `ed13003`:
+
+- `src/workshop.ts` now procures a planned house's raw bill from the authorized world: reviewed forest logs, exposed quarry cobblestone/coal and sand, plus charcoal fallback when an accessible furnace and carried log exist and no coal remains. Chest deposits and withdrawals compare both chest and open-window carried counts, so a stored load or reconnect cannot be mistaken for a failed transfer. Canopy log drops wait for gravity, search item entities by dropped item identity, walk to their actual ground column and require the full harvested count; a slice deadline no longer skips pickup. Exhausted timber falls back to other missing raw stock instead of hiding cobblestone needs. Transient safety-guard pauses and externally consumed pending stock are reconciled without losing the build journal; while controlled house work holds a material, the fall-clutch reflex keeps fall controls but does not place a disposable block (`allowBlockClutch` option in `src/reflex.ts`/`src/defense.ts`), preventing held-item changes or stray blocks inside the structure.
+- `test/house-design.test.ts` covers absent preferred timber substitution/refusal and full-inventory stack/room decisions. `test/house-access.test.ts` covers occupied feet/head and hazardous-ground stand refusal. `test/house-build.test.ts` covers interrupted placement with externally consumed stock reconciliation. `test/reflex.test.ts` covers disabling fall-clutch placement while preserving stop controls.
+- `test/workshop-lab.ts --timber` was strengthened to four five-log canopy trees and exact collection of all twenty logs (80 wood units). Command `LAB_PORT=25680 LAB_TIMEOUT=180 bash lab/workshop-check --only --timber` exited **0** (`TIMBER_OK [["oak_log",19],["oak_planks",4]]`, log `/tmp/timber-final2.log`).
+
+Fresh-world house command:
+```sh
+NATURAL_HOUSE_TIMEOUT=3000 LAB_TIMEOUT=3300 bash lab/workshop-check --only --natural-house
+```
+Observed `/tmp/natural-house-final.log`, exit code **0**, `NATURAL_HOUSE_OK`:
+
+- Survey, design and preview offered 2 owner-preferred options and selected an original 7x9 oak `cottage` (336 cells; raw bill `cobblestone:170`, `oak_log:99`, `coal:1`; accent none). The fixture verified preview PNGs/layers, schedule JSON and strict world matching after building at origin `[-18,-60,-12]`, rotation 180.
+- Controlled client interruption at `72/336` placements with empty temporary ledger; reconnect kept the same plan/site/journal and resumed to `120/336` (`NATURAL_HOUSE_INTERRUPT`, `NATURAL_HOUSE_RESUMED {"before":72,"after":120,"samePlan":true,"temporary":0}`).
+- Final strict result: `cells:336`, `matching:336`, `temporary:0`, journal verified `336`, pending `undefined`, missing/conflicts/mismatched all 0, elapsed `2468s`. Procurement observed `cut oak_log`, 20 `TREE_DONE` records across the 24-tree resource field (four extra trees were available as natural margin), cobblestone collections of 4–17 blocks (including sixteen-block batches), crafted planks/slabs/stairs/fences/doors/chests/barrels/crafting table and stored-item withdrawals. No `TREE_FAILED` or `TREE_DROP_LOST` occurred. The run also survived repeated `safe_block` edge guard interruptions (23 logged threat notices) without aborting or corrupting placement.
+- Deterministic tests exercised absent preferred timber, obstructed stands and inventory pressure; no separate multi-hour human-style stress fixture for those three cases was run beyond the focused unit regressions and the live build's own inventory/safety pressure.
+
+### Mission 4 — broader acquisition and renewable supplies
+
+**Renewable cycle** (commit `21c9d7c`, `test/renewable-lab.ts`, `src/survival.ts` unplanted diagnostic):
+
+Command `LAB_PORT=25680 LAB_TIMEOUT=120 bash lab/workshop-check --only --renewable-cycle`, exit code **0**, log `/tmp/renewable.log`:
+
+- Carrots on hydrated farmland (`moisture=7`) were harvested and replanted: `RENEWABLE_CARROT_FIRST_OK {"harvested":4,"replanted":4,"skipped":0,"deltas":{"carrot":11},"reserve":13}`.
+- Random-tick regrowth was bounded with `gamerule random_tick_speed 1000` and `tick unfreeze` in open noon light on grass/sky-exposed plots; no bonemeal or growth command was used. A summoned creeper interrupted the second pass: `RENEWABLE_CARROT_SECOND_OK {"growthMs":12252,"reactionMs":152,"resumeMs":7939,"retriedAfterThreat":true,"harvested":3,"replanted":4,"reserve":22,"skipped":3,...}`. The bot remained on the dry plot stand between harvests.
+- Oak sapling planted with retained reserve grew by natural random ticks in `4222ms`, yielded 2 real oak logs, and was replanted with reserve 1 (`RENEWABLE_TIMBER_OK`). Depleted sapling reserve and blocked/obstructed plot errors were asserted without consuming retained saplings. Final marker `RENEWABLE_CYCLE_OK {"food":"carrot","secondHarvest":true,"threatHandled":true,"timberSaplingReplanted":true}`.
+
+**Amata onboarding and random travel** (commit `81917ca`, `test/amata-fixture.test.ts`):
+
+- Disposable in-process Amata-compatible fixture passed within the final suite: register code sequence (4 distinct icons), login reuse of saved sequence on reconnect, rejection of unconfirmed random travel, confirmed `/rtp` transition (>64 blocks), and `shouldStartRandomTravel` skipping random travel when a saved landing zone or an established home exists. Unit tests ran as part of `npm test` (694/694); no live external Amata server was claimed.
+
+**Real-provider owner order (open blocker):** no authorized model/provider endpoint, model identifier, or credential environment variable was configured in this session (only unrelated environment variables were present; personal `profiles/` state and credentials were left untouched and `opencode` CLI was not used as a test provider). The real-provider multi-stage owner order was therefore not attempted; its prerequisite is an authorized provider configuration/credential supplied by the owner. No coverage by recipe type/version is claimed beyond local deterministic station/field-smelt/order fixtures.
+
+### Mission 5 — live team verification
+
+**Direct member exchange fixture** (commit `2b7b6f0`, wired by `ed13003`, `test/team-exchange-lab.ts`):
+
+Command `LAB_PORT=25680 LAB_TIMEOUT=180 bash lab/workshop-check --only --team-exchange`, exit code **0**, log `/tmp/team-exchange2.log`, `TEAM_EXCHANGE_OK`:
+
+- Accepted exchange offer `exchange-live` owned by `LabBeta`; competing acceptance by `LabRival` rejected (`offer already accepted`).
+- Destination inventory began completely full (`capacity 0` for planks); a zero-movement retryable failure (`destination inventory full`) kept the same transfer intent open. Clearing one dirt stack raised capacity to 64, then both real Minecraft clients physically tossed and picked up their legs (`oak_planks 2` Alpha→Beta, `cobblestone 1` Beta→Alpha).
+- After physical movement, the team was halted to quarantine both open transfers and the provider client was disconnected and reconnected with the same username/inventory. A restarted `TeamBoard` connection saw both transfers `review`; a mismatched receipt delta was rejected before settlement; exact physical before/after receipts reconciled both as `confirmed` (`planks` 2, `cobble` 1). Server authoritative entity data agreed: `LabAlpha {oak_planks:0, cobblestone:1}`, `LabBeta {oak_planks:2, cobblestone:0}`; shared stock ledger remained untouched because both endpoints were members.
+- The exchange used existing transfer intents and receipts in two legs (not a new single-transaction exchange or loan-repayment API). Atomic exchange/loan repayment remains unimplemented, and no claim of atomicity is made.
+
+**Existing team regressions and remaining blockers:** `docs/multi-bot.md` and `lab/README.md` document the new fixture; `lab/java-labs-ci team` now runs it after `lab/multi-bot-check`. Existing unit regressions for offers/loans/exchanges, competing stock claims, transfer expiry/reconciliation, concurrent chat arbitration, stale reply tokens, expiry and handoff pass in the final suite. Live model-backed team replies and a team-level provider-failure recovery case were not rerun because the same authorized real-provider prerequisite is missing; the existing live multi-bot fixture uses deterministic reply text and its earlier chest/worker-death failover evidence remains the baseline. Legacy village migration remains conditional on a supported state format and was not implemented.
+
+### Final verification
+
+`npm run check` passed. `npm test` passed **694/694** in 74.0s (log `/tmp/npm-test-final5.log`), including the new house-build stock-reconciliation and reflex-clutch regressions. Java lab selectors were syntax-checked (`bash -n lab/workshop-check lab/java-labs-ci lab/multi-bot-check`); relevant fixtures above were run individually. The complete `lab/java-labs-ci short`/`team` aggregate suites were not rerun as whole modes in this pass, and no remote/manual Java workflow was claimed. Unresolved items are the real-provider multi-stage owner order and provider-backed team replies/recovery, atomic exchange/loan repayment if added, and the optional legacy village migration case.
