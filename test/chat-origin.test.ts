@@ -17,6 +17,8 @@ test("a relayed player line is never a server notice", () => {
 
 test("a real server message is a notice", () => {
   assert.equal(serverNotice("Это чужой участок!", "system"), true);
+  assert.equal(serverNotice("Это земля игрока User_035 — строит он и его друзья.", "system"), true);
+  assert.equal(denied("Это земля игрока User_035 — строит он и его друзья."), true);
   assert.equal(serverNotice("Вы не можете ломать блоки на этом участке", "game_info"), true);
   assert.equal(serverNotice("Теперь это твой дом", "system"), true);
 });

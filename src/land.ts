@@ -197,7 +197,7 @@ export function cavePath(
 }
 
 export function denied(message: string) {
-  return /(?:нельзя|запрещено|нет прав|не можешь|не можете).{0,55}(?:ломать|строить|разрушать|ставить блоки|участке|регионе)|(?:чужой участок|чужая территория|территория другого игрока)|you (?:cannot|can't) (?:break|build|place)|you (?:do not|don't) have permission to (?:break|build|place)/i.test(
+  return /(?:нельзя|запрещено|нет прав|не можешь|не можете).{0,55}(?:ломать|строить|разрушать|ставить блоки|участке|регионе)|(?:чужой участок|чужая территория|территория другого игрока|земля игрока)|you (?:cannot|can't) (?:break|build|place)|you (?:do not|don't) have permission to (?:break|build|place)/i.test(
     message,
   );
 }
