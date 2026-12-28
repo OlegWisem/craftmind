@@ -600,16 +600,35 @@ export async function runProfile(profile: Profile) {
         ) => Server;
         const loaded = (await import(moduleName)) as {
           mineflayer?: ViewerStart;
-          default?: { mineflayer?: ViewerStart };
+          default?: { mineflayer?: ViewerStart; supportedVersions?: string[] };
+          supportedVersions?: string[];
         };
         const startViewer = loaded.mineflayer ?? loaded.default?.mineflayer;
         if (typeof startViewer !== "function")
           throw Error("prismarine-viewer is unavailable");
+        const supported = loaded.supportedVersions ?? loaded.default?.supportedVersions ?? [];
+        const viewerVersion = supported.includes(profile.server.version)
+          ? profile.server.version
+          : (supported.at(-1) ?? profile.server.version);
+        // prismarine-viewer rejects future protocol versions in the browser
+        // even when the packet/chunk shape is compatible. Emit its newest
+        // supported frontend protocol while keeping the real bot untouched.
+        const viewerBot = new Proxy(b, {
+          get(target, prop) {
+            if (prop === "version") return viewerVersion;
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+          set(target, prop, value) {
+            (target as unknown as Record<PropertyKey, unknown>)[prop] = value;
+            return true;
+          },
+        });
         const host = profile.viewer.host ?? "127.0.0.1";
         const port = profile.viewer.port ?? 3007;
         const firstPerson = profile.viewer.firstPerson ?? true;
         const viewDistance = profile.viewer.viewDistance ?? 6;
-        const started = startViewer(b, {
+        const started = startViewer(viewerBot, {
           port,
           host,
           firstPerson,
@@ -643,7 +662,12 @@ export async function runProfile(profile: Profile) {
         viewerUrl = `http://${host.includes(":") ? `[${host}]` : host}:${port}/`;
         console.log(
           "VIEWER",
-          JSON.stringify({ url: viewerUrl, firstPerson, viewDistance }),
+          JSON.stringify({
+            url: viewerUrl,
+            firstPerson,
+            viewDistance,
+            protocolVersion: viewerVersion,
+          }),
         );
       } catch (e) {
         console.error(
