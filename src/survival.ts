@@ -2104,6 +2104,10 @@ export async function tendCrop(
           if (error instanceof ControlStaleError) throw error;
           lease?.check();
           result.unplanted++;
+          log(
+            "unplanted",
+            `${crop.name} ${p}: ${(error instanceof Error ? error.message : String(error)).slice(0, 140)}`,
+          );
         }
       } else result.unplanted++;
       continue;
