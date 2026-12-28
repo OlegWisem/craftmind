@@ -75,7 +75,7 @@ import { vanilla } from "./servers/adapter.ts";
 import { amata } from "./servers/amata.ts";
 import { denied, land, permitted } from "./land.ts";
 import { inside, pos, xyz, zoneAround, type Zone, type Box } from "./world.ts";
-import { maxCallsPerHour, type Profile } from "./profile.ts";
+import { maxCallsPerHour, shouldStartRandomTravel, type Profile } from "./profile.ts";
 
 function privateZone(bot: mf.Bot): Zone {
   const [x, spawnY, z] = xyz(bot.entity.position);
@@ -642,10 +642,11 @@ export async function runProfile(profile: Profile) {
     }
     const savedZone = db.get<Zone | undefined>("zone", undefined);
     if (
-      profile.server.randomTravel &&
-      !profile.zone &&
-      !savedZone &&
-      !existsSync(runtimePath("home.json"))
+      shouldStartRandomTravel(
+        profile,
+        savedZone,
+        existsSync(runtimePath("home.json")),
+      )
     ) {
       if (!server.randomTravel)
         throw Error("Server adapter does not support configured random travel");

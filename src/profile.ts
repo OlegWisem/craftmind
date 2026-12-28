@@ -50,6 +50,21 @@ export const DEFAULT_MAX_CALLS_PER_HOUR = 120;
 export function maxCallsPerHour(p: Pick<Profile, "maxCallsPerHour">) {
   return p.maxCallsPerHour ?? DEFAULT_MAX_CALLS_PER_HOUR;
 }
+/** Random travel is an onboarding action only: a saved landing zone or an
+ * established home must survive reconnects without rerolling the world. */
+export function shouldStartRandomTravel(
+  profile: Pick<Profile, "server" | "zone">,
+  savedZone: unknown,
+  hasHome: boolean,
+) {
+  return (
+    profile.server.randomTravel === true &&
+    !profile.zone &&
+    !savedZone &&
+    !hasHome
+  );
+}
+
 export function profilePath(name: string) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name))
     throw Error("Invalid profile name");
