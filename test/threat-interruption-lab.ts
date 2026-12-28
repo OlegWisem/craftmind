@@ -122,6 +122,31 @@ try {
     await bot.dig(block!, true);
     await delay(250);
     assert.equal(bot.blockAt(new Vec3(x, y, z))?.name, "air");
+    if ((inventory(bot).cobblestone ?? 0) <= before) {
+      // A knockback escape can leave the bot just outside item pickup range
+      // of the mined cell; walk onto the drop column before collecting.
+      const drop = await until(
+        () =>
+          Object.values(bot.entities).find(
+            (entity: any) =>
+              entity.name === "item" &&
+              entity.isValid &&
+              entity.getDroppedItem()?.name === "cobblestone" &&
+              entity.position.distanceTo(bot.entity.position) < 6,
+          ),
+        "mined cobblestone drop",
+        2000,
+      );
+      await skills.go(
+        new pf.goals.GoalNear(
+          drop.position.x,
+          drop.position.y,
+          drop.position.z,
+          0.3,
+        ),
+        6000,
+      );
+    }
     await until(
       () => (inventory(bot).cobblestone ?? 0) > before,
       "mined cobblestone pickup",
