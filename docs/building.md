@@ -42,6 +42,8 @@ Set `"order": "layers"` under `house` to finish each layer of a stage before the
 
 Every slice of work starts by comparing the journal with the world. A block that has gone missing is laid again. A half door or bed and an unfinished placement of our own are taken out and laid again. A block the builder did not place is never dug: the rest of the house goes on around it, and the house stays unfinished until it is gone. Dug steps and earth are picked up; with a full inventory the bot stores goods before digging on.
 
+When the design comes from the campaign (`house`), the same continuous order now also procures missing raw materials from the authorized world: logs through reviewed forest trees, cobblestone and coal from exposed quarry blocks, and sand where glass is selected. Missing coal may use a local charcoal fallback only when a carried log and an accessible furnace are available. Open-chest withdrawal and deposit receipts count both chest and carried sides from the open container window, so a reconnect or stored load cannot be misread as an unconfirmed transfer. Reconnecting the same profile keeps the saved plan, verified placement journal and owned temporary scaffold ledger; a full inventory stops placement with `inventory full` until goods are stored.
+
 ## Imported blueprints
 
 The advanced construction engine supports a JSON blueprint of relative block coordinates, names, block-state properties, and phases (`lower`, `upper`, `roof`). It compiles a layout at a chosen origin and a 0/90/180/270-degree rotation, derives material requirements, and checks loaded blocks. The synthetic [block mechanics fixture](../test/fixtures/block-mechanics.json) illustrates the format.

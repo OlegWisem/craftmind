@@ -39,3 +39,18 @@ test("scaffold above a standing lantern can be removed, a hanging lantern needs 
     assert.equal(removable, hanging === false);
   }
 });
+
+test("occupied feet, head or hazardous ground refuses a placement stand", () => {
+  const botFor = (name: string, floor: string) => ({
+    blockAt: (p: Vec3) => {
+      if (p.y === 2) return { name, boundingBox: name === "air" ? "empty" : "block", getProperties: () => ({}) };
+      if (p.y === 3) return { name: "air", boundingBox: "empty", getProperties: () => ({}) };
+      return { name: floor, boundingBox: floor === "water" ? "empty" : "block", getProperties: () => ({}) };
+    },
+  }) as unknown as Bot;
+  const stand = new Vec3(2, 2, 3);
+  assert.equal(dryStand(botFor("air", "stone"), stand), true);
+  assert.equal(dryStand(botFor("stone", "stone"), stand), false);
+  assert.equal(dryStand(botFor("air", "water"), stand), false);
+  assert.equal(dryStand(botFor("air", "stone"), stand, () => false), false);
+});

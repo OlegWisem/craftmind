@@ -2926,6 +2926,7 @@ export async function workshop(
     lease?: ControlLease,
   ): Promise<void> {
     if (insideRoom()) await leaveRoom();
+    if (Date.now() >= deadline) return;
     const skipped = s.skipped;
     const protectedCells = cabinCellKeys(state);
     const isProtectedCell = (p: Vec3) =>
@@ -3278,37 +3279,67 @@ export async function workshop(
           harvested++;
           await delay(350);
         }
-        // Pick up all nearby log drops before any temporary block cleanup.
+        // Pick up log drops before any temporary block cleanup. High logs drop
+        // at their own height and need a moment to fall down the cleared trunk;
+        // walking into the canopy cell itself would fail on unsupported air.
+        await delay(500);
+        const pickupEnd = Math.max(deadline, Date.now() + 6000);
+        const dropTries = new Map<number, number>();
         const missedDrops = new Set<number>();
-        for (let pick = 0; pick < 8 && Date.now() < deadline; pick++) {
-          const drop = b.nearestEntity(
-            (e) =>
-              e.name === "item" &&
-              e.isValid &&
-              !missedDrops.has(e.id) &&
-              e.getDroppedItem()?.name === logName &&
-              e.position.distanceTo(anchor) < 6.5,
-          );
-          if (!drop) break;
-          console.log("TREE_DROP", drop.getDroppedItem?.()?.name ?? "item", xyz(drop.position).join(","));
-          const q = drop.position.floored();
-          const floor = home.read(q.offset(0, -1, 0)) ?? "";
-          if (
-            inside(s.z.travel, q) &&
-            air(home.read(q)) &&
-            air(home.read(q.offset(0, 1, 0))) &&
-            floor &&
-            !["water", "lava"].includes(floor)
-          ) {
-            try {
-              await s.go(new pf.goals.GoalBlock(...xyz(q)), 3500, 800);
-              await delay(300);
-            } catch (error) {
-              s.check();
-              console.log("TREE_DROP_SKIP", String(error));
-            }
+        const findLogDrop = () =>
+          Object.values(b.entities)
+            .filter(
+              (e: any) =>
+                e?.isValid !== false &&
+                !missedDrops.has(e.id) &&
+                e.getDroppedItem?.()?.name === logName &&
+                e.position.distanceTo(anchor) < 12,
+            )
+            .sort(
+              (a: any, c: any) =>
+                a.position.distanceTo(b.entity.position) -
+                c.position.distanceTo(b.entity.position),
+            )[0];
+        for (let pick = 0; pick < 24 && Date.now() < pickupEnd; pick++) {
+          const drop = findLogDrop();
+          if (!drop) {
+            if (s.count(logName) - beforeLogs >= harvested) break;
+            await delay(250);
+            continue;
           }
-          missedDrops.add(drop.id);
+          const tries = (dropTries.get(drop.id) ?? 0) + 1;
+          dropTries.set(drop.id, tries);
+          if (tries === 1)
+            console.log("TREE_DROP", drop.getDroppedItem?.()?.name ?? "item", xyz(drop.position).join(","));
+          const at = drop.position.floored();
+          const floor = home.read(at.offset(0, -1, 0)) ?? "";
+          const standable =
+            inside(s.z.travel, at) &&
+            air(home.read(at)) &&
+            air(home.read(at.offset(0, 1, 0))) &&
+            floor &&
+            !["water", "lava"].includes(floor);
+          try {
+            if (standable)
+              await s.go(new pf.goals.GoalBlock(...xyz(at)), 3000, 800);
+            else
+              await s.go(
+                new pf.goals.GoalNear(drop.position.x, anchor.y, drop.position.z, 0.8),
+                3000,
+                800,
+              );
+          } catch (error) {
+            s.check();
+            console.log("TREE_DROP_SKIP", String(error).slice(0, 120));
+          }
+          // A drop still falling through the cleared trunk disappears once it
+          // reaches pickup range; keep waiting there before calling it lost.
+          for (let wait = 0; wait < 5 && drop.isValid && Date.now() < pickupEnd; wait++)
+            await delay(300);
+          if (drop.isValid && tries >= 3) {
+            missedDrops.add(drop.id);
+            console.log("TREE_DROP_LOST", xyz(drop.position).join(","));
+          }
         }
         if (tempBlock) {
           try {
@@ -3331,9 +3362,11 @@ export async function workshop(
             console.log("TREE_BOOST_CLEAN_SKIP", String(error));
           }
         }
+        const collected = s.count(logName) - beforeLogs;
         console.log("TREE_DONE", xyz(anchor), species, harvested, missed);
-        if (s.count(logName) > beforeLogs) return;
-        if (harvested) throw Error("log drops not collected");
+        if (collected >= harvested) return;
+        if (harvested)
+          throw Error(`log drops not collected (${collected}/${harvested})`);
         throw Error("no logs harvested");
       } catch (error) {
         s.check();
@@ -3374,6 +3407,7 @@ export async function workshop(
         return harvestTree(preferred, wild, true);
       }
     }
+    if (Date.now() >= deadline) return;
     throw lastError instanceof Error
       ? lastError
       : Error("no isolated reachable tree in reviewed forest");
@@ -3445,8 +3479,12 @@ export async function workshop(
       try {
         // Retiring chests are read for stock, but never refilled.
         const retiring=rebuilding && state.farmExclusion && inside(state.farmExclusion,p);
+        const carriedItems = (): any[] =>
+          typeof (chest as any).items === "function"
+            ? ((chest as any).items() as any[])
+            : (b.inventory.items() as any[]);
         for (const name of retiring?[]:pending()) {
-          const it = b.inventory.items().find((i) => i.name === name);
+          const it = carriedItems().find((i) => i.name === name);
           if (!it) continue;
           const contents = chest.containerItems();
           const capacity = storageCapacity(it, contents, chest.inventoryStart);
@@ -8217,11 +8255,15 @@ export async function workshop(
         if (!item || name === "gold_nugget") continue;
         s.check();
         const taken = Math.min(item.count, quantity);
+        const carriedItems = () =>
+          typeof (chest as any).items === "function"
+            ? ((chest as any).items() as any[])
+            : (b.inventory.items() as any[]);
         const before = countChestItems(chest.containerItems() as any[], { name });
-        const carriedBefore = countChestItems(b.inventory.items() as any[], { name });
+        const carriedBefore = countChestItems(carriedItems(), { name });
         await runControlAction(b, () => chest.withdraw(item.type, item.metadata, taken), { cleanup: "window" });
         let left = countChestItems(chest.containerItems() as any[], { name });
-        let carriedNow = countChestItems(b.inventory.items() as any[], { name });
+        let carriedNow = countChestItems(carriedItems(), { name });
         for (let wait = 0; wait < 10; wait++) {
           const delta = chestTransferDeltas(
             "retrieve",
@@ -8231,7 +8273,7 @@ export async function workshop(
           if (delta.equal && delta.chestDelta === taken) break;
           await delay(50);
           left = countChestItems(chest.containerItems() as any[], { name });
-          carriedNow = countChestItems(b.inventory.items() as any[], { name });
+          carriedNow = countChestItems(carriedItems(), { name });
         }
         const receipt = chestTransferDeltas(
           "retrieve",
@@ -8381,12 +8423,56 @@ export async function workshop(
     const log = Object.keys(raw).find((name) => name.endsWith("_log"));
     if (log) {
       if (insideRoom()) await leaveRoom();
-      await harvestTree(log.slice(0, -4));
-      return "cut " + log;
+      try {
+        await harvestTree(log.slice(0, -4));
+        return "cut " + log;
+      } catch (error) {
+        // Exhausted nearby trees must not hide other missing house raw stock
+        // such as cobblestone; continue with those and retry timber later.
+        const otherRaw = Object.keys(raw).filter((name) => name !== log && name !== "coal");
+        if (!otherRaw.length) throw error;
+        console.log("HOUSE_TIMBER_FALLBACK", log, failureDetail(error));
+      }
     }
     if (raw.sand && zones.quarry.length) {
       await collectSand(8);
       return "dug sand";
+    }
+    if (raw.cobblestone) {
+      if (insideRoom()) await leaveRoom();
+      s.radius = Math.max(s.radius, 64);
+      const want = Math.min(raw.cobblestone, 16);
+      try {
+        const gained = await s.collectMany("cobblestone", want);
+        return `collected ${gained} cobblestone`;
+      } catch (error) {
+        if (s.count("cobblestone") > 0 && /collected \d+\/\d+ cobblestone/.test(String(error)))
+          return "collected cobblestone";
+        throw Error("house needs cobblestone: " + failureDetail(error));
+      }
+    }
+    if (raw.coal) {
+      if (insideRoom()) await leaveRoom();
+      s.radius = Math.max(s.radius, 64);
+      const want = Math.min(raw.coal, 4);
+      try {
+        const gained = await s.collectMany("coal", want);
+        return `collected ${gained} coal`;
+      } catch (error) {
+        // Smelting a log into charcoal is an authorized local fuel substitute
+        // when no exposed coal remains in the authorized quarry.
+        if (s.count("coal") === 0 && s.count("charcoal") < raw.coal) {
+          const species = logSpecies() ?? wood;
+          if (s.count(species + "_log") > 0 && homeFurnace()) {
+            await enter();
+            await emptyHand();
+            s.furnaceSite = homeFurnace();
+            await s.smelt("charcoal", species + "_log");
+            return "made charcoal";
+          }
+        }
+        throw Error("house needs coal: " + failureDetail(error));
+      }
     }
     throw Error("house needs " + Object.entries(raw).map(([name, n]) => n + " " + name).join(", "));
   }
@@ -8409,7 +8495,23 @@ export async function workshop(
         return;
       }
       if (b.food < 16) await s.eat();
-      const result = await workOnHouse();
+      let result: string | undefined;
+      try {
+        result = await workOnHouse();
+      } catch (error) {
+        if (error instanceof ControlStaleError) {
+          await delay(200);
+          report("waiting", "House control lease yielded");
+          return;
+        }
+        if (!watch.ok() && !home.halted && home.ready()) {
+          await watch.resolve().catch(() => {});
+          if (watch.reflex()) await delay(250);
+          report("waiting", "House work paused by safety guard");
+          return;
+        }
+        throw error;
+      }
       console.log("HOUSE_WORK", result);
       if (result === "complete") {
         report("complete", "House verified");
