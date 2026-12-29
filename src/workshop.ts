@@ -11044,6 +11044,7 @@ export async function workshop(
         // Check exposed diamonds before selecting any production task.
         if (
           deep &&
+          (!order || order.item === "diamond") &&
           b.food >= 12 &&
           b.health >= 14 &&
           b.inventory.emptySlotCount() >= 3 &&
