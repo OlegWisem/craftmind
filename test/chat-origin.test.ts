@@ -38,6 +38,7 @@ test("profile flags must be real booleans", () => {
     assert.throws(() => validateProfile({ ...sample, ...change } as Profile), /true or false|zone/);
   bad({ privateWorld: "false" });
   bad({ autoRespawn: "false" });
+  bad({ stayAwake: "false" });
   assert.throws(
     () => validateProfile({ ...sample, server: { ...sample.server, register: "false" } } as unknown as Profile),
     /true or false/,

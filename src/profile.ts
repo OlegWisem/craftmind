@@ -30,6 +30,8 @@ export type Profile = {
   };
   progression?: "basic" | "iron" | "diamond";
   autoRespawn?: boolean;
+  // Never skip the night with a bed, even after chat requests expire.
+  stayAwake?: boolean;
   adapterModule?: string;
   clientModule?: string;
   pathfinderModule?: string;
@@ -121,6 +123,7 @@ export function validateProfile(p: Profile) {
   for (const [name, value] of [
     ["privateWorld", p.privateWorld],
     ["autoRespawn", p.autoRespawn],
+    ["stayAwake", p.stayAwake],
     ["server.register", p.server.register],
     ["server.acceptResourcePack", p.server.acceptResourcePack],
     ["server.randomTravel", p.server.randomTravel],

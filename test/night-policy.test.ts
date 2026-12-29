@@ -114,3 +114,21 @@ test("explicit chat permission releases the restriction immediately", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("profile stayAwake keeps the night unskipped permanently", () => {
+  const dir = mkdtempSync(join(tmpdir(), "atlas-night-"));
+  try {
+    const file = join(dir, "night-skip.json");
+    const policy = new NightPolicy(file, true);
+    assert.equal(policy.hold(), true);
+    assert.equal(policy.status().stayAwake, true);
+    assert.equal(policy.status().protected, true);
+    policy.observe(13000);
+    policy.observe(1000);
+    policy.released("Alex", 2000);
+    assert.equal(policy.hold(), true);
+    assert.equal(new NightPolicy(file, true).hold(), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -738,7 +738,7 @@ export async function runProfile(profile: Profile) {
     home.preferredWood = profile.preferredWood;
     home.houseWish = profile.house;
     home.progression = profile.progression ?? "basic";
-    home.nightPolicy = new NightPolicy(runtimePath("night-skip.json"));
+    home.nightPolicy = new NightPolicy(runtimePath("night-skip.json"), profile.stayAwake === true);
     death = db.get<typeof death>("death", death);
     const projectFile = runtimePath("house-project.json");
     if (profile.project && !existsSync(projectFile)) {

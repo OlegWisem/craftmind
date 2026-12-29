@@ -1613,6 +1613,16 @@ export class HomesteadBot {
     const b = this.bot;
     if (!home.bed || !home.respawn || !this.ready() || this.halted)
       return false;
+    if (this.nightPolicy) {
+      this.nightPolicy.observe(b.time.timeOfDay);
+      if (this.nightPolicy.hold()) {
+        if (Date.now() - this.sleepHoldNotice > 60000) {
+          this.sleepHoldNotice = Date.now();
+          console.log("SLEEP_HELD", JSON.stringify(this.nightPolicy.status()));
+        }
+        return false;
+      }
+    }
     const bed = pos(home.bed);
     const block = b.blockAt(bed);
     if (!block?.name.endsWith("_bed")) return false;
@@ -2776,6 +2786,7 @@ export class HomesteadBot {
   }
 
   bedRetry = 0;
+  private sleepHoldNotice = 0;
   weaponRetry = 0;
   woodScout = 0;
   private hasMeleeWeapon() {

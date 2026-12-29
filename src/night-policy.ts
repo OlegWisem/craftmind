@@ -53,9 +53,11 @@ export class NightPolicy {
   private requestedAt?: number;
   private releasedBy?: string;
   private releasedAt?: number;
+  private stayAwake: boolean;
 
-  constructor(file?: string) {
+  constructor(file?: string, stayAwake = false) {
     this.file = file;
+    this.stayAwake = stayAwake;
     if (!file || !existsSync(file)) return;
     try {
       const saved = JSON.parse(readFileSync(file, "utf8")) as Saved;
@@ -112,9 +114,10 @@ export class NightPolicy {
     return this.remaining;
   }
 
-  /** True while the next sleep would skip a night that chat asked to keep. */
+  /** True while the next sleep would skip a night that chat asked to keep,
+   * or permanently when the profile chose to stay awake. */
   hold() {
-    return this.remaining > 0;
+    return this.stayAwake || this.remaining > 0;
   }
 
   /** Track day/night transitions and count one completed night at sunrise. */
@@ -151,7 +154,8 @@ export class NightPolicy {
   status() {
     return {
       remaining: this.remaining,
-      protected: this.remaining > 0,
+      protected: this.hold(),
+      stayAwake: this.stayAwake,
       nightActive: this.nightActive,
       requestedBy: this.requestedBy,
       requestedAt: this.requestedAt,
