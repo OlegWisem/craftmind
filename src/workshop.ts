@@ -2750,13 +2750,31 @@ export async function workshop(
     if (insideRoom()) await leaveRoom();
     else if (b.entity.position.y < base.y - 5) await home.returnHome(state);
     const before = s.count("sand");
+    // Dry-top shoreline sand is safe to take from land; collectBlockDrop uses
+    // the shoreline-aware reachability check. The older s.collect path rejects
+    // any block touching water and used to stall the cottage glass supply.
+    try {
+      await collectBlockDrop(
+        "sand",
+        "sand",
+        before + target,
+        (p: Vec3) => permitted(zones, p, "quarry") && !inside(s.z.build, p),
+      );
+    } catch (error) {
+      if (s.count("sand") <= before)
+        console.log("SAND_DRY_SKIP", String(error).slice(0, 120));
+    }
+    if (s.count("sand") > before) {
+      console.log("SAND", before, s.count("sand"));
+      return;
+    }
     const oldHarvest = s.canHarvestAt;
     const oldRadius = s.radius;
     s.canHarvestAt = (p: Vec3) =>
       permitted(zones, p, "quarry") && !inside(s.z.build, p);
     s.radius = 40;
     try {
-      for (let i = 0; i < 40 && s.count("sand") < target; i++) {
+      for (let i = 0; i < 40 && s.count("sand") < before + target; i++) {
         s.check();
         if (b.food < 16) await s.eat();
         if (b.food < 10) throw Error("food depleted");

@@ -2468,7 +2468,15 @@ export class Skills {
       return true;
     }
     if (d.action === "explore") {
-      const candidates = this.candidates(5, 5);
+      // Exploration is surface travel, not house construction: the local
+      // build cube around the cabin is usually full and has no 5x5 clearings.
+      const candidates = sites(
+        { ...this.z, build: this.z.travel },
+        this.b.entity.position,
+        5,
+        5,
+        this.read,
+      );
       const visited = (j.visited ??= []);
       const next = candidates.find(
         (v) => !visited.some((p) => pos(p).distanceTo(pos(v.at)) < 3),
